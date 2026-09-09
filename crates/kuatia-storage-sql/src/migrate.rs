@@ -1,64 +1,117 @@
 //! Schema migrations. Idempotent: a `_migrations` ledger records what has been
-//! applied, so re-running is a no-op. The DDL is identical for both backends.
+//! applied, so re-running is a no-op.
 
 use kuatia_storage::error::StoreError;
 
 use crate::SqlStore;
+use crate::dialect::Dialect;
+
+/// One migration's body. Most are the same DDL on both backends; the ones that
+/// touch a money column cannot be, because the native types differ (ADR-0024).
+enum Migration {
+    /// The same statements on every backend.
+    Shared(&'static str),
+    /// One body per backend.
+    PerDialect {
+        /// Applied against PostgreSQL.
+        postgres: &'static str,
+        /// Applied against SQLite.
+        sqlite: &'static str,
+    },
+}
+
+impl Migration {
+    fn body(&self, dialect: Dialect) -> &'static str {
+        match self {
+            Self::Shared(sql) => sql,
+            Self::PerDialect { postgres, sqlite } => match dialect {
+                Dialect::Postgres => postgres,
+                Dialect::Sqlite => sqlite,
+            },
+        }
+    }
+}
 
 impl SqlStore {
     /// Run database migrations. Idempotent: a `_migrations` ledger records what
-    /// has been applied, so re-running is a no-op. Every column is a text type,
-    /// so the store holds no opaque binary and the DDL is identical for both
-    /// backends. Content-addressed ids and opaque saga bytes are stored as hex
-    /// `TEXT`, and JSON payloads as their `TEXT` serialization, keeping every
-    /// row legible for auditing.
+    /// has been applied, so re-running is a no-op. Identifier and payload
+    /// columns are text, keeping a row legible for auditing: content-addressed
+    /// ids as hex `TEXT`, JSON payloads as their `TEXT` serialization. Amounts
+    /// are stored natively instead, so their DDL differs by backend (ADR-0024).
+    ///
+    /// On SQLite this first checks that the money functions are installed,
+    /// since [`install_drivers`](crate::install_drivers) has to run before the
+    /// pool connects and a pool built without it would otherwise fail with a
+    /// bare "no such function" partway through a migration.
     pub async fn migrate(&self) -> Result<(), StoreError> {
+        if self.dialect == Dialect::Sqlite {
+            sqlx::query("SELECT kuatia_i128_to_text(kuatia_i128_from_text('1'))")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| {
+                    StoreError::Misconfigured(format!(
+                        "the SQLite money functions are missing on this connection ({e}); call \
+                         kuatia_storage_sql::install_drivers() before connecting the pool"
+                    ))
+                })?;
+        }
+
         sqlx::query("CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY)")
             .execute(&self.pool)
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-        let migrations: &[(&str, &str)] = &[
-            ("001_init", include_str!("migrations/001_init.sql")),
+        let migrations: &[(&str, Migration)] = &[
+            (
+                "001_init",
+                Migration::Shared(include_str!("migrations/001_init.sql")),
+            ),
             (
                 "002_subaccounts",
-                include_str!("migrations/002_subaccounts.sql"),
+                Migration::Shared(include_str!("migrations/002_subaccounts.sql")),
             ),
             (
                 "003_drop_user_data",
-                include_str!("migrations/003_drop_user_data.sql"),
+                Migration::Shared(include_str!("migrations/003_drop_user_data.sql")),
             ),
             (
                 "004_index_tables",
-                include_str!("migrations/004_index_tables.sql"),
+                Migration::Shared(include_str!("migrations/004_index_tables.sql")),
             ),
             (
                 "005_account_head",
-                include_str!("migrations/005_account_head.sql"),
+                Migration::Shared(include_str!("migrations/005_account_head.sql")),
             ),
             (
                 "006_drop_policy",
-                include_str!("migrations/006_drop_policy.sql"),
+                Migration::Shared(include_str!("migrations/006_drop_policy.sql")),
             ),
             (
                 "007_balance_projection",
-                include_str!("migrations/007_balance_projection.sql"),
+                Migration::Shared(include_str!("migrations/007_balance_projection.sql")),
             ),
             (
                 "008_live_postings",
-                include_str!("migrations/008_live_postings.sql"),
+                Migration::Shared(include_str!("migrations/008_live_postings.sql")),
             ),
             (
                 "009_saga_kind",
-                include_str!("migrations/009_saga_kind.sql"),
+                Migration::Shared(include_str!("migrations/009_saga_kind.sql")),
             ),
             (
                 "010_drop_sagas",
-                include_str!("migrations/010_drop_sagas.sql"),
+                Migration::Shared(include_str!("migrations/010_drop_sagas.sql")),
+            ),
+            (
+                "011_native_amounts",
+                Migration::PerDialect {
+                    postgres: include_str!("migrations/011_native_amounts.postgres.sql"),
+                    sqlite: include_str!("migrations/011_native_amounts.sqlite.sql"),
+                },
             ),
         ];
 
-        for (name, sql) in migrations {
+        for (name, migration) in migrations {
             let applied = sqlx::query("SELECT 1 FROM _migrations WHERE name = $1")
                 .bind(*name)
                 .fetch_optional(&self.pool)
@@ -80,7 +133,7 @@ impl SqlStore {
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-            for statement in sql.split(';') {
+            for statement in migration.body(self.dialect).split(';') {
                 let trimmed = statement.trim();
                 if !trimmed.is_empty() {
                     sqlx::query(trimmed)

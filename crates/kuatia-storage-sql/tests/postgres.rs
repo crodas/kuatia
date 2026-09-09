@@ -17,13 +17,19 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kuatia_storage::store::PostingStore;
 use kuatia_storage_sql::SqlStore;
-use sqlx::{Any, Pool};
+use kuatia_types::*;
+use sqlx::{Any, Pool, Row};
 
 static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 async fn new_store() -> SqlStore {
-    sqlx::any::install_default_drivers();
+    new_store_with_pool().await.0
+}
+
+async fn new_store_with_pool() -> (SqlStore, Pool<Any>) {
+    kuatia_storage_sql::install_drivers().expect("install drivers");
     let url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must point at a PostgreSQL instance for this suite");
 
@@ -47,9 +53,101 @@ async fn new_store() -> SqlStore {
         sqlx::query(&stmt).execute(&pool).await.unwrap();
     }
 
-    let store = SqlStore::new(pool);
+    let store = SqlStore::new(pool.clone());
     store.migrate().await.unwrap();
-    store
+    (store, pool)
 }
 
 kuatia_storage::store_tests!(new_store);
+
+/// Amounts are stored as native `NUMERIC`, not text, and round-trip through the
+/// store. The type assertion is the point: under `sqlx::Any` an uncast
+/// `NUMERIC` fails the whole row, so this also proves every money `SELECT`
+/// goes through `Dialect::money_read` (ADR-0024).
+#[tokio::test]
+async fn amount_columns_are_numeric() {
+    let (store, pool) = new_store_with_pool().await;
+    let posting = Posting::new(
+        PostingId {
+            transfer: EnvelopeId([0x3f; 32]),
+            index: 0,
+        },
+        AccountId::new(1),
+        AssetId::new(1),
+        Cent::from(-4321),
+    );
+    store
+        .insert_postings(std::slice::from_ref(&posting))
+        .await
+        .unwrap();
+
+    let got = store.get_postings(&[posting.id]).await.unwrap();
+    assert_eq!(got[0].value, Cent::from(-4321));
+    assert_eq!(
+        store
+            .live_balance(&AccountId::new(1), &AssetId::new(1))
+            .await
+            .unwrap(),
+        Cent::from(-4321)
+    );
+
+    for (table, column) in [
+        ("postings", "value"),
+        ("live_postings", "value"),
+        ("balance_projection", "balance"),
+    ] {
+        let row = sqlx::query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row.try_get::<String, _>("data_type").unwrap(),
+            "numeric",
+            "{table}.{column}"
+        );
+    }
+}
+
+/// The 011 migration rewrites the existing text amounts into `NUMERIC`, keeping
+/// their values (including negatives).
+#[tokio::test]
+async fn migration_011_converts_text_amounts() {
+    let (_store, pool) = new_store_with_pool().await;
+
+    // Roll the money columns back to their pre-011 text form, with rows in
+    // them, then replay 011 alone.
+    for stmt in [
+        "ALTER TABLE postings ALTER COLUMN value TYPE TEXT USING value::text",
+        "ALTER TABLE live_postings ALTER COLUMN value TYPE TEXT USING value::text",
+        "ALTER TABLE balance_projection ALTER COLUMN balance TYPE TEXT USING balance::text",
+        "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ('aa', 0, 1, 0, 1, '100')",
+        "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ('bb', 0, 1, 0, 1, '-250')",
+        "DELETE FROM _migrations WHERE name = '011_native_amounts'",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+    }
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let rows = sqlx::query("SELECT CAST(value AS TEXT) AS v FROM postings ORDER BY transfer_id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let got: Vec<String> = rows.iter().map(|r| r.try_get("v").unwrap()).collect();
+    assert_eq!(got, vec!["100".to_string(), "-250".to_string()]);
+
+    let row = sqlx::query(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'postings' AND column_name = 'value'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<String, _>("data_type").unwrap(), "numeric");
+}

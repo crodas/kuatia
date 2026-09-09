@@ -11,6 +11,12 @@
 //! All arithmetic is checked: addition, subtraction and negation return
 //! [`OverflowError`] rather than wrapping, so the ledger's conservation sum can
 //! never silently round or overflow.
+//!
+//! A `Cent` has two fixed 16-byte forms, both independent of the backing and
+//! deliberately different from each other:
+//! [`to_canonical_bytes`](Cent::to_canonical_bytes) is the content-addressed
+//! hash preimage, and [`to_storage_bytes`](Cent::to_storage_bytes) is what a
+//! database stores, ordered so a byte-wise comparison matches the numeric one.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::error::Error;
@@ -125,6 +131,34 @@ impl CentBacking for i128 {
 }
 
 // ---------------------------------------------------------------------------
+// Storage encoding
+// ---------------------------------------------------------------------------
+
+/// Encode a raw `i128` in the order-preserving 16-byte storage form:
+/// two's-complement big-endian with the sign bit flipped, so a byte-wise
+/// (`memcmp`) comparison of two encodings matches the numeric ordering of the
+/// values.
+///
+/// The width is fixed at 128 bits regardless of the active [`Backing`], so a
+/// stored amount does not change shape when the `i128` feature is toggled, and
+/// a backend that folds these encodings (the SQLite `kuatia_i128_sum`
+/// aggregate) can do so at full width. Distinct from the canonical hash
+/// encoding: see [`Cent::to_storage_bytes`].
+pub fn encode_storage_i128(value: i128) -> [u8; 16] {
+    let mut bytes = value.to_be_bytes();
+    bytes[0] ^= 0x80;
+    bytes
+}
+
+/// Decode a raw `i128` from the 16-byte storage form produced by
+/// [`encode_storage_i128`]. Total: every 16-byte sequence is a valid encoding.
+pub fn decode_storage_i128(bytes: &[u8; 16]) -> i128 {
+    let mut bytes = *bytes;
+    bytes[0] ^= 0x80;
+    i128::from_be_bytes(bytes)
+}
+
+// ---------------------------------------------------------------------------
 // Cent — stored monetary amount
 // ---------------------------------------------------------------------------
 
@@ -217,6 +251,31 @@ impl Cent {
     /// [`OverflowError`] if the value does not fit the active backing.
     pub fn from_canonical_bytes(bytes: &[u8; 16]) -> Result<Self, OverflowError> {
         Backing::try_from_i128(i128::from_be_bytes(*bytes))
+            .map(Cent)
+            .ok_or(OverflowError)
+    }
+
+    /// The 16-byte order-preserving storage encoding: two's-complement
+    /// big-endian with the sign bit flipped, so a byte-wise (`memcmp`)
+    /// comparison of two encodings matches the numeric ordering of the amounts.
+    /// SQLite compares `BLOB`s that way, which is what lets a stored amount be
+    /// ordered and range-filtered.
+    ///
+    /// This is a storage format only, deliberately distinct from
+    /// [`to_canonical_bytes`](Self::to_canonical_bytes), which owns the hash
+    /// preimage and is frozen by the canonical version. The width is 16 bytes
+    /// whatever the active backing, so the column type does not depend on the
+    /// `i128` feature.
+    pub fn to_storage_bytes(self) -> [u8; 16] {
+        encode_storage_i128(self.0.to_i128())
+    }
+
+    /// Decode a [`Cent`] from its 16-byte storage encoding, returning
+    /// [`OverflowError`] if the value does not fit the active backing. A
+    /// database written under the `i128` backing therefore fails loudly when
+    /// read under the default `i64` one instead of truncating.
+    pub fn from_storage_bytes(bytes: &[u8; 16]) -> Result<Self, OverflowError> {
+        Backing::try_from_i128(decode_storage_i128(bytes))
             .map(Cent)
             .ok_or(OverflowError)
     }
@@ -483,5 +542,70 @@ mod tests {
         assert_eq!(amt.format(Cent::from(1234)), "12.34");
         assert_eq!(amt.format(Cent::from(-5)), "-0.05");
         assert_eq!(Amount::new(0).format(Cent::from(700)), "700");
+    }
+
+    #[test]
+    fn storage_bytes_round_trip() {
+        let extremes = [
+            Cent::from_str(&Backing::MIN.to_string()).unwrap(),
+            Cent::from_str(&Backing::MAX.to_string()).unwrap(),
+        ];
+        for c in [
+            Cent::from(0),
+            Cent::from(1),
+            Cent::from(-1),
+            Cent::from(1234),
+        ]
+        .into_iter()
+        .chain(extremes)
+        {
+            assert_eq!(Cent::from_storage_bytes(&c.to_storage_bytes()), Ok(c));
+        }
+    }
+
+    #[test]
+    fn storage_bytes_are_16_and_zero_is_midpoint() {
+        let zero = Cent::ZERO.to_storage_bytes();
+        assert_eq!(zero.len(), 16);
+        let mut expected = [0u8; 16];
+        expected[0] = 0x80;
+        assert_eq!(zero, expected);
+    }
+
+    #[test]
+    fn storage_bytes_preserve_order() {
+        let mut values = [
+            Cent::from_str(&Backing::MIN.to_string()).unwrap(),
+            Cent::from(-1000),
+            Cent::from(-1),
+            Cent::ZERO,
+            Cent::from(1),
+            Cent::from(1000),
+            Cent::from_str(&Backing::MAX.to_string()).unwrap(),
+        ];
+        values.sort();
+        let encoded: Vec<[u8; 16]> = values.iter().map(|c| c.to_storage_bytes()).collect();
+        let mut sorted = encoded.clone();
+        sorted.sort();
+        assert_eq!(encoded, sorted);
+    }
+
+    #[test]
+    fn storage_encoding_differs_from_canonical_encoding() {
+        for v in [0i32, 1, -1, 500] {
+            let c = Cent::from(v);
+            assert_ne!(c.to_storage_bytes(), c.to_canonical_bytes());
+        }
+    }
+
+    #[test]
+    fn from_storage_bytes_rejects_out_of_range() {
+        let big = i128::from(i64::MAX) + 1;
+        let decoded = Cent::from_storage_bytes(&encode_storage_i128(big));
+        if cfg!(feature = "i128") {
+            assert!(decoded.is_ok());
+        } else {
+            assert_eq!(decoded, Err(OverflowError));
+        }
     }
 }

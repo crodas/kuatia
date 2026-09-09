@@ -28,7 +28,9 @@ pub use canonical::{
 };
 
 // Cent — re-exported from kuatia-money (swappable integer backing).
-pub use kuatia_money::{Amount, Cent, OverflowError, ParseAmountError};
+pub use kuatia_money::{
+    Amount, Cent, OverflowError, ParseAmountError, decode_storage_i128, encode_storage_i128,
+};
 
 pub use account::{Account, AccountFlags};
 pub use book::{Book, BookBuilder, BookPolicy};

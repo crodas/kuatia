@@ -27,6 +27,58 @@ impl Dialect {
         }
     }
 
+    /// The placeholder for binding an amount, as it must appear in the SQL.
+    ///
+    /// PostgreSQL stores amounts as `NUMERIC(39,0)` and the value arrives as
+    /// text (the `Any` driver has no numeric kind), so the cast is required
+    /// rather than cosmetic: `text` to `numeric` is explicit-only in `pg_cast`,
+    /// and a bare placeholder is rejected. SQLite binds the 16-byte encoding
+    /// straight into a `BLOB`.
+    pub(crate) fn money_bind(self, n: u32) -> String {
+        match self {
+            Self::Postgres => format!("CAST(${n} AS NUMERIC)"),
+            Self::Sqlite => format!("${n}"),
+        }
+    }
+
+    /// How an amount column must be named in a `SELECT` list.
+    ///
+    /// The cast is mandatory on PostgreSQL, and not only so the value can be
+    /// parsed: `AnyRow` converts every column's type before any of them is
+    /// read, and it has no mapping for `NUMERIC`, so one uncast amount fails
+    /// the whole row even when nothing reads it.
+    pub(crate) fn money_read(self, col: &str) -> String {
+        match self {
+            Self::Postgres => format!("CAST({col} AS TEXT) AS {col}"),
+            Self::Sqlite => col.to_string(),
+        }
+    }
+
+    /// An exact sum over an amount column, as a `SELECT` list entry.
+    ///
+    /// Both sides are exact and neither wraps: `NUMERIC` is arbitrary
+    /// precision, and `kuatia_i128_sum` accumulates with `i128::checked_add`
+    /// and raises rather than overflowing. `COALESCE` and the aggregate's
+    /// zero-for-no-rows make an empty group a real row, so callers never have
+    /// to special-case `NULL`.
+    pub(crate) fn money_sum(self, col: &str) -> String {
+        match self {
+            Self::Postgres => format!("CAST(COALESCE(SUM({col}), 0) AS TEXT)"),
+            Self::Sqlite => format!("kuatia_i128_sum({col})"),
+        }
+    }
+
+    /// The `SELECT` list [`row_to_posting`](crate::row::row_to_posting) reads.
+    /// Spelled out rather than `*` because the amount column needs
+    /// [`money_read`](Self::money_read); the six columns are shared by
+    /// `postings` and `live_postings`.
+    pub(crate) fn posting_columns(self) -> String {
+        format!(
+            "transfer_id, idx, owner, subaccount, asset, {}",
+            self.money_read("value")
+        )
+    }
+
     /// Row-locking clause appended to a `SELECT` that takes a pessimistic lock:
     /// ` FOR UPDATE` on Postgres, empty on SQLite (which has no such clause and
     /// serializes writers itself).

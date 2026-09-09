@@ -236,7 +236,7 @@ Steps 1-8 run in the pure core before the write. The effects are then applied by
 `store.commit_envelope(..)` in one transaction, which re-checks the stateful
 guards inside it: double-spend (deleting a consumed live posting is the atomic
 single-winner claim), freeze/close, and the zero floor of an account that forbids
-overdraft (steps 9-10, summed in Rust from the post-commit live rows). Because
+overdraft (steps 9-10, one exact aggregate over the post-commit live rows). Because
 the checks and the writes share the transaction, the floor is **strict**, not
 best-effort: two transfers cannot both pass and jointly push an account below
 zero (ADR-0023, superseding the best-effort floor of ADR-0003). A crash leaves no

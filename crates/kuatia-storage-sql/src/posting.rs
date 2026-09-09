@@ -17,7 +17,20 @@ use kuatia_storage::store::*;
 use kuatia_types::*;
 
 use crate::SqlStore;
-use crate::row::{envelope_id_to_hex, row_to_posting};
+use crate::dialect::Dialect;
+use crate::row::{bind_money, envelope_id_to_hex, row_to_cent, row_to_posting};
+
+/// The live-balance aggregate, shared by [`PostingStore::live_balance`] and the
+/// in-transaction overdraft floor in `commit`, so both read the balance the same
+/// way. The sum happens in the database and is exact on both backends
+/// (ADR-0024).
+pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
+    format!(
+        "SELECT {} AS total FROM live_postings \
+         WHERE owner = $1 AND subaccount = $2 AND asset = $3",
+        dialect.money_sum("value")
+    )
+}
 
 /// The `(source_table, state_predicate)` a posting read of the given filter
 /// targets. Live/Active/Reserved read the single `live_postings` hot table,
@@ -73,7 +86,8 @@ impl PostingStore for SqlStore {
         let mut found: HashMap<(String, i16), Posting> = HashMap::with_capacity(ids.len());
         for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
             let sql = format!(
-                "SELECT * FROM postings WHERE {}",
+                "SELECT {} FROM postings WHERE {}",
+                self.dialect.posting_columns(),
                 id_predicate(chunk.len(), 1)
             );
             let mut q = sqlx::query(&sql);
@@ -89,7 +103,7 @@ impl PostingStore for SqlStore {
 
             // Index the fetched postings by the same `(hex, idx)` key that was bound.
             for row in &rows {
-                let posting = row_to_posting(row)?;
+                let posting = row_to_posting(self.dialect, row)?;
                 let key = (
                     envelope_id_to_hex(&posting.id.transfer),
                     posting.id.index as i16,
@@ -123,7 +137,10 @@ impl PostingStore for SqlStore {
         // for equality, never as a magnitude. The filter picks the source table
         // and, for the live table, the `reservation` state predicate.
         let (source, state) = filter_source(filter);
-        let mut sql = format!("SELECT * FROM {source} WHERE owner = $1");
+        let mut sql = format!(
+            "SELECT {} FROM {source} WHERE owner = $1",
+            self.dialect.posting_columns()
+        );
         let mut placeholder = 2u32;
         if sub.is_some() {
             sql.push_str(&format!(" AND subaccount = ${placeholder}"));
@@ -150,7 +167,20 @@ impl PostingStore for SqlStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        rows.iter().map(row_to_posting).collect()
+        rows.iter()
+            .map(|row| row_to_posting(self.dialect, row))
+            .collect()
+    }
+
+    async fn live_balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, StoreError> {
+        let row = sqlx::query(&live_balance_sql(self.dialect))
+            .bind(account.id)
+            .bind(account.sub)
+            .bind(asset.0 as i32)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        row_to_cent(self.dialect, &row, "total")
     }
 
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
@@ -259,7 +289,13 @@ impl PostingStore for SqlStore {
             w.push_str(&format!(
                 " ORDER BY transfer_id, idx LIMIT {limit} OFFSET {offset}"
             ));
-            (format!("SELECT * FROM {source} {w}"), c)
+            (
+                format!(
+                    "SELECT {} FROM {source} {w}",
+                    self.dialect.posting_columns()
+                ),
+                c,
+            )
         };
 
         // Build count query
@@ -291,7 +327,10 @@ impl PostingStore for SqlStore {
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-        let items: Vec<Posting> = rows.iter().map(row_to_posting).collect::<Result<_, _>>()?;
+        let items: Vec<Posting> = rows
+            .iter()
+            .map(|row| row_to_posting(self.dialect, row))
+            .collect::<Result<_, _>>()?;
         Ok(Page {
             items,
             total: total as u64,
@@ -463,32 +502,36 @@ impl PostingStore for SqlStore {
         let mut inserted: u64 = 0;
         for posting in postings {
             let hex = envelope_id_to_hex(&posting.id.transfer);
-            let res = sqlx::query(
-                "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (transfer_id, idx) DO NOTHING"
-            )
+            let sql = format!(
+                "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ($1, $2, $3, $4, $5, {}) ON CONFLICT (transfer_id, idx) DO NOTHING",
+                self.dialect.money_bind(6)
+            );
+            let q = sqlx::query(&sql)
                 .bind(hex.clone())
                 .bind(posting.id.index as i16)
                 .bind(posting.owner.id)
                 .bind(posting.owner.sub)
-                .bind(posting.asset.0 as i32)
-                .bind(posting.value.to_string())
+                .bind(posting.asset.0 as i32);
+            let res = bind_money(q, self.dialect, posting.value)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
             if res.rows_affected() == 1 {
                 // Activate a full copy (reservation NULL) so spendable reads never merge.
-                sqlx::query(
-                    "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, $2, $3, $4, $5, $6, NULL) ON CONFLICT (transfer_id, idx) DO NOTHING",
-                )
-                .bind(hex)
-                .bind(posting.id.index as i16)
-                .bind(posting.owner.id)
-                .bind(posting.owner.sub)
-                .bind(posting.asset.0 as i32)
-                .bind(posting.value.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let sql = format!(
+                    "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, $2, $3, $4, $5, {}, NULL) ON CONFLICT (transfer_id, idx) DO NOTHING",
+                    self.dialect.money_bind(6)
+                );
+                let q = sqlx::query(&sql)
+                    .bind(hex)
+                    .bind(posting.id.index as i16)
+                    .bind(posting.owner.id)
+                    .bind(posting.owner.sub)
+                    .bind(posting.asset.0 as i32);
+                bind_money(q, self.dialect, posting.value)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
                 inserted += 1;
             }
         }

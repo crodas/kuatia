@@ -791,6 +791,72 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
     assert_eq!(ids, vec![active.id, reserved.id]);
 }
 
+/// `live_balance` agrees with summing the same live postings in Rust, and keeps
+/// assets and subaccounts apart. This is the differential check on the backends
+/// that push the sum into the database (ADR-0024): the oracle is the
+/// `get_postings_by_account` + `Cent::checked_sum` path the ledger used before.
+pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
+    let account = AccountId::new(70);
+    let asset = AssetId::new(1);
+
+    assert_eq!(
+        store.live_balance(&account, &asset).await.unwrap(),
+        Cent::ZERO
+    );
+
+    let active = make_posting([0xC7; 32], 0, 70, 1, 900);
+    let negative = make_posting([0xC7; 32], 1, 70, 1, -250);
+    let reserved = make_posting([0xC7; 32], 2, 70, 1, 40);
+    let spent = make_posting([0xC7; 32], 3, 70, 1, 10_000);
+    let other_asset = make_posting([0xC7; 32], 4, 70, 2, 77);
+    let other_sub = make_posting_sub([0xC7; 32], 5, 70, 9, 1, 500);
+    store
+        .insert_postings(&[
+            active.clone(),
+            negative.clone(),
+            reserved.clone(),
+            spent.clone(),
+            other_asset.clone(),
+            other_sub.clone(),
+        ])
+        .await
+        .unwrap();
+    store
+        .reserve_postings(&[reserved.id], ReservationId::new(7))
+        .await
+        .unwrap();
+    store.deactivate_postings(&[spent.id], None).await.unwrap();
+
+    for (account, asset) in [
+        (account, asset),
+        (account, AssetId::new(2)),
+        (AccountId::with_sub(70, 9), asset),
+    ] {
+        let live = store
+            .get_postings_by_account(
+                account.id,
+                Some(account.sub),
+                Some(&asset),
+                PostingFilter::Live,
+            )
+            .await
+            .unwrap();
+        let expected = Cent::checked_sum(live.iter().map(|p| p.value)).unwrap();
+        assert_eq!(
+            store.live_balance(&account, &asset).await.unwrap(),
+            expected,
+            "live_balance disagreed for {account:?} / {asset:?}"
+        );
+    }
+
+    // Reserved postings are still live, the spent one is not, and the negative
+    // one is subtracted rather than dropped.
+    assert_eq!(
+        store.live_balance(&account, &asset).await.unwrap(),
+        Cent::from(690)
+    );
+}
+
 /// `store_transfer` returns 1 when the record is newly inserted, 0 on replay,
 /// and indexes the involved accounts.
 pub async fn store_transfer_counts(store: &(impl Store + 'static)) {
@@ -1728,6 +1794,7 @@ macro_rules! store_tests {
             get_posting_states_batch_preserves_order,
             spent_posting_remains_in_immutable_table,
             get_postings_by_account_live_filter,
+            live_balance_matches_rust_sum,
             store_transfer_counts,
             store_transfer_indexes_involved,
             // Reservation / double-spend regressions

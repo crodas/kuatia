@@ -20,6 +20,20 @@ can never silently round or overflow.
 | `Backing` | The integer type behind every `Cent` (`i64`, or `i128` via feature) |
 | `CentBacking` | Trait an integer must satisfy to back a `Cent` |
 | `OverflowError` | Returned when a checked operation would overflow |
+| `encode_storage_i128` / `decode_storage_i128` | The 16-byte order-preserving storage encoding |
+
+## Encodings
+
+A `Cent` has two fixed-width byte forms, both 128 bits wide whatever the
+backing, and they are deliberately different:
+
+- `to_canonical_bytes` / `from_canonical_bytes` — two's-complement big-endian.
+  The content-addressed hash preimage, frozen by `CANONICAL_VERSION`, so the
+  same amount hashes identically under any backing.
+- `to_storage_bytes` / `from_storage_bytes` — the same bytes with the sign bit
+  flipped. What the SQLite backend stores: byte-wise comparison of two of these
+  matches the numeric ordering of the amounts, so an amount column can be
+  ordered and range-filtered. See ADR-0024.
 
 ## Features
 

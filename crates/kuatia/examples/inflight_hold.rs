@@ -157,7 +157,7 @@ async fn print_status(
 /// `Ledger`. Point the connection string at a file or a Postgres URL for a
 /// persistent ledger.
 async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
-    sqlx::any::install_default_drivers();
+    kuatia_storage_sql::install_drivers()?;
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")

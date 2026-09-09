@@ -47,7 +47,7 @@ pub fn account_label(id: AccountId) -> Option<&'static str> {
 /// ledger; one connection is also fine for a low-traffic dashboard on a file or
 /// Postgres backend.
 pub async fn connect(db_url: &str) -> Result<Arc<Ledger>, Box<dyn Error>> {
-    sqlx::any::install_default_drivers();
+    kuatia_storage_sql::install_drivers()?;
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
         .connect(&sqlite_creatable(db_url))

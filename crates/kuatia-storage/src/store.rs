@@ -183,6 +183,15 @@ pub trait PostingStore: Send + Sync {
     /// re-activated). The caller decides what a short count means.
     async fn insert_postings(&self, postings: &[Posting]) -> Result<u64, StoreError>;
 
+    /// Sum the live postings of one `(account, asset)` pair: the account's
+    /// balance in that asset.
+    ///
+    /// The one place a backend is allowed to add up money itself, and only
+    /// because it can do so exactly (ADR-0024): the SQL store folds native
+    /// amount columns inside the database rather than shipping one row per
+    /// posting to the caller. An overflow is an error, never a wrap.
+    async fn live_balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, StoreError>;
+
     /// Query postings with filtering and pagination.
     async fn query_postings(&self, query: &PostingQuery) -> Result<Page<Posting>, StoreError> {
         // `get_postings_by_account` returns a deterministic id-ordered sequence,

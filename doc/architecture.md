@@ -107,8 +107,10 @@ classDiagram
 A whole transfer is committed atomically by `CommitStore::commit_envelope`, so
 there is a single atomic commit boundary. The store enforces the stateful guards
 (double-spend, freeze/close, overdraft floor) inside that transaction; the pure
-core validates everything else first. Balance computation, validation, and the
-resolve decision live in the Ledger and `kuatia-core`.
+core validates everything else first. Validation and the resolve decision live
+in the Ledger and `kuatia-core`. Summing an account's live postings is the one
+thing a backend may do itself, through `PostingStore::live_balance`, because the
+amount columns are native and the sum is exact either way (ADR-0024).
 
 ## Atomic Commit
 

@@ -254,6 +254,19 @@ impl PostingStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn live_balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, StoreError> {
+        let live = self
+            .get_postings_by_account(
+                account.id,
+                Some(account.sub),
+                Some(asset),
+                PostingFilter::Live,
+            )
+            .await?;
+        Cent::checked_sum(live.iter().map(|p| p.value))
+            .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
         let postings = self.postings.read().await;
         Ok(ids

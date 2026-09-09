@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use tracing::instrument;
 
-use kuatia_core::{AccountId, AssetId, Cent, PostingFilter, PostingId};
+use kuatia_core::{AccountId, AssetId, Cent, PostingId};
 use kuatia_storage::store::{EnvelopeRecord, Store, TransferQuery};
 
 use super::{Ledger, now_millis};
@@ -175,10 +175,11 @@ async fn append_cache_point(
 
 impl Ledger {
     /// The authoritative balance: the sum of the live (active or reserved)
-    /// postings for one `(account, asset)`, computed in Rust. This bypasses the
-    /// cached projection and always recomputes from the source of truth, so it is
-    /// what validation reads, what the projector folds into snapshots, and what
-    /// reconciliation checks against. Cost is `O(live postings)`; prefer
+    /// postings for one `(account, asset)`. This bypasses the cached projection
+    /// and always recomputes from the source of truth, so it is what validation
+    /// reads, what the projector folds into snapshots, and what reconciliation
+    /// checks against. Still `O(live postings)`, but the SQL store adds them up
+    /// inside the database rather than shipping every row here; prefer
     /// [`balance`](Ledger::balance) for the everyday read.
     #[instrument(skip(self), name = "ledger.compute_balance")]
     pub async fn compute_balance(
@@ -186,16 +187,7 @@ impl Ledger {
         account: &AccountId,
         asset: &AssetId,
     ) -> Result<Cent, LedgerError> {
-        let postings = self
-            .store
-            .get_postings_by_account(
-                account.id,
-                Some(account.sub),
-                Some(asset),
-                PostingFilter::Live,
-            )
-            .await?;
-        Ok(Cent::checked_sum(postings.iter().map(|p| p.value))?)
+        Ok(self.store.live_balance(account, asset).await?)
     }
 
     /// The everyday balance read for one subaccount and asset (ADR-0019): the

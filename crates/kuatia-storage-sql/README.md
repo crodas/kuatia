@@ -17,21 +17,30 @@ kuatia-storage-sql = { features = ["sqlite"] }   # or "postgres"
 | `sqlite` (default) | SQLite via sqlx | Conformance tests pass |
 | `postgres` | PostgreSQL via sqlx | Portable DDL/queries; needs a running instance to test |
 
-A single portable schema in `src/migrations/001_init.sql` serves both backends.
-Applied migrations are tracked in a `_migrations` table, so `migrate()` is
-idempotent. Upserts use portable `ON CONFLICT … DO UPDATE`, and all ids are
-generated in Rust (no `AUTOINCREMENT`/`SERIAL`).
+The migrations in `src/migrations/` serve both backends. Applied migrations are
+tracked in a `_migrations` table, so `migrate()` is idempotent. Upserts use
+portable `ON CONFLICT … DO UPDATE`, and all ids are generated in Rust (no
+`AUTOINCREMENT`/`SERIAL`).
 
-Every column is a text type: no opaque binary is stored. Content-addressed ids
-(and the opaque saga blob) are kept as lower-case hex `TEXT`, and structured
-payloads as their JSON `TEXT` serialization, so any row is readable in a plain
-SQL client for auditing. The JSON is never queried into.
+Identifier and payload columns are text, so any row is readable in a plain SQL
+client for auditing: content-addressed ids as lower-case hex `TEXT`, structured
+payloads as their JSON `TEXT` serialization (never queried into). Amounts are
+the exception, stored natively so the database can sum and order them:
+`NUMERIC(39,0)` on PostgreSQL, a 16-byte order-preserving `BLOB` on SQLite. A
+SQLite amount reads back as a decimal string through `kuatia_i128_to_text(value)`
+in any process that called `install_drivers()`; a plain `sqlite3` CLI has no such
+function and sees the blob. See ADR-0024.
 
 ## Usage
 
-```rust
-use kuatia_storage_sql::SqlStore;
+`install_drivers()` replaces `sqlx::any::install_default_drivers()` and must run
+**before** the pool connects: it registers the SQLite money functions as an
+auto-extension, so a connection opened earlier would not have them.
 
+```rust
+use kuatia_storage_sql::{SqlStore, install_drivers};
+
+install_drivers()?;
 let pool = sqlx::any::AnyPoolOptions::new()
     .connect("sqlite::memory:").await?;
 let store = SqlStore::new(pool);
@@ -40,5 +49,6 @@ store.migrate().await?;
 
 ## Schema
 
-Tables: `accounts`, `postings`, `transfers`, `transfer_accounts`, `sagas`,
-`events`, `books`. Migrations run via `store.migrate()`.
+Tables: `accounts`, `account_head`, `postings`, `live_postings`, `transfers`,
+`transfer_accounts`, `events`, `books`, `balance_projection`. Migrations run via
+`store.migrate()`; the full catalog is in `doc/storage-schema.md`.

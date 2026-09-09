@@ -179,7 +179,9 @@ graph TB
   `append_account_version`, `get_account_history`, `list_accounts`
 - **`PostingStore`**: `get_postings`, `get_posting_states`,
   `get_postings_by_account(account, sub?, asset?, filter)`, `query_postings(query)`,
-  and the dumb write primitives `reserve_postings(ids, reservation) -> u64`,
+  `live_balance(account, asset) -> Cent` (the one read a backend may compute
+  itself, because it can do so exactly — ADR-0024), and the dumb write
+  primitives `reserve_postings(ids, reservation) -> u64`,
   `release_postings(ids, reservation) -> u64`,
   `deactivate_postings(ids, reservation?) -> u64`,
   `insert_postings(postings) -> u64`

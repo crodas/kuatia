@@ -1,17 +1,67 @@
 //! Shared row mappers and codecs: how the store turns domain values into the
-//! text columns it stores, and rows back into domain types.
+//! columns it stores, and rows back into domain types.
 //!
-//! Every column is a text type, so the database holds no opaque binary and a row
-//! is legible in any SQL client. Content-addressed ids and opaque saga bytes are
-//! stored as hex `TEXT`, JSON payloads as their `TEXT` serialization.
+//! Identifier and payload columns are text, so a row stays legible in any SQL
+//! client: content-addressed ids as hex `TEXT`, JSON payloads as their `TEXT`
+//! serialization. Amounts are the exception. They are stored natively so the
+//! database can sum and order them (ADR-0024), which means their wire form
+//! depends on the backend, and every amount crosses this module through
+//! [`bind_money`] and [`row_to_cent`] rather than through `Display`/`FromStr`.
 
 use std::str::FromStr;
 
 use sqlx::Row;
-use sqlx::any::AnyRow;
+use sqlx::any::{AnyArguments, AnyRow};
+use sqlx::query::Query;
 
 use kuatia_storage::error::StoreError;
 use kuatia_types::*;
+
+use crate::dialect::Dialect;
+
+/// Bind one amount, in whichever form the backend's column takes: the decimal
+/// string for a PostgreSQL `NUMERIC` (the SQL must wrap the placeholder in
+/// [`Dialect::money_bind`]), the 16-byte order-preserving encoding for a SQLite
+/// `BLOB`. `.bind` is typed, so the two arms cannot be collapsed.
+pub(crate) fn bind_money<'q>(
+    q: Query<'q, sqlx::Any, AnyArguments<'q>>,
+    dialect: Dialect,
+    value: Cent,
+) -> Query<'q, sqlx::Any, AnyArguments<'q>> {
+    match dialect {
+        Dialect::Postgres => q.bind(value.to_string()),
+        Dialect::Sqlite => q.bind(value.to_storage_bytes().to_vec()),
+    }
+}
+
+/// Read one amount back. The column must have been selected through
+/// [`Dialect::money_read`] or [`Dialect::money_sum`].
+pub(crate) fn row_to_cent(
+    dialect: Dialect,
+    row: &AnyRow,
+    column: &str,
+) -> Result<Cent, StoreError> {
+    match dialect {
+        Dialect::Postgres => {
+            let text: String = row
+                .try_get(column)
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            Cent::from_str(&text).map_err(|e| StoreError::Internal(e.to_string()))
+        }
+        Dialect::Sqlite => {
+            let bytes: Vec<u8> = row
+                .try_get(column)
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let bytes: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
+                StoreError::Internal(format!(
+                    "expected a 16-byte amount in {column}, got {} bytes",
+                    bytes.len()
+                ))
+            })?;
+            Cent::from_storage_bytes(&bytes).map_err(|e| StoreError::Internal(e.to_string()))
+        }
+    }
+}
 
 /// Serialize a value to a JSON string. Payload columns store JSON as `TEXT` so
 /// the database is directly readable for auditing; the ledger never queries into
@@ -91,7 +141,7 @@ pub(crate) fn row_to_account(row: &AnyRow) -> Result<Account, StoreError> {
     })
 }
 
-pub(crate) fn row_to_posting(row: &AnyRow) -> Result<Posting, StoreError> {
+pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, StoreError> {
     let transfer_id: String = row
         .try_get("transfer_id")
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -107,10 +157,7 @@ pub(crate) fn row_to_posting(row: &AnyRow) -> Result<Posting, StoreError> {
     let asset: i32 = row
         .try_get("asset")
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let value: String = row
-        .try_get("value")
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let value = Cent::from_str(&value).map_err(|e| StoreError::Internal(e.to_string()))?;
+    let value = row_to_cent(dialect, row, "value")?;
 
     Ok(Posting {
         id: PostingId {

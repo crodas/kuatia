@@ -9,7 +9,6 @@
 //! serializes writers and the delete-affected-count is the double-spend backstop.
 
 use std::collections::HashSet;
-use std::str::FromStr;
 
 use async_trait::async_trait;
 use sqlx::{Row, Transaction};
@@ -23,8 +22,10 @@ use kuatia_storage::store::{
 use kuatia_types::*;
 
 use crate::SqlStore;
-use crate::posting::{MAX_IDS_PER_QUERY, id_predicate};
-use crate::row::{deserialize_json, envelope_id_to_hex, row_to_account, serialize_json};
+use crate::posting::{MAX_IDS_PER_QUERY, id_predicate, live_balance_sql};
+use crate::row::{
+    bind_money, deserialize_json, envelope_id_to_hex, row_to_account, row_to_cent, serialize_json,
+};
 
 fn internal(e: impl std::fmt::Display) -> StoreError {
     StoreError::Internal(e.to_string())
@@ -56,29 +57,28 @@ impl SqlStore {
         }
     }
 
-    /// Sum the live-posting values for one `(owner, asset)` inside `tx`. All
-    /// arithmetic is done in Rust with checked addition; the query never sums.
+    /// Sum the live-posting values for one `(owner, asset)` inside `tx`.
+    ///
+    /// The database does the addition, in one row rather than one row per
+    /// posting, and it is exact either way: PostgreSQL sums arbitrary-precision
+    /// `NUMERIC`, SQLite folds with `i128::checked_add` and raises on overflow
+    /// (ADR-0024). Deliberately unlocked: an aggregate cannot carry `FOR UPDATE`
+    /// on PostgreSQL, and it does not need to, because the caller already holds
+    /// the account-head lock that serializes the floor check.
     async fn live_balance(
         &self,
         tx: &mut Transaction<'_, sqlx::Any>,
         owner: &AccountId,
         asset: &AssetId,
     ) -> Result<Cent, StoreError> {
-        let rows = sqlx::query(
-            "SELECT value FROM live_postings WHERE owner = $1 AND subaccount = $2 AND asset = $3",
-        )
-        .bind(owner.id)
-        .bind(owner.sub)
-        .bind(asset.0 as i32)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(internal)?;
-        let mut values = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let v: String = row.try_get("value").map_err(internal)?;
-            values.push(Cent::from_str(&v).map_err(internal)?);
-        }
-        Cent::checked_sum(values).map_err(internal)
+        let row = sqlx::query(&live_balance_sql(self.dialect))
+            .bind(owner.id)
+            .bind(owner.sub)
+            .bind(asset.0 as i32)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(internal)?;
+        row_to_cent(self.dialect, &row, "total")
     }
 }
 
@@ -224,30 +224,34 @@ impl CommitStore for SqlStore {
         // Insert and activate the created postings.
         for p in req.create {
             let hex = envelope_id_to_hex(&p.id.transfer);
-            sqlx::query(
-                "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (transfer_id, idx) DO NOTHING",
-            )
-            .bind(&hex)
-            .bind(p.id.index as i16)
-            .bind(p.owner.id)
-            .bind(p.owner.sub)
-            .bind(p.asset.0 as i32)
-            .bind(p.value.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?;
-            sqlx::query(
-                "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, $2, $3, $4, $5, $6, NULL) ON CONFLICT (transfer_id, idx) DO NOTHING",
-            )
-            .bind(&hex)
-            .bind(p.id.index as i16)
-            .bind(p.owner.id)
-            .bind(p.owner.sub)
-            .bind(p.asset.0 as i32)
-            .bind(p.value.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?;
+            let sql = format!(
+                "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ($1, $2, $3, $4, $5, {}) ON CONFLICT (transfer_id, idx) DO NOTHING",
+                self.dialect.money_bind(6)
+            );
+            let q = sqlx::query(&sql)
+                .bind(hex.clone())
+                .bind(p.id.index as i16)
+                .bind(p.owner.id)
+                .bind(p.owner.sub)
+                .bind(p.asset.0 as i32);
+            bind_money(q, self.dialect, p.value)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            let sql = format!(
+                "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, $2, $3, $4, $5, {}, NULL) ON CONFLICT (transfer_id, idx) DO NOTHING",
+                self.dialect.money_bind(6)
+            );
+            let q = sqlx::query(&sql)
+                .bind(hex.clone())
+                .bind(p.id.index as i16)
+                .bind(p.owner.id)
+                .bind(p.owner.sub)
+                .bind(p.asset.0 as i32);
+            bind_money(q, self.dialect, p.value)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
             touched.insert((p.owner, p.asset));
         }
 

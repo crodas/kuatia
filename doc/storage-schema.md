@@ -3,7 +3,7 @@
 Reference for the tables `kuatia-storage-sql` creates. This is the composed
 end-state after replaying every migration in
 `crates/kuatia-storage-sql/src/migrations/` (`001_init` through
-`007_balance_projection`) plus the `_migrations` bookkeeping table created in
+`011_native_amounts`) plus the `_migrations` bookkeeping table created in
 `crates/kuatia-storage-sql/src/migrate.rs`. It is a living reference: update it
 when a migration lands. For *why* the schema looks this way, see the ADRs it
 links to, not this file.
@@ -15,13 +15,22 @@ Ground rules that keep the catalog terse:
   database. A posting's identity is `transfer_id + idx`; `account_head` points at
   the current `accounts` version; the account/transfer link is an explicit index
   table. See [ADR-0003](adr/0003-dumb-storage-saga-recovery.md).
-- **Every payload, money, and hash column is `TEXT`.** Content-addressed ids and
-  opaque saga bytes are lower-case hex; JSON payloads are their `TEXT`
-  serialization; a `Cent` is its decimal string. The store never does arithmetic
-  or `SUM`/`MAX` on these; balances are computed in Rust.
+- **Every payload and hash column is `TEXT`.** Content-addressed ids and opaque
+  saga bytes are lower-case hex; JSON payloads are their `TEXT` serialization.
+  The store never does arithmetic on these.
+- **Money columns are backend-native, and only they may be summed in SQL.** An
+  amount is `NUMERIC(39,0)` on PostgreSQL and a 16-byte `BLOB` on SQLite, always
+  at full `i128` width whatever the `i128` cargo feature selects. Both forms are
+  ordered and compared numerically, and both sum exactly: plain `SUM()` on
+  Postgres, the registered `kuatia_i128_sum` aggregate on SQLite, which raises
+  rather than wrapping. Everything else is still computed in Rust. `AMOUNT` in
+  the diagram below stands for this pair of types. See
+  [ADR-0024](adr/0024-native-money-columns.md).
 - **All ids are Rust-minted `BIGINT`.** No `AUTOINCREMENT` / `SERIAL`; snowflake
   ids come from `AutoId`. See [ADR-0015](adr/0015-fixed-width-account-code.md).
-- The identical DDL runs on both SQLite and PostgreSQL (`sqlx::Any`).
+- The DDL is identical on SQLite and PostgreSQL (`sqlx::Any`) except for the
+  money columns, whose native types differ; that divergence lives in the
+  `Dialect` seam and in the per-backend halves of `011_native_amounts`.
 
 Design rationale lives in [ADR-0016 (immutable postings + index
 tables)](adr/0016-immutable-postings-index-tables.md), [ADR-0017 (append-only
@@ -56,7 +65,7 @@ erDiagram
         BIGINT owner
         BIGINT subaccount
         INTEGER asset
-        TEXT value
+        AMOUNT value
     }
     live_postings {
         TEXT transfer_id PK
@@ -64,7 +73,7 @@ erDiagram
         BIGINT owner
         BIGINT subaccount
         INTEGER asset
-        TEXT value
+        AMOUNT value
         BIGINT reservation
     }
     transfers {
@@ -89,7 +98,7 @@ erDiagram
         BIGINT account
         BIGINT subaccount
         INTEGER asset
-        TEXT balance
+        AMOUNT balance
         BIGINT watermark
     }
     sagas {
@@ -198,7 +207,7 @@ The immutable record. A row here that is absent from `live_postings` is Spent.
 | `owner` | `BIGINT` | | Owning base account id. |
 | `subaccount` | `BIGINT` | | Owning subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
-| `value` | `TEXT` | | Signed `Cent` as a decimal string. |
+| `value` | `NUMERIC(39,0)` / `BLOB` | | Signed `Cent`, stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. |
 
 - **Primary key**: `(transfer_id, idx)`.
 - **Index**: `idx_postings_owner (owner, subaccount, asset)`.
@@ -219,7 +228,7 @@ log.
 | `owner` | `BIGINT` | | Owning base account id. |
 | `subaccount` | `BIGINT` | | Owning subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
-| `value` | `TEXT` | | Signed `Cent` as a decimal string. |
+| `value` | `NUMERIC(39,0)` / `BLOB` | | Signed `Cent`, stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. |
 | `reservation` | `BIGINT` | | Nullable: NULL = Active, set = the `ReservationId` holding this posting (Reserved). |
 
 - **Primary key**: `(transfer_id, idx)`.
@@ -307,7 +316,7 @@ never authoritative. Owned by `projection.rs` (`BalanceProjectionStore`). See
 | `account` | `BIGINT` | | Base account id. |
 | `subaccount` | `BIGINT` | | Subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
-| `balance` | `TEXT` | | The cached `Cent` as a decimal string. |
+| `balance` | `NUMERIC(39,0)` / `BLOB` | | The cached `Cent`, stored natively (see `postings.value`). |
 | `watermark` | `BIGINT` | | Commit-time watermark (unix millis) this snapshot covers. |
 
 - **Primary key**: `id`.
@@ -320,6 +329,35 @@ migration whose `name` is present is skipped, making `migrate()` idempotent.
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
-| `name` | `TEXT` | PK | The migration name (e.g. `007_balance_projection`). |
+| `name` | `TEXT` | PK | The migration name (e.g. `011_native_amounts`). |
 
 - **Primary key**: `name`.
+
+## SQLite money functions
+
+SQLite has no 128-bit integer, so an amount is a 16-byte `BLOB` and three
+registered functions do the work the type system would otherwise do. They are
+installed by `kuatia_storage_sql::install_drivers()`, which callers use in place
+of `sqlx::any::install_default_drivers()` and **must call before connecting a
+pool**: registration goes through `sqlite3_auto_extension`, so a connection
+opened earlier does not have them. `migrate()` checks for them on SQLite and
+returns `StoreError::Misconfigured` rather than a bare "no such function".
+
+| Function | Signature | Purpose |
+|---|---|---|
+| `kuatia_i128_sum` | `BLOB` → `BLOB` (aggregate) | Exact sum of an amount column. Folds with `i128::checked_add` and raises on overflow or on an argument that is not a 16-byte amount; an empty group sums to zero, not `NULL`. The PostgreSQL equivalent is plain `SUM()`. |
+| `kuatia_i128_from_text` | `TEXT` → `BLOB` | Decimal string to the stored encoding. Used by `011_native_amounts` to convert the old text columns. |
+| `kuatia_i128_to_text` | `BLOB` → `TEXT` | The stored encoding back to a decimal string, for tooling built on this crate. |
+
+The encoding is two's-complement big-endian with the sign bit flipped, so
+SQLite's byte-wise `BLOB` comparison orders amounts numerically: `i128::MIN` is
+all zeros, `0` is `0x80` followed by zeros, `i128::MAX` is all `0xFF`. It is
+deliberately not the content-addressed hash encoding
+(`Cent::to_canonical_bytes`), so the two cannot be confused.
+
+These functions live in the process that registers them, so a **plain `sqlite3`
+CLI does not have them**: it sees a blob. To read one by hand there, take
+`hex(value)`, subtract `0x80` from the leading byte, and read the result as a
+128-bit big-endian two's-complement integer. This is the one place the schema
+gives up on being legible without tooling, and it is the price of an amount
+column the database can sum and order (ADR-0024).
