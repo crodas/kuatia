@@ -36,5 +36,10 @@ tracing = "0.1"
 arithmetic_overflow = "deny"
 missing_docs = "deny"
 
+[workspace.lints.clippy]
+# `async_trait` expands every method to a boxed future and stamps it
+# `#[must_use]`, which the lint then reads as redundant on a `Result`.
+double_must_use = "allow"
+
 [profile.release]
 overflow-checks = true
