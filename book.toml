@@ -30,3 +30,4 @@ command = "mdbook-mermaid"
 # redirects the path the rewrite produces.
 [output.html.redirect]
 "/adr/README.html" = "index.html"
+"/examples/README.html" = "index.html"

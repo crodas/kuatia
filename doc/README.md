@@ -23,14 +23,18 @@ auditable by construction.
 is shaped that way, [accounts](accounts.md), [transfers](transfers.md) and the
 resolve algorithm, and [inflight holds](inflight.md).
 
+**Examples** are worked walkthroughs: [overdraft](examples/overdraft.md) and the
+shortfall posting, a [currency exchange](examples/exchange.md), a
+[retail point of sale](examples/retail.md), and the
+[runnable programs](examples/runnable.md) you can `cargo run`.
+
 **Accounting** maps the model onto practice, both as
 [journaling](journaling.md) and as a term-by-term
 [mapping](accounting-mapping.md) from classical double-entry.
 
-**Reference** is the [crate reference](crates.md) and the
-[SQL storage schema](storage-schema.md). The [glossary](glossary.md) defines
-every term and carries two worked examples, a currency exchange and a retail
-point of sale.
+**Reference** is the [crate reference](crates.md), the
+[SQL storage schema](storage-schema.md) and the [glossary](glossary.md), which
+defines every term.
 
 **Decisions** is the [ADR log](adr/README.md): every significant, hard-to-reverse
 design decision, with the options that were rejected and why. An ADR is never

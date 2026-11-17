@@ -10,6 +10,14 @@
 - [Transfers](transfers.md)
 - [Inflight holds](inflight.md)
 
+# Examples
+
+- [Examples](examples/README.md)
+  - [Overdraft and the shortfall posting](examples/overdraft.md)
+  - [Currency exchange](examples/exchange.md)
+  - [Retail point of sale](examples/retail.md)
+  - [Runnable programs](examples/runnable.md)
+
 # Accounting
 
 - [Journaling](journaling.md)
