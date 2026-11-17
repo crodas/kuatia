@@ -75,13 +75,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Documentation
 
-- [Architecture Decisions](doc/architecture.md) — why the ledger works the way it does
-- [Crate Reference](doc/crates.md) — modules, types, and APIs per crate
-- [Accounts](doc/accounts.md) — account model, policies, and lifecycle
-- [Transfers](doc/transfers.md) — Movement struct, resolve algorithm, and TransferBuilder API
-- [Journaling](doc/journaling.md) — transfers as journal entries, compound and multi-asset entries, the transfer log as the journal
-- [Glossary](doc/glossary.md) — terms, book scoping, and worked examples
-- [Accounting Mapping](doc/accounting-mapping.md) — how classical double-entry concepts map onto kuatia
+[`doc/`](doc/README.md) holds the full documentation: the model, the accounting
+mapping, the crate and SQL schema reference, and the ADR log.
+
+It is also an mdbook, so the same files render with a table of contents,
+search, and the mermaid diagrams drawn rather than printed. That needs `mdbook`
+and `mdbook-mermaid`.
+
+```sh
+cargo install mdbook mdbook-mermaid
+mdbook serve                       # localhost:3000
+mdbook build                       # into target/book
+```
 
 ## License
 

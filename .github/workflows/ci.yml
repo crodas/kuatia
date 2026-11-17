@@ -42,6 +42,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --all-features --no-deps
 
+  # `mdbook build` and not `mdbook test`: the rust samples in `doc/` are
+  # fragments naming types the surrounding prose never defines. With
+  # `create-missing` off in book.toml, a SUMMARY entry pointing at nothing
+  # fails here.
+  book:
+    name: Book
+    runs-on: ubuntu-latest
+    env:
+      MDBOOK: 0.5.4
+      MDBOOK_MERMAID: 0.17.1
+    steps:
+      - uses: actions/checkout@v4
+
+      # Prebuilt, because building mdBook from source costs more than the rest
+      # of this workflow and nothing here needs a toolchain.
+      - name: Install mdBook
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          base=https://github.com/rust-lang/mdBook/releases/download
+          curl -sSfL \
+            "$base/v$MDBOOK/mdbook-v$MDBOOK-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin"
+          base=https://github.com/badboy/mdbook-mermaid/releases/download
+          curl -sSfL \
+            "$base/v$MDBOOK_MERMAID/mdbook-mermaid-v$MDBOOK_MERMAID-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin"
+
+      - run: mdbook build
+
   test:
     name: Test (SQLite, i64)
     runs-on: ubuntu-latest
