@@ -8,6 +8,7 @@
 - [Architecture](architecture.md)
 - [Accounts](accounts.md)
 - [Transfers](transfers.md)
+- [Pending states](pending-states.md)
 - [Inflight holds](inflight.md)
 
 # Examples

@@ -8,6 +8,12 @@ The design and its rationale are in
 [adr/0014-inflight-holds-via-holding-accounts.md](adr/0014-inflight-holds-via-holding-accounts.md).
 This page is the usage guide.
 
+Holds are one instance of a general pattern: this ledger has no pending state,
+so a workflow state is value parked in an account you control.
+[pending-states.md](pending-states.md) states that rule and works escrow
+through as a second instance, which is where to start when the shape you need
+is not authorise then capture.
+
 ## Model
 
 An inflight transaction is an ordinary trade whose every destination is

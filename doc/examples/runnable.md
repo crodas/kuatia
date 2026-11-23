@@ -1,6 +1,6 @@
 # Runnable programs
 
-Four programs in `crates/kuatia/examples/` drive a real ledger over SQLite in
+The programs in `crates/kuatia/examples/` drive a real ledger over SQLite in
 memory, so each one runs with no setup:
 
 ```sh
@@ -8,6 +8,7 @@ cargo run -p kuatia --example create_accounts
 cargo run -p kuatia --example fund_and_trade
 cargo run -p kuatia --example withdraw
 cargo run -p kuatia --example inflight_hold
+cargo run -p kuatia --example escrow
 ```
 
 They are included below from source, so what the book shows is the code `cargo
@@ -41,4 +42,12 @@ Authorize, confirm and void through a per-destination holding subaccount; see
 
 ```rust
 {{#include ../../crates/kuatia/examples/inflight_hold.rs}}
+```
+
+## Escrow
+
+Explained in [Pending states](../pending-states.md).
+
+```rust
+{{#include ../../crates/kuatia/examples/escrow.rs}}
 ```
