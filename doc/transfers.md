@@ -159,9 +159,40 @@ struct Envelope {
 }
 ```
 
-The envelope is content-addressed: its `EnvelopeId` is the double-SHA-256 of
+The envelope is content-addressed: its `TransferId` is the double-SHA-256 of
 its canonical binary serialization. This provides idempotency (committing the
 same envelope twice returns the cached receipt) and tamper evidence.
+
+## Transfer identity: give every distinct transfer a reference
+
+Because the id is the hash of the content, two transfers with identical content
+**are one transfer**: the second commit returns the first one's receipt and
+applies nothing.
+
+A payment distinguishes itself. The postings it consumes are part of the
+content, and the second payment consumes what the first left behind, so paying
+the same amount to the same account twice produces two transfers with no effort
+from the caller.
+
+A transfer that consumes nothing cannot distinguish itself. A deposit creates
+value at the boundary, so two deposits of the same amount to the same account
+are byte-identical, and the second is discarded as a replay. The same holds for
+any issuance.
+
+Set `reference` on anything that may legitimately repeat:
+
+```rust
+let top_up = TransferBuilder::new()
+    .deposit(alice, usd, Cent::from(5_000), bank)?
+    .reference("top-up-8f21c4")   // this payment, not the last identical one
+    .build();
+```
+
+Read the other way, this is retry safety: repeat the same reference and a
+redelivered request collapses onto the transfer it already committed, which is
+the behaviour you want from a retry. One rule covers both. The reference is
+stored under the reserved `REFERENCE_KEY` metadata key, so it is part of the
+content address and part of the audit record.
 
 ## Transfer Builder
 
@@ -180,27 +211,22 @@ A single transfer can contain multiple movements of different types. All
 movements execute atomically. A transfer with multiple movements is a compound
 journal entry; see [journaling.md](journaling.md).
 
-## Commit Paths
-
-### Saga commit (default)
+## Commit Path
 
 ```
-Transfer → resolve → Envelope → reserve → finalize(validate → write) → Receipt
+Transfer → resolve → Envelope → validate → atomic store commit → Receipt
 ```
 
-Resolution is read-only; `commit(transfer)` resolves then runs the two-step
-envelope saga (reserve → finalize) with automatic retry and LIFO compensation.
-Validation runs inside the finalize step, immediately before the writes.
+Resolution is read-only. `commit(transfer)` resolves, validates in the pure
+core, then hands the result to `CommitStore::commit_envelope`, one transaction
+that spends the consumed postings, inserts the created ones, stores the transfer
+and appends the event. The transaction re-checks double-spend, freeze/close and
+the overdraft floor inside itself, so those guards are strict rather than
+best-effort (ADR-0023).
 
-### Committing a pre-built envelope
-
-```
-Envelope → reserve → finalize(validate → write) → Receipt
-```
-
-`ledger.commit_envelope(envelope)` runs the same saga for an envelope you
-already hold (e.g. a hand-built multi-asset/FX envelope, or a reversal).
-`reverse()` uses it. There is no separate single-pass "atomic" path.
+`ledger.commit_envelope(envelope)` takes the same path for an envelope you
+already hold (a hand-built multi-asset or FX envelope, or a reversal), and
+`reverse()` uses it. There is one commit path.
 
 ## Reversal
 
@@ -219,8 +245,8 @@ validation steps are:
 1. Non-empty (must consume or create at least one posting)
 2. No duplicate consumed PostingIds
 3. All consumed postings exist in the immutable table (a `Posting` carries no
-   lifecycle state; double-spend safety is enforced by the reserve claim and the
-   finalize "all spent" guard, not by validation)
+   state, so double-spend safety is enforced by the commit transaction's own
+   delete, not by validation)
 5. All referenced accounts exist, not frozen, not closed
 6. Account snapshot pinning (if provided)
 7. Book policy (if a book is loaded): referenced assets/accounts/flags allowed

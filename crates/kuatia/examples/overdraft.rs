@@ -6,8 +6,6 @@
 //! cargo run -p kuatia --example overdraft
 //! ```
 
-use std::sync::Arc;
-
 use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
 use kuatia_core::*;
@@ -95,7 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Prints each posting with its lifecycle state, so a consumed positive and a
 /// created negative are visible side by side rather than inferred from balances.
 async fn print_postings(
-    ledger: &Arc<Ledger>,
+    ledger: &Ledger,
     account: AccountId,
     asset: AssetId,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -108,7 +106,7 @@ async fn print_postings(
     Ok(())
 }
 
-async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
+async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
     kuatia_storage_sql::install_drivers()?;
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
@@ -116,6 +114,6 @@ async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
         .await?;
     let store = SqlStore::new(pool);
     store.migrate().await?;
-    let ledger = Arc::new(Ledger::new(store));
+    let ledger = Ledger::new(store);
     Ok(ledger)
 }

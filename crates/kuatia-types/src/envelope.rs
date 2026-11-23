@@ -1,4 +1,4 @@
-//! The [`Envelope`] — the resolved, atomic unit produced by the saga pipeline.
+//! The [`Envelope`]: the atomic unit a [`Transfer`](crate::Transfer) resolves into.
 
 use crate::ids::{AccountId, AccountSnapshotId, BookId, PostingId};
 use crate::posting::NewPosting;
@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 /// Free-form key→value metadata.
 pub type Metadata = BTreeMap<String, Vec<u8>>;
 
-/// The unit of atomicity — all of its consumptions and creations apply together
-/// or not at all. This is the resolved, internal form produced by the saga
-/// pipeline from a [`Transfer`](crate::Transfer) intent.
+/// The unit of atomicity: all of its consumptions and creations apply together
+/// or not at all. This is the resolved, internal form that `resolve` produces
+/// from a [`Transfer`](crate::Transfer) intent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Posting ids consumed (spent) by this envelope.

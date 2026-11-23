@@ -3,8 +3,8 @@
 //!
 //! One concept, two computation strategies that must agree:
 //!
-//! - [`compute_balance`](Ledger::compute_balance) is **authoritative**: the sum
-//!   of the live (active or reserved) postings for one `(account, asset)`, always
+//! - [`balance_exact`](Ledger::balance_exact) is **authoritative**: the sum
+//!   of the live (unspent) postings for one `(account, asset)`, always
 //!   recomputed from the source of truth. It is what validation reads, what the
 //!   projector folds into snapshots, and what reconciliation checks against.
 //! - [`balance`](Ledger::balance) is the **everyday read**: the closest cache
@@ -12,7 +12,7 @@
 //!   its watermark.
 //!
 //! The module's core contract: summing every one of an account's transfer deltas
-//! equals its live-posting sum, so **`balance` always equals `compute_balance` at
+//! equals its live-posting sum, so **`balance` always equals `balance_exact` at
 //! rest**. Cache points are a pure optimization that shortens the tail;
 //! correctness never depends on them, and reconciliation re-derives the
 //! authoritative value to check against a cache point.
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use tracing::instrument;
 
 use kuatia_core::{AccountId, AssetId, Cent, PostingId};
-use kuatia_storage::store::{EnvelopeRecord, Store, TransferQuery};
+use kuatia_storage::store::{Store, TransferQuery, TransferRecord};
 
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
@@ -56,7 +56,7 @@ async fn fold_account_delta(
     store: &dyn Store,
     account: &AccountId,
     asset: &AssetId,
-    records: &[EnvelopeRecord],
+    records: &[TransferRecord],
 ) -> Result<(Cent, u64), LedgerError> {
     let mut delta = Cent::ZERO;
     let mut count: u64 = 0;
@@ -131,7 +131,7 @@ async fn fold_tail(
 /// not in process memory, so it dedups across every ledger instance and survives
 /// a restart, and it needs no lease, lock, or CAS (ADR-0019). `debounce_ms == 0`
 /// disables it (the reconcile path forces an append regardless).
-async fn append_cache_point(
+pub(super) async fn append_cache_point(
     store: &dyn Store,
     grace_ms: i64,
     min_new: u64,
@@ -174,15 +174,15 @@ async fn append_cache_point(
 }
 
 impl Ledger {
-    /// The authoritative balance: the sum of the live (active or reserved)
-    /// postings for one `(account, asset)`. This bypasses the cached projection
+    /// The authoritative balance: the sum of the live (unspent) postings for
+    /// one `(account, asset)`. This bypasses the cached projection
     /// and always recomputes from the source of truth, so it is what validation
     /// reads, what the projector folds into snapshots, and what reconciliation
     /// checks against. Still `O(live postings)`, but the SQL store adds them up
     /// inside the database rather than shipping every row here; prefer
     /// [`balance`](Ledger::balance) for the everyday read.
-    #[instrument(skip(self), name = "ledger.compute_balance")]
-    pub async fn compute_balance(
+    #[instrument(skip(self), name = "ledger.balance_exact")]
+    pub async fn balance_exact(
         &self,
         account: &AccountId,
         asset: &AssetId,
@@ -193,7 +193,7 @@ impl Ledger {
     /// The everyday balance read for one subaccount and asset (ADR-0019): the
     /// closest cache point (at or before now) plus the folded tail of transfers
     /// committed after its watermark. Always equal to
-    /// [`compute_balance`](Ledger::compute_balance) at rest, and faster once a
+    /// [`balance_exact`](Ledger::balance_exact) at rest, and faster once a
     /// cache point keeps the tail short. With no cache point yet it returns the
     /// authoritative live-posting sum directly (rather than folding the whole
     /// history) and bootstraps a cache point in the background. Once enough
@@ -216,7 +216,7 @@ impl Ledger {
                     None,
                 )
                 .await?;
-                if count >= self.snapshot_interval {
+                if count >= self.projection.snapshot_interval {
                     self.spawn_append(*account, *asset);
                 }
                 Ok(p.balance.checked_add(tail)?)
@@ -226,7 +226,7 @@ impl Ledger {
             // the background (the append itself gates on `snapshot_interval`, so a
             // small account never actually appends) so later reads use the tail.
             None => {
-                let balance = self.compute_balance(account, asset).await?;
+                let balance = self.balance_exact(account, asset).await?;
                 self.spawn_append(*account, *asset);
                 Ok(balance)
             }
@@ -297,8 +297,8 @@ impl Ledger {
     /// this process's memory.
     fn spawn_append(&self, account: AccountId, asset: AssetId) {
         let store = Arc::clone(&self.store);
-        let grace = self.projection_grace_ms;
-        let min_new = self.snapshot_interval;
+        let grace = self.projection.grace_ms;
+        let min_new = self.projection.snapshot_interval;
         tokio::spawn(async move {
             if let Err(err) =
                 append_cache_point(store.as_ref(), grace, min_new, grace, &account, &asset).await
@@ -308,19 +308,5 @@ impl Ledger {
                 tracing::warn!(?account, ?asset, error = %err, "balance projection append failed");
             }
         });
-    }
-
-    /// Append a cache point for one `(account, asset)` now (folding up to
-    /// `now − grace`), unconditionally. The read path appends lazily in the
-    /// background; this forces one (no debounce), exposed for tests and
-    /// reconciliation. Append-only: a repeat within the same grace-adjusted
-    /// millisecond is a no-op (the watermark is already covered), otherwise it
-    /// adds a fresh row.
-    pub async fn append_cache_point(
-        &self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<(), LedgerError> {
-        append_cache_point(self.store(), self.projection_grace_ms, 0, 0, account, asset).await
     }
 }

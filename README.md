@@ -26,9 +26,8 @@ reconstructs every balance, so the ledger is auditable by construction. See
 │                   kuatia (async)                    │
 │                                                     │
 │  Intent layer:  TransferBuilder + commit · balance  │
-│  Saga pipeline: resolve → reserve → validate → fin. │
-│  Raw pipeline:  load  →  plan  →  apply             │
-│  Saga steps:    legend step adapters                │
+│  Commit path:   resolve → validate → atomic commit  │
+│  Composition:   workflow::run_transfers (LIFO)      │
 ├─────────────────────────────────────────────────────┤
 │               kuatia-core (pure)                    │
 │                                                     │
@@ -47,19 +46,18 @@ reconstructs every balance, so the ledger is auditable by construction. See
 | **kuatia-core** | Pure, sans-IO decision logic — validation, hashing, posting selection. |
 | **kuatia-storage** | `Store` trait (7 sub-traits), `InMemoryStore`, `store_tests!` conformance macro. |
 | **kuatia-storage-sql** | SQL-backed `Store` — SQLite and PostgreSQL via sqlx. |
-| **kuatia** | Async resource layer — `Ledger`, saga commit pipeline, intent-layer API. |
+| **kuatia** | Async resource layer: `Ledger`, the atomic commit engine, intent-layer API. |
 
 ## Quick Example
 
 ```rust
-use std::sync::Arc;
 use kuatia::ledger::Ledger;
 use kuatia::mem_store::InMemoryStore;
 use kuatia_core::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    let ledger = Ledger::new(InMemoryStore::new());
 
     let usd = AssetId::new(1);
     let alice = AccountId::new(1);

@@ -1,6 +1,6 @@
 # Reservation protocol and the posting lifecycle
 
-* Status: accepted
+* Status: superseded by ADR-0025
 * Authors: Cesar Rodas
 * Date: 2026-06-29
 * Targeted modules: `kuatia-types` (`PostingStatus`, `ReservationId`),

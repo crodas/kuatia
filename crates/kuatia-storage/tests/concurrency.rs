@@ -1,24 +1,43 @@
-//! Concurrency tests for `InMemoryStore` primitives.
+//! Concurrency tests for `InMemoryStore`.
 //!
 //! The generated conformance suite drives the store through a single `&store`,
-//! so it never exercises two callers racing on the same rows. `reserve_postings`
-//! is a single-winner claim primitive: it must move each active posting into the
-//! reserved index for exactly one caller, even when many callers target the same
-//! postings at once.
+//! so it never exercises two callers racing on the same rows. The atomic commit
+//! is the single-winner claim: of many commits consuming one posting, exactly
+//! one may apply.
 
 #![allow(missing_docs)]
 
 use std::sync::Arc;
 
+use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::mem_store::InMemoryStore;
-use kuatia_storage::store::PostingStore;
+use kuatia_storage::store::{
+    AccountStore, CommitOutcome, CommitRejection, CommitRequest, CommitStore, TransferRecord,
+    TransitionOutcome,
+};
+use kuatia_storage::store_tests::{seed_live, state_of};
 use kuatia_types::*;
+use std::collections::BTreeMap;
 
-fn posting(index: u16) -> Posting {
+fn account(id: i64) -> Account {
+    Account {
+        id: AccountId::new(id),
+        version: 1,
+        flags: AccountFlags::empty(),
+        book: BookId(0),
+        metadata: BTreeMap::new(),
+    }
+}
+
+/// The posting every racing commit tries to spend. Its transfer id is marked so
+/// it cannot equal a racing task's own transfer id: a commit that consumed and
+/// re-created the same posting id would leave it spendable again, and a second
+/// task could then legitimately win too.
+fn funded() -> Posting {
     Posting::new(
         PostingId {
-            transfer: EnvelopeId([1; 32]),
-            index,
+            transfer: TransferId([0xAA; 32]),
+            index: 0,
         },
         AccountId::new(1),
         AssetId::new(1),
@@ -26,48 +45,158 @@ fn posting(index: u16) -> Posting {
     )
 }
 
-/// Many tasks concurrently reserve the same set of postings, each with its own
-/// reservation id. Reservation is a claim, so each posting may be reserved by
-/// exactly one task: the per-task counts sum to the number of postings, and
-/// every posting ends reserved.
+/// Many tasks concurrently commit transfers that all consume the same posting.
+/// The commit's delete is the atomic claim, so exactly one task may apply and
+/// every other must be refused as a double spend.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_reserve_claims_each_posting_once() {
-    const POSTINGS: u16 = 32;
-    const TASKS: i64 = 8;
+async fn concurrent_commits_spend_a_posting_once() {
+    const TASKS: u8 = 8;
 
     let store = Arc::new(InMemoryStore::new());
-    let all: Vec<Posting> = (0..POSTINGS).map(posting).collect();
-    store.insert_postings(&all).await.unwrap();
-
-    let ids: Vec<PostingId> = all.iter().map(|p| p.id).collect();
+    for id in [1, 2] {
+        store.create_account(account(id)).await.unwrap();
+    }
+    let p = funded();
+    seed_live(store.as_ref(), 1, std::slice::from_ref(&p)).await;
 
     let mut handles = Vec::new();
     for t in 0..TASKS {
         let store = Arc::clone(&store);
-        let ids = ids.clone();
         handles.push(tokio::spawn(async move {
+            let tid = TransferId([t; 32]);
+            let create = vec![Posting::new(
+                PostingId {
+                    transfer: tid,
+                    index: 0,
+                },
+                AccountId::new(2),
+                AssetId::new(1),
+                Cent::from(100),
+            )];
+            let involved = [AccountId::new(1), AccountId::new(2)];
             store
-                .reserve_postings(&ids, ReservationId::new(t + 1))
+                .commit_envelope(CommitRequest {
+                    transfer_id: tid,
+                    consume: &[p.id],
+                    create: &create,
+                    record: TransferRecord {
+                        envelope: Envelope::default(),
+                        receipt: Receipt { transfer_id: tid },
+                        created_at: 1000,
+                    },
+                    involved: &involved,
+                    event: LedgerEvent {
+                        seq: 0,
+                        timestamp: 1000,
+                        kind: LedgerEventKind::TransferCommitted { transfer_id: tid },
+                    },
+                })
                 .await
                 .unwrap()
         }));
     }
 
-    let mut total_reserved: u64 = 0;
+    let mut committed = 0;
+    let mut rejected = 0;
     for h in handles {
-        total_reserved += h.await.unwrap();
+        match h.await.unwrap() {
+            CommitOutcome::Committed(_) => committed += 1,
+            CommitOutcome::Rejected(CommitRejection::DoubleSpend(id)) => {
+                assert_eq!(id, p.id);
+                rejected += 1;
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
-    assert_eq!(
-        total_reserved, POSTINGS as u64,
-        "each posting is reserved by exactly one task"
-    );
+    assert_eq!(committed, 1, "exactly one commit claims the posting");
+    assert_eq!(rejected, i32::from(TASKS) - 1);
+    assert_eq!(state_of(store.as_ref(), p.id).await, PostingState::Spent);
+}
 
-    let states = store.get_posting_states(&ids).await.unwrap();
-    assert!(
-        states
-            .iter()
-            .all(|s| matches!(s, PostingState::Reserved(_))),
-        "every posting ends reserved"
-    );
+/// Commits and account transitions race on the same account. Both take the
+/// account guard before any other, so the two atomic writers must not deadlock,
+/// and whichever order they take, the commit either applied before the freeze or
+/// was refused by it: a half-applied state is not reachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commit_and_transition_do_not_deadlock() {
+    let store = Arc::new(InMemoryStore::new());
+    for id in [1, 2] {
+        store.create_account(account(id)).await.unwrap();
+    }
+    let p = funded();
+    seed_live(store.as_ref(), 1, std::slice::from_ref(&p)).await;
+
+    let committer = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let tid = TransferId([21; 32]);
+            let create = vec![Posting::new(
+                PostingId {
+                    transfer: tid,
+                    index: 0,
+                },
+                AccountId::new(2),
+                AssetId::new(1),
+                Cent::from(100),
+            )];
+            let involved = [AccountId::new(1), AccountId::new(2)];
+            store
+                .commit_envelope(CommitRequest {
+                    transfer_id: tid,
+                    consume: &[p.id],
+                    create: &create,
+                    record: TransferRecord {
+                        envelope: Envelope::default(),
+                        receipt: Receipt { transfer_id: tid },
+                        created_at: 1000,
+                    },
+                    involved: &involved,
+                    event: LedgerEvent {
+                        seq: 0,
+                        timestamp: 1000,
+                        kind: LedgerEventKind::TransferCommitted { transfer_id: tid },
+                    },
+                })
+                .await
+                .unwrap()
+        })
+    };
+
+    let freezer = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let mut next = account(2);
+            next.version = 2;
+            next.flags = AccountFlags::FROZEN;
+            store
+                .commit_transition(
+                    next,
+                    LedgerEvent {
+                        seq: 0,
+                        timestamp: 2000,
+                        kind: LedgerEventKind::AccountFrozen {
+                            account_id: AccountId::new(2),
+                            version: 2,
+                        },
+                    },
+                )
+                .await
+                .unwrap()
+        })
+    };
+
+    let commit = committer.await.unwrap();
+    assert_eq!(freezer.await.unwrap(), TransitionOutcome::Applied);
+
+    match commit {
+        CommitOutcome::Committed(_) => {
+            assert_eq!(state_of(store.as_ref(), p.id).await, PostingState::Spent)
+        }
+        CommitOutcome::Rejected(CommitRejection::AccountFrozen(id)) => {
+            assert_eq!(id, AccountId::new(2));
+            assert_eq!(state_of(store.as_ref(), p.id).await, PostingState::Live);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
 }

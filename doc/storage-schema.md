@@ -3,7 +3,7 @@
 Reference for the tables `kuatia-storage-sql` creates. This is the composed
 end-state after replaying every migration in
 `crates/kuatia-storage-sql/src/migrations/` (`001_init` through
-`011_native_amounts`) plus the `_migrations` bookkeeping table created in
+`012_drop_reservation`) plus the `_migrations` bookkeeping table created in
 `crates/kuatia-storage-sql/src/migrate.rs`. It is a living reference: update it
 when a migration lands. For *why* the schema looks this way, see the ADRs it
 links to, not this file.
@@ -74,7 +74,6 @@ erDiagram
         BIGINT subaccount
         INTEGER asset
         AMOUNT value
-        BIGINT reservation
     }
     transfers {
         TEXT id PK
@@ -100,10 +99,6 @@ erDiagram
         INTEGER asset
         AMOUNT balance
         BIGINT watermark
-    }
-    sagas {
-        BIGINT id PK
-        TEXT data
     }
     events {
         BIGINT seq PK
@@ -168,30 +163,29 @@ never `UPDATE`.
 
 A posting is a signed amount of one asset owned by one (sub)account, identified
 by `(transfer_id, idx)`. The immutable `postings` record is the historical source
-of truth; one `live_postings` hot table carries a full row copy of the live set
-(spendable + reserved), so spendable reads never merge back to history. Lifecycle
-state is *derived* from `live_postings` membership plus its `reservation` column:
-present with `reservation` NULL = Active, present with a reservation = Reserved,
-in `postings` only = Spent, absent = Missing. Owned by `posting.rs`
-(`PostingStore`). See
+of truth; one `live_postings` hot table carries a full row copy of the unspent
+set, so spendable reads never merge back to history. State is *derived* from
+`live_postings` membership: present = Live, in `postings` only = Spent, absent =
+Missing. Owned by `posting.rs` (`PostingStore`). See
 [ADR-0016 (immutable postings + index tables)](adr/0016-immutable-postings-index-tables.md),
 [ADR-0017 (full-row hot copies)](adr/0017-correctness-first-append-only-hot-indexes.md),
 [ADR-0022 (merged hot index)](adr/0022-merged-live-postings-hot-index.md),
-[ADR-0006 (reservation protocol)](adr/0006-reservation-protocol-posting-lifecycle.md).
+[ADR-0025 (one live set)](adr/0025-one-live-set-no-reservations.md).
 
 **Why one hot table with full-row copies?** The index originally held only ids in
 two tables ([ADR-0016](adr/0016-immutable-postings-index-tables.md));
 [ADR-0017](adr/0017-correctness-first-append-only-hot-indexes.md) switched to
-full-row copies, and [ADR-0022](adr/0022-merged-live-postings-hot-index.md) merged
-the active and reserved tables into one `live_postings` (a nullable `reservation`
-replaces the two-table split). The hot read is "what can this account spend in
+full-row copies, [ADR-0022](adr/0022-merged-live-postings-hot-index.md) merged the
+active and reserved tables into one `live_postings`, and
+[ADR-0025](adr/0025-one-live-set-no-reservations.md) dropped the `reservation`
+column that had distinguished them. The hot read is "what can this account spend in
 this asset" (`get_postings_by_account`, `query_postings`, and the balance sum):
 carrying the data columns lets `live_postings` hold `idx_live_owner(owner,
 subaccount, asset)`, so a live read is one index scan on a small table with no
 join back to history and no `UNION` (the index *is* the table). The duplication
-is safe because the copied columns are immutable: `postings` rows never change and
-reserve/release only flip the `reservation` column, so a copy can never drift from
-its value row. And it is bounded and disposable: only the live set is duplicated
+is safe because the copied columns are immutable: a `live_postings` row is
+inserted and deleted but never updated, and `postings` rows never change, so a
+copy can never drift from its value row. And it is bounded and disposable: only the live set is duplicated
 (spent postings live in `postings` alone), and `live_postings` is rebuildable from
 `postings` and the transfer log, so a corrupt hot table is a drop-and-rebuild,
 not data loss.
@@ -214,12 +208,9 @@ The immutable record. A row here that is absent from `live_postings` is Spent.
 
 ### `live_postings`
 
-The live-set hot copy: the six data columns plus a nullable `reservation`. A
-posting is here while it is spendable or reserved; `reservation IS NULL` = Active,
-a set `reservation` = Reserved (set only by the generic `reserve_postings`
-primitive, unused by the atomic commit path). An atomic commit deletes the
-consumed row directly (→ Spent). Rebuildable from `postings` and the transfer
-log.
+The live-set hot copy. A posting is here while it is spendable, and an atomic
+commit deletes the consumed row directly (→ Spent), so membership is the whole of
+its state. Rebuildable from `postings` and the transfer log.
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -229,7 +220,6 @@ log.
 | `subaccount` | `BIGINT` | | Owning subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
 | `value` | `NUMERIC(39,0)` / `BLOB` | | Signed `Cent`, stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. |
-| `reservation` | `BIGINT` | | Nullable: NULL = Active, set = the `ReservationId` holding this posting (Reserved). |
 
 - **Primary key**: `(transfer_id, idx)`.
 - **Index**: `idx_live_owner (owner, subaccount, asset)`.

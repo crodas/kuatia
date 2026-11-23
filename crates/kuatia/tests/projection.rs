@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use kuatia::ledger::Ledger;
+use kuatia::ledger::{Ledger, ProjectionConfig};
 use kuatia::mem_store::InMemoryStore;
 use kuatia_core::*;
 
@@ -66,7 +66,7 @@ async fn pay(ledger: &Arc<Ledger>, from: i64, to: i64, amount: i64) {
 /// for every account, at every asset it might hold.
 async fn assert_projection_matches(ledger: &Arc<Ledger>, ids: &[i64]) {
     for &id in ids {
-        let authoritative = ledger.compute_balance(&account(id), &usd()).await.unwrap();
+        let authoritative = ledger.balance_exact(&account(id), &usd()).await.unwrap();
         let projected = ledger.balance(&account(id), &usd()).await.unwrap();
         assert_eq!(
             projected, authoritative,
@@ -104,7 +104,12 @@ async fn projected_balance_matches_live_sum_without_refresh() {
 /// point with an empty tail.
 #[tokio::test]
 async fn append_cache_point_snapshots_balance_and_preserves_answer() {
-    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_grace_ms(0));
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            grace_ms: 0,
+            ..ProjectionConfig::default()
+        },
+    ));
     no_overdraft(&ledger, 1).await;
     no_overdraft(&ledger, 2).await;
     overdraft(&ledger, 99).await;
@@ -114,6 +119,7 @@ async fn append_cache_point_snapshots_balance_and_preserves_answer() {
     pay(&ledger, 1, 2, 100).await;
 
     ledger
+        .projection()
         .append_cache_point(&account(1), &usd())
         .await
         .unwrap();
@@ -160,11 +166,12 @@ async fn commit_does_not_write_cache_point() {
 /// runtime it runs when we yield).
 #[tokio::test]
 async fn read_appends_cache_point_after_interval() {
-    let ledger = Arc::new(
-        Ledger::new(InMemoryStore::new())
-            .with_projection_grace_ms(0)
-            .with_snapshot_interval(1),
-    );
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            grace_ms: 0,
+            snapshot_interval: 1,
+        },
+    ));
     no_overdraft(&ledger, 1).await;
     no_overdraft(&ledger, 2).await;
     overdraft(&ledger, 99).await;
@@ -196,7 +203,7 @@ async fn read_appends_cache_point_after_interval() {
     );
     assert_eq!(
         ledger.balance(&account(1), &usd()).await.unwrap(),
-        ledger.compute_balance(&account(1), &usd()).await.unwrap()
+        ledger.balance_exact(&account(1), &usd()).await.unwrap()
     );
 }
 
@@ -205,11 +212,12 @@ async fn read_appends_cache_point_after_interval() {
 /// is what keeps a hot, frequently-read account from appending near-duplicates).
 #[tokio::test]
 async fn read_below_interval_appends_nothing() {
-    let ledger = Arc::new(
-        Ledger::new(InMemoryStore::new())
-            .with_projection_grace_ms(0)
-            .with_snapshot_interval(1_000),
-    );
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            grace_ms: 0,
+            snapshot_interval: 1_000,
+        },
+    ));
     no_overdraft(&ledger, 1).await;
     no_overdraft(&ledger, 2).await;
     overdraft(&ledger, 99).await;
@@ -221,7 +229,7 @@ async fn read_below_interval_appends_nothing() {
     let bal = ledger.balance(&account(1), &usd()).await.unwrap();
     assert_eq!(
         bal,
-        ledger.compute_balance(&account(1), &usd()).await.unwrap()
+        ledger.balance_exact(&account(1), &usd()).await.unwrap()
     );
 
     // Even after the background task has every chance to run, no cache point was
@@ -262,7 +270,7 @@ async fn snapshot_plus_nonempty_tail_matches_live_sum() {
     // authoritative batch-1 sum (folded by the ledger, not by hand); its watermark
     // is a time at or after every batch-1 commit. Appended directly so the
     // watermark is controlled, independent of the lazy read-path grace.
-    let snapshot = ledger.compute_balance(&account(1), &usd()).await.unwrap();
+    let snapshot = ledger.balance_exact(&account(1), &usd()).await.unwrap();
     let watermark = unix_millis_now();
     ledger
         .store()
@@ -282,7 +290,7 @@ async fn snapshot_plus_nonempty_tail_matches_live_sum() {
 
     // The read is snapshot + folded tail, and still equals the live sum.
     let projected = ledger.balance(&account(1), &usd()).await.unwrap();
-    let authoritative = ledger.compute_balance(&account(1), &usd()).await.unwrap();
+    let authoritative = ledger.balance_exact(&account(1), &usd()).await.unwrap();
     assert_eq!(
         projected, authoritative,
         "snapshot + non-empty tail diverged from the live sum"
@@ -329,7 +337,12 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
     // point. The snapshot-plus-non-empty-tail path (a real snapshot with commits
     // folded on top) is covered deterministically by
     // `snapshot_plus_nonempty_tail_matches_live_sum`.
-    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_snapshot_interval(4));
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            snapshot_interval: 4,
+            ..ProjectionConfig::default()
+        },
+    ));
 
     // Accounts under test, including two subaccounts and both overdraft kinds.
     let no_overdraft_ids = [
@@ -372,7 +385,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
     let assets = [AssetId::new(1), AssetId::new(2)];
 
     let mut rng = Rng(0x9e3779b97f4a7c15);
-    let mut receipts: Vec<EnvelopeId> = Vec::new();
+    let mut receipts: Vec<TransferId> = Vec::new();
 
     for _ in 0..300 {
         let asset = assets[rng.below(assets.len() as u64) as usize];
@@ -428,7 +441,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
         // the authoritative live-posting sum for every (account, asset).
         for account in accounts.iter().chain(std::iter::once(&ext)) {
             for asset in &assets {
-                let authoritative = ledger.compute_balance(account, asset).await.unwrap();
+                let authoritative = ledger.balance_exact(account, asset).await.unwrap();
                 let projected = ledger.balance(account, asset).await.unwrap();
                 assert_eq!(
                     projected, authoritative,

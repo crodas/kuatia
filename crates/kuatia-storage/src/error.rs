@@ -5,11 +5,10 @@ use std::fmt;
 
 /// Errors produced by [`Store`](crate::store::Store) implementations.
 ///
-/// The store is a dumb instruction follower: writes report affected-row counts,
-/// not semantic verdicts, so there are no "posting not active"/"reservation
-/// mismatch"/"cas conflict"/"already exists"/"version conflict" variants — every
-/// caller derives those from counts. The only outcomes a write can report are a
-/// count and an I/O fault. [`Misconfigured`](Self::Misconfigured) is not a write
+/// A `StoreError` is an I/O fault, never a domain verdict: a commit reports a
+/// refusal as a typed [`CommitRejection`](crate::store::CommitRejection) and the
+/// count-returning writes report a count, so there is no "already exists" or
+/// "version conflict" variant for a caller to match on here. [`Misconfigured`](Self::Misconfigured) is not a write
 /// outcome at all: it reports that the backend was never set up correctly, which
 /// no amount of retrying will fix.
 #[derive(Debug, Clone)]

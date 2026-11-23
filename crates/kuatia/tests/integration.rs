@@ -261,6 +261,78 @@ async fn idempotent_commit() {
     );
 }
 
+/// A deposit consumes nothing, so two of the same amount to the same account
+/// are byte-identical and the second is a replay. This is the case a reference
+/// exists for, and the case that loses money without one.
+#[tokio::test]
+async fn identical_deposits_need_a_reference_to_both_land() {
+    let ledger = setup_ledger().await;
+    let plain = || {
+        TransferBuilder::new()
+            .deposit(account(1), usd(), Cent::from(100), external())
+            .unwrap()
+            .build()
+    };
+
+    let first = ledger.commit(plain()).await.unwrap();
+    let second = ledger.commit(plain()).await.unwrap();
+    assert_eq!(
+        first.transfer_id, second.transfer_id,
+        "identical deposits are one transfer"
+    );
+    assert_eq!(
+        ledger.balance(&account(1), &usd()).await.unwrap(),
+        Cent::from(100),
+        "the second deposit was a replay, not a second credit"
+    );
+
+    let referenced = |r: &str| {
+        TransferBuilder::new()
+            .deposit(account(1), usd(), Cent::from(100), external())
+            .unwrap()
+            .reference(r)
+            .build()
+    };
+    let a = ledger.commit(referenced("top-up-1")).await.unwrap();
+    let b = ledger.commit(referenced("top-up-2")).await.unwrap();
+    assert_ne!(a.transfer_id, b.transfer_id);
+    assert_eq!(
+        ledger.balance(&account(1), &usd()).await.unwrap(),
+        Cent::from(300),
+        "distinct references make distinct transfers"
+    );
+
+    // Repeating a reference is how a retry stays idempotent.
+    let replay = ledger.commit(referenced("top-up-2")).await.unwrap();
+    assert_eq!(replay.transfer_id, b.transfer_id);
+    assert_eq!(
+        ledger.balance(&account(1), &usd()).await.unwrap(),
+        Cent::from(300)
+    );
+}
+
+/// A payment distinguishes itself: the second consumes the change the first
+/// created, so it hashes differently with no reference set.
+#[tokio::test]
+async fn identical_payments_are_distinct_without_a_reference() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, account(1), usd(), Cent::from(100), external()).await;
+
+    let pay_ten = || {
+        TransferBuilder::new()
+            .pay(account(1), account(2), usd(), Cent::from(10))
+            .build()
+    };
+    let first = ledger.commit(pay_ten()).await.unwrap();
+    let second = ledger.commit(pay_ten()).await.unwrap();
+
+    assert_ne!(first.transfer_id, second.transfer_id);
+    assert_eq!(
+        ledger.balance(&account(2), &usd()).await.unwrap(),
+        Cent::from(20)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Overdraft prevention
 // ---------------------------------------------------------------------------
@@ -408,12 +480,12 @@ async fn fx_trade_via_market_account() {
     // Build the atomic envelope manually since it spans two assets
     let a1_usd_postings = ledger
         .store()
-        .get_postings_by_account(1, None, Some(&usd()), PostingFilter::Active)
+        .get_postings_by_account(1, None, Some(&usd()), PostingFilter::Live)
         .await
         .unwrap();
     let fx_eur_postings = ledger
         .store()
-        .get_postings_by_account(50, None, Some(&eur()), PostingFilter::Active)
+        .get_postings_by_account(50, None, Some(&eur()), PostingFilter::Live)
         .await
         .unwrap();
 
@@ -528,28 +600,20 @@ async fn close_account_with_balance_rejected() {
     );
 }
 
+/// Paying the whole balance leaves no change posting, so the account holds
+/// nothing live and closing it is allowed: spent postings do not block close.
 #[tokio::test]
-async fn close_rejects_reserved_postings() {
+async fn close_succeeds_once_postings_are_spent() {
     let ledger = setup_ledger().await;
 
     deposit(&ledger, account(1), usd(), Cent::from(100), external()).await;
+    let transfer = TransferBuilder::new()
+        .pay(account(1), account(2), usd(), Cent::from(100))
+        .build();
+    ledger.commit(transfer).await.unwrap();
 
-    // Reserve the account's only posting (a transfer in flight): move it from
-    // the active index into the reserved index.
-    let postings = ledger
-        .store()
-        .get_postings_by_account(1, None, Some(&usd()), PostingFilter::Active)
-        .await
-        .unwrap();
-    ledger
-        .store()
-        .reserve_postings(&[postings[0].id], ReservationId::new(1))
-        .await
-        .unwrap();
-
-    // Close must reject: the posting is live (reserved), not spent.
-    let result = ledger.close(&account(1)).await;
-    assert!(result.is_err());
+    ledger.close(&account(1)).await.unwrap();
+    assert!(ledger.get_account(&account(1)).await.unwrap().is_closed());
 }
 
 #[tokio::test]
@@ -597,7 +661,7 @@ async fn postings_returns_all_postings() {
     let with_state = ledger.postings_with_state(&account(1)).await.unwrap();
     let active: Vec<_> = with_state
         .iter()
-        .filter(|(_, s)| *s == PostingState::Active)
+        .filter(|(_, s)| *s == PostingState::Live)
         .collect();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].0.value, Cent::from(40));
@@ -776,7 +840,7 @@ async fn overdraft_creates_negative_posting() {
     // A negative posting now backs the overdraft.
     let postings = ledger
         .store()
-        .get_postings_by_account(10, None, Some(&usd()), PostingFilter::Active)
+        .get_postings_by_account(10, None, Some(&usd()), PostingFilter::Live)
         .await
         .unwrap();
     assert!(postings.iter().any(|p| p.value == Cent::from(-50)));
@@ -888,7 +952,7 @@ async fn transfer_in_missing_named_book_is_rejected() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn identical_transfers_share_envelope_id() {
+async fn identical_transfers_share_transfer_id() {
     // Two independently-built default-book transfers must hash identically.
     let a = TransferBuilder::new()
         .pay(account(1), account(2), usd(), Cent::from(10))

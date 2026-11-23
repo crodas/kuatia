@@ -9,8 +9,8 @@
 ### Posting
 
 A signed amount of one asset owned by one account. The fundamental unit of
-value in the ledger. Postings are immutable once created. Consumed postings
-are marked `Inactive` but never deleted.
+value in the ledger. Postings are immutable once created. A consumed posting
+leaves the live index but is never deleted from the record.
 
 - **Positive posting**: value controlled by the account.
 - **Negative posting**: an offset position, allowed on any account that permits
@@ -18,15 +18,15 @@ are marked `Inactive` but never deleted.
   issuance, external flow, boundary/system balancing, or an overdraft. An
   account that forbids overdraft may not hold one.
 
-Lifecycle: `Active` → `PendingInactive` (reserved by a saga, stamped with its
-`ReservationId`) → `Inactive` (consumed). **Ledger balance** sums
-`Active + PendingInactive` postings; **available balance** sums only `Active`
-(postings reserved for an in-flight transfer are not available to spend).
+State: `Live` (unspent) → `Spent` (consumed by a committed transfer), derived
+from live-index membership rather than stored. **Balance** sums the live
+postings; there is nothing between the two states, so what an account holds and
+what it can spend are the same set.
 
 ### Account
 
 A versioned entity that owns postings. Balance is never stored. It is always
-the sum of non-inactive postings for a given (account, asset) pair.
+the sum of the live postings for a given (account, asset) pair.
 
 Accounts have **flags** (lifecycle, the `DEBIT_MUST_NOT_EXCEED_CREDIT` balance
 constraint, and user-defined bits) and a **book** assignment.

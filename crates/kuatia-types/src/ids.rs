@@ -55,7 +55,7 @@ pub struct AssetId(pub u32);
 /// serialization. This makes the id both the idempotency key and the
 /// tamper-evidence artifact.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct EnvelopeId(pub [u8; 32]);
+pub struct TransferId(pub [u8; 32]);
 
 /// Uniquely identifies a posting within the ledger. The `(transfer, index)` pair
 /// ties every posting back to the transfer that created it, which is the basis
@@ -63,7 +63,7 @@ pub struct EnvelopeId(pub [u8; 32]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PostingId {
     /// The transfer that created this posting.
-    pub transfer: EnvelopeId,
+    pub transfer: TransferId,
     /// Zero-based position within the transfer's created postings.
     pub index: u16,
 }
@@ -71,19 +71,6 @@ pub struct PostingId {
 /// Identifies a book — a named scope for transfers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BookId(pub i64);
-
-/// Identifies a reservation — the owner token recorded in the reserved index
-/// while a posting is claimed, so only the saga that reserved it may finalize
-/// or release it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ReservationId(pub i64);
-
-/// Identifies an account-version transition's write-ahead record. A distinct
-/// type from [`ReservationId`] so a transition does not masquerade as a
-/// reservation, but drawn from the same generator (see [`ReservationId::default`])
-/// so the two write-ahead kinds share one collision-free id space.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TransitionId(pub i64);
 
 // ---------------------------------------------------------------------------
 // Debug impls for identifiers
@@ -105,9 +92,9 @@ impl fmt::Debug for AssetId {
     }
 }
 
-impl fmt::Debug for EnvelopeId {
+impl fmt::Debug for TransferId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "EnvelopeId({})", hex(&self.0))
+        write!(f, "TransferId({})", hex(&self.0))
     }
 }
 
@@ -123,18 +110,6 @@ impl fmt::Debug for PostingId {
 impl fmt::Debug for BookId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "BookId({})", self.0)
-    }
-}
-
-impl fmt::Debug for ReservationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ReservationId({})", self.0)
-    }
-}
-
-impl fmt::Debug for TransitionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TransitionId({})", self.0)
     }
 }
 
@@ -197,7 +172,7 @@ impl AssetId {
 }
 
 /// The implicit book used when a transfer does not name one. Fixed so that two
-/// otherwise-identical transfers hash to the same [`EnvelopeId`] — a random
+/// otherwise-identical transfers hash to the same [`TransferId`] — a random
 /// default would break content-addressed idempotency.
 pub const DEFAULT_BOOK: BookId = BookId(0);
 
@@ -223,42 +198,5 @@ impl BookId {
         // a per-thread generator can repeat an id on another thread.
         static GEN: AutoId = AutoId::new();
         Self(GEN.next())
-    }
-}
-
-impl ReservationId {
-    /// Create a `ReservationId` from an `i64`.
-    pub const fn new(id: i64) -> Self {
-        Self(id)
-    }
-}
-
-/// The one process-global id source behind every write-ahead saga key —
-/// reservation ids and transition ids alike. One atomic counter, not one per
-/// thread: a `thread_local` generator lets two sagas on different threads mint
-/// the same id within a millisecond, which collapses the reservation-ownership
-/// check and allows a double-spend under concurrency. Sharing it across both
-/// kinds is also what keeps their keys unique in the single saga keyspace.
-fn next_saga_id() -> i64 {
-    static GEN: AutoId = AutoId::new();
-    GEN.next()
-}
-
-impl Default for ReservationId {
-    fn default() -> Self {
-        Self(next_saga_id())
-    }
-}
-
-impl TransitionId {
-    /// Create a `TransitionId` from an `i64`.
-    pub const fn new(id: i64) -> Self {
-        Self(id)
-    }
-}
-
-impl Default for TransitionId {
-    fn default() -> Self {
-        Self(next_saga_id())
     }
 }

@@ -10,20 +10,20 @@ macro that any backend can use to validate its implementation.
 
 | Trait | Purpose |
 |-------|---------|
-| `AccountStore` | Account CRUD and versioning |
-| `PostingStore` | Posting reads + generic lifecycle primitives (`reserve`/`release`/`deactivate`/`insert`) |
-| `TransferStore` | Transfer persistence (`store_transfer`) and queries |
+| `AccountStore` | Account creation and version reads |
+| `PostingStore` | Posting reads and the live balance |
+| `TransferStore` | Committed transfer reads and queries |
 | `CommitStore` | The atomic commit boundary: `commit_envelope` / `commit_transition` (ADR-0023) |
 | `EventStore` | Append-only ledger event log (idempotent on a per-transfer dedup key) |
 | `BookStore` | Book (transfer policy scope) persistence |
+| `BalanceProjectionStore` | Append-only balance cache points (ADR-0019) |
 
-A transfer is committed atomically through `CommitStore::commit_envelope`, which
-applies the whole envelope in one transaction and re-checks double-spend,
-freeze/close, and the overdraft floor inside it. The remaining posting/account
-write methods are **dumb instructions**: each applies one update and returns the
-**number of affected rows** (or an I/O error), never interpreting the count.
+Every posting and account-version write goes through `CommitStore`, which
+applies a whole transfer or a whole transition in one transaction and re-checks
+double-spend, freeze/close, and the overdraft floor inside it. A backend has no
+other way to change a posting, so no caller can leave half a transfer applied.
 
-`Store` is a blanket trait — any type implementing the sub-traits is a `Store`.
+`Store` is a blanket trait: any type implementing the sub-traits is a `Store`.
 
 ## Conformance testing
 

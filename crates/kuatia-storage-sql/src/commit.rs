@@ -24,7 +24,7 @@ use kuatia_types::*;
 use crate::SqlStore;
 use crate::posting::{MAX_IDS_PER_QUERY, id_predicate, live_balance_sql};
 use crate::row::{
-    bind_money, deserialize_json, envelope_id_to_hex, row_to_account, row_to_cent, serialize_json,
+    bind_money, deserialize_json, row_to_account, row_to_cent, serialize_json, transfer_id_to_hex,
 };
 
 fn internal(e: impl std::fmt::Display) -> StoreError {
@@ -126,7 +126,7 @@ fn bind_ids<'q>(
 ) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
     for id in ids {
         q = q
-            .bind(envelope_id_to_hex(&id.transfer))
+            .bind(transfer_id_to_hex(&id.transfer))
             .bind(id.index as i16);
     }
     q
@@ -138,7 +138,7 @@ impl CommitStore for SqlStore {
         let lock = self.dialect.lock_clause();
         let mut tx = self.pool.begin().await.map_err(internal)?;
 
-        let tid_hex = envelope_id_to_hex(&req.transfer_id);
+        let tid_hex = transfer_id_to_hex(&req.transfer_id);
 
         // Idempotency: an already-committed transfer returns its receipt.
         if let Some(row) = sqlx::query(&format!(
@@ -181,7 +181,7 @@ impl CommitStore for SqlStore {
         let mut touched: HashSet<(AccountId, AssetId)> = HashSet::new();
         for chunk in req.consume.chunks(MAX_IDS_PER_QUERY) {
             let sql = format!(
-                "SELECT transfer_id, idx, owner, subaccount, asset FROM live_postings WHERE ({}) AND reservation IS NULL{lock}",
+                "SELECT transfer_id, idx, owner, subaccount, asset FROM live_postings WHERE ({}){lock}",
                 id_predicate(chunk.len(), 1)
             );
             let rows = bind_ids(sqlx::query(&sql), chunk)
@@ -204,7 +204,7 @@ impl CommitStore for SqlStore {
         if let Some(missing) = req
             .consume
             .iter()
-            .find(|id| !present.contains(&(envelope_id_to_hex(&id.transfer), id.index as i16)))
+            .find(|id| !present.contains(&(transfer_id_to_hex(&id.transfer), id.index as i16)))
         {
             return Ok(CommitOutcome::Rejected(CommitRejection::DoubleSpend(
                 *missing,
@@ -212,7 +212,7 @@ impl CommitStore for SqlStore {
         }
         for chunk in req.consume.chunks(MAX_IDS_PER_QUERY) {
             let sql = format!(
-                "DELETE FROM live_postings WHERE ({}) AND reservation IS NULL",
+                "DELETE FROM live_postings WHERE ({})",
                 id_predicate(chunk.len(), 1)
             );
             bind_ids(sqlx::query(&sql), chunk)
@@ -223,7 +223,7 @@ impl CommitStore for SqlStore {
 
         // Insert and activate the created postings.
         for p in req.create {
-            let hex = envelope_id_to_hex(&p.id.transfer);
+            let hex = transfer_id_to_hex(&p.id.transfer);
             let sql = format!(
                 "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ($1, $2, $3, $4, $5, {}) ON CONFLICT (transfer_id, idx) DO NOTHING",
                 self.dialect.money_bind(6)
@@ -239,7 +239,7 @@ impl CommitStore for SqlStore {
                 .await
                 .map_err(internal)?;
             let sql = format!(
-                "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, $2, $3, $4, $5, {}, NULL) ON CONFLICT (transfer_id, idx) DO NOTHING",
+                "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ($1, $2, $3, $4, $5, {}) ON CONFLICT (transfer_id, idx) DO NOTHING",
                 self.dialect.money_bind(6)
             );
             let q = sqlx::query(&sql)

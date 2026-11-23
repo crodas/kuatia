@@ -6,7 +6,7 @@ use std::sync::Arc;
 use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
 use kuatia::mem_store::InMemoryStore;
-use kuatia::saga::{DepositInput, Movement, PayInput, run_movements};
+use kuatia::workflow::run_transfers;
 use kuatia_core::*;
 
 fn usd() -> AssetId {
@@ -51,22 +51,15 @@ async fn setup_ledger() -> Arc<Ledger> {
     ledger
 }
 
-fn deposit(to: AccountId, amount: Cent) -> Movement {
-    Movement::Deposit(DepositInput {
-        to,
-        asset: usd(),
-        amount,
-        external: external(),
-    })
+fn deposit(to: AccountId, amount: Cent) -> Transfer {
+    TransferBuilder::new()
+        .deposit(to, usd(), amount, external())
+        .unwrap()
+        .build()
 }
 
-fn pay(from: AccountId, to: AccountId, amount: Cent) -> Movement {
-    Movement::Pay(PayInput {
-        from,
-        to,
-        asset: usd(),
-        amount,
-    })
+fn pay(from: AccountId, to: AccountId, amount: Cent) -> Transfer {
+    TransferBuilder::new().pay(from, to, usd(), amount).build()
 }
 
 /// A two-movement workflow (deposit then pay) commits both legs in order.
@@ -74,7 +67,7 @@ fn pay(from: AccountId, to: AccountId, amount: Cent) -> Movement {
 async fn workflow_happy_path() {
     let ledger = setup_ledger().await;
 
-    let receipts = run_movements(
+    let receipts = run_transfers(
         &ledger,
         &[
             deposit(account(1), Cent::from(100)),
@@ -106,9 +99,7 @@ async fn workflow_happy_path() {
 async fn workflow_compensation_on_failure() {
     let ledger = setup_ledger().await;
 
-    // Deposit 50, then try to pay 100 (more than available) -> pay fails ->
-    // deposit is reversed.
-    let err = run_movements(
+    let err = run_transfers(
         &ledger,
         &[
             deposit(account(1), Cent::from(50)),
@@ -138,7 +129,7 @@ async fn workflow_compensation_on_failure() {
 async fn workflow_three_steps_happy() {
     let ledger = setup_ledger().await;
 
-    let receipts = run_movements(
+    let receipts = run_transfers(
         &ledger,
         &[
             deposit(account(1), Cent::from(100)),

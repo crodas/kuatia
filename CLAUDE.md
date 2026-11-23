@@ -26,20 +26,20 @@ doc/
 
 ## Key concepts
 
-- **Posting**: signed amount of one asset owned by one account. Lifecycle: Active → PendingInactive → Inactive.
+- **Posting**: signed amount of one asset owned by one account. State is live-index membership, so it is Live (unspent) or Spent, with nothing in between.
 - **Movement**: `{ from, to, asset, amount }` — the fundamental unit of intent. All operations (pay, deposit, withdraw) are one or more movements.
 - **Envelope**: concrete postings to consume and create — the resolved form of movements.
 - **Conservation**: for each asset, `sum(consumed) == sum(created)`.
 - **Balance constraint**: one per-account flag, `AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`. Default (no flag): overdraft allowed, unbounded, a shortfall becomes a negative offset posting and the transfer records if it conserves value. Flag set: balance may not go negative and the account may not hold a negative posting. Construct with `Account::debit_must_not_exceed_credit(id)`; query with `Account::forbids_overdraft()`. There is no bounded floor and no system/external policy label; a boundary/deposit account is just a default overdraft-permitting account.
-- **Atomic storage commit**: the `Store` applies a whole transfer in one transaction via `CommitStore::commit_envelope` (and a whole account-version transition via `commit_transition`). The pure core validates first; the transaction re-checks the stateful guards inside it — double-spend, freeze/close, and the overdraft floor — so they are strict, not best-effort. `commit(transfer)` = resolve (read-only) then `commit_envelope`; `reverse()` builds a reversal envelope and runs the same path. A crash leaves no half-applied state, so there is no write-ahead log and no recovery. See [doc/adr/0023-atomic-storage-commit.md](doc/adr/0023-atomic-storage-commit.md) (supersedes 0003). Reads and the `insert_postings`/`reserve_postings`/`release_postings`/`deactivate_postings` posting primitives remain as dumb single-update instructions returning affected-row counts.
+- **Atomic storage commit**: the `Store` applies a whole transfer in one transaction via `CommitStore::commit_envelope` (and a whole account-version transition via `commit_transition`). The pure core validates first; the transaction re-checks the stateful guards inside it — double-spend, freeze/close, and the overdraft floor — so they are strict, not best-effort. `commit(transfer)` = resolve (read-only) then `commit_envelope`; `reverse()` builds a reversal envelope and runs the same path. A crash leaves no half-applied state, so there is no write-ahead log and no recovery. See [doc/adr/0023-atomic-storage-commit.md](doc/adr/0023-atomic-storage-commit.md) (supersedes 0003). `commit_envelope` is the only way a posting is ever written and `commit_transition` the only way a version is ever appended, so no caller can skip the guards (ADR-0025). Everything else on `Store` reads, apart from `create_account`, `create_book`, `append_event` and `append_balance_projection`.
 
 ## Architecture
 
 - **Pure core / async layer separation**: kuatia-core has zero IO, fully deterministic, testable with golden vectors. kuatia adds the async Store trait and the commit engine.
 - **Atomic commit path**: `commit(transfer)` = resolve (read-only) → validate in the pure core → `store.commit_envelope(..)`, one transaction that spends the consumed postings, inserts the created ones, stores the transfer, and appends the committed event. `reverse()` builds a reversal envelope and runs the same path. There is one commit path.
 - **In-transaction guards**: the store re-checks double-spend (the delete-affected-count is the atomic single-winner claim), freeze/close (over the involved accounts), and the overdraft floor (one exact aggregate over the live rows, ADR-0024) inside the commit transaction. A domain rejection is a typed `CommitRejection` the ledger maps back to a `LedgerError`.
-- **No recovery**: because a commit is all-or-nothing, a crash leaves no half-applied state. There is no `PendingSaga`, no `SagaStore`, and no `Ledger::recover()`. Multi-transfer composition is a plain LIFO runner (`saga::run_movements`) over `commit`/`reverse`, not a saga VM.
-- **Content-addressed transfers**: EnvelopeId = double-SHA-256 of canonical bytes. Provides idempotency and tamper evidence.
+- **No recovery**: because a commit is all-or-nothing, a crash leaves no half-applied state. There is no `PendingSaga`, no `SagaStore`, and no `Ledger::recover()`. Multi-transfer composition is a plain LIFO runner (`workflow::run_transfers`) over `commit`/`reverse`, not a saga VM.
+- **Content-addressed transfers**: TransferId = double-SHA-256 of canonical bytes. Provides idempotency and tamper evidence.
 - **Append-only accounts**: versioned, never modified in place. Snapshot pinning (validate-time) prevents TOCTOU races; the no-overdraft (zero-floor) and freeze/close guards are re-checked strictly inside the atomic commit transaction (ADR-0023), not just at validate time.
 - **Store uses `Arc<dyn Store>`**: Ledger is non-generic.
 
@@ -55,14 +55,13 @@ Deposit: two movements cancel to zero net debit on the system account — no pos
 
 1. Non-empty
 2. No duplicate consumed PostingIds
-3. Consumed postings exist
-4. Consumed postings Active or PendingInactive
-5. Referenced accounts exist, not frozen, not closed
-6. Account snapshot pinning
-7. Book policy (if a book is loaded): referenced assets/accounts/flags allowed by the book
-8. Per-asset conservation
-9. Negative postings forbidden only on accounts with `DEBIT_MUST_NOT_EXCEED_CREDIT` (allowed on overdraft-permitting accounts)
-10. Zero-floor enforcement for accounts that forbid overdraft
+3. Consumed postings exist in the immutable record (liveness is re-checked inside the commit transaction, not here)
+4. Referenced accounts exist, not frozen, not closed
+5. Account snapshot pinning
+6. Book policy (if a book is loaded): referenced assets/accounts/flags allowed by the book
+7. Per-asset conservation
+8. Negative postings forbidden only on accounts with `DEBIT_MUST_NOT_EXCEED_CREDIT` (allowed on overdraft-permitting accounts)
+9. Zero-floor enforcement for accounts that forbid overdraft
 
 ## Testing
 

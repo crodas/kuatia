@@ -7,17 +7,17 @@ use std::error::Error;
 use std::fmt;
 
 use kuatia_core::{
-    AccountId, AssetId, BookId, EnvelopeId, InsufficientFunds, OverflowError, PostingId,
-    ResolveError, ValidationError,
+    AccountId, AssetId, BookId, InsufficientFunds, OverflowError, PostingId, ResolveError,
+    TransferId, ValidationError,
 };
 use kuatia_storage::error::StoreError;
 
 /// Unified error type for the async ledger API.
 ///
-/// `Clone` so the saga engine can carry a typed error across its step seam and
-/// return the real variant to the caller (an [`OverdraftExceeded`] detected
-/// during commit stays an [`OverdraftExceeded`], not a stringified internal
-/// fault).
+/// `Clone` so a multi-transfer workflow can box the error that triggered its
+/// unwind and still return the real variant to the caller (an
+/// [`OverdraftExceeded`] detected during commit stays an [`OverdraftExceeded`],
+/// not a stringified internal fault).
 ///
 /// [`OverdraftExceeded`]: ValidationError::OverdraftExceeded
 #[derive(Debug, Clone)]
@@ -29,7 +29,7 @@ pub enum LedgerError {
     /// Posting selection failed (e.g. insufficient funds).
     Selection(InsufficientFunds),
     /// The referenced transfer does not exist.
-    TransferNotFound(EnvelopeId),
+    TransferNotFound(TransferId),
     /// The posting cannot be reversed (e.g. already consumed).
     PostingNotReversible(PostingId),
     /// A consumed posting was no longer live at commit time: already spent,
@@ -58,10 +58,10 @@ pub enum LedgerError {
     /// A book with this id already exists.
     BookAlreadyExists(BookId),
     /// The referenced inflight transaction does not exist (no authorize record).
-    InflightNotFound(EnvelopeId),
+    InflightNotFound(TransferId),
     /// The referenced transfer is not an inflight authorize, or its metadata is
     /// malformed.
-    NotInflightTransaction(EnvelopeId),
+    NotInflightTransaction(TransferId),
     /// The destination already has an open inflight hold; only one is allowed at
     /// a time per account.
     InflightAlreadyOpen(AccountId),
@@ -86,7 +86,8 @@ pub enum LedgerError {
         /// Asset whose balance was not loaded.
         asset: AssetId,
     },
-    /// A saga step failed and its compensation also failed.
+    /// A transfer in a multi-transfer workflow failed and reversing an
+    /// earlier one failed too, so the ledger is left part-applied.
     CompensationFailed {
         /// The error that triggered compensation.
         original: Box<LedgerError>,

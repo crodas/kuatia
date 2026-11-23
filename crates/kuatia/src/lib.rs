@@ -1,13 +1,14 @@
-//! Kuatia — async ledger resource built on top of [`kuatia_core`].
+//! Kuatia: async ledger resource built on top of [`kuatia_core`].
 //!
-//! This crate adds IO to the pure decision logic: the [`Store`](kuatia_storage::store::Store) trait
-//! abstracts storage, and the [`Ledger`](crate::ledger::Ledger) struct drives the linear
-//! reserve → finalize commit path (validation inside finalize) behind an async API.
+//! This crate adds IO to the pure decision logic: the [`Store`](kuatia_storage::store::Store)
+//! trait abstracts storage, and the [`Ledger`](crate::ledger::Ledger) struct resolves a
+//! transfer and hands it to the store as one atomic commit (ADR-0023) behind an
+//! async API.
 
 pub mod error;
 pub mod inflight;
 pub mod ledger;
-pub mod saga;
+pub mod workflow;
 
 // Re-export storage crate for convenience.
 pub use kuatia_storage::{error as store_error, mem_store, store, store_tests};

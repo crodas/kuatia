@@ -4,9 +4,8 @@
 
 An account is a versioned entity that owns postings. Balance is never
 stored: it is always computed from postings for a given (account, asset)
-pair. `balance()` sums the live postings, meaning those in the active or
-reserved index (`Active ∪ Reserved`); spent postings, which remain only in
-the immutable table, are excluded.
+pair. `balance()` sums the live postings, meaning those in the live index;
+spent postings, which remain only in the immutable table, are excluded.
 
 ## Structure
 
@@ -83,13 +82,12 @@ directly, and `Account::forbids_overdraft()` reports it. There is no bounded
 "credit line" floor between the two: a credit-line limit, if needed, is enforced
 by the application above the ledger.
 
-The zero-floor check is re-validated as the last step before finalize writes
-(the finalize step re-loads balances and account versions and re-runs validation
-just before deactivating). Double-spend safety is exact regardless: the
-reservation protocol (an atomic conditional `reserve_postings`) guarantees a
-posting cannot be consumed twice. See
+The zero floor is re-checked inside the commit transaction, over the live rows
+that survive the spend, so it is strict rather than best-effort. Double-spend
+safety comes from the same transaction: deleting a consumed live row is the
+atomic single-winner claim, so a posting cannot be consumed twice. See
 [accounting-mapping.md](accounting-mapping.md) and the ADR at
-[adr/0003-dumb-storage-saga-recovery.md](adr/0003-dumb-storage-saga-recovery.md).
+[adr/0023-atomic-storage-commit.md](adr/0023-atomic-storage-commit.md).
 
 ## Lifecycle
 
@@ -134,7 +132,7 @@ During validation, if snapshots are present, the current account state is
 hashed and compared. A mismatch produces `AccountVersionMismatch`,
 preventing TOCTOU races where an account is mutated between load and apply.
 
-The saga `commit()` path auto-populates snapshots when none are provided.
+`commit()` auto-populates snapshots when none are provided.
 
 ## Subaccounts and balances
 
@@ -163,7 +161,7 @@ Balance for an (account reference, asset) pair is computed as:
 balance(account, asset) = sum(p.value for p in postings
                               where p.owner == account
                               and   p.asset == asset
-                              and   p.status != Inactive)
+                              and   p.is_live)
 ```
 
 There is no stored balance field. This eliminates drift between the balance

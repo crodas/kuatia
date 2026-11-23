@@ -6,7 +6,6 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use kuatia::ledger::Ledger;
 use kuatia_core::*;
@@ -53,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Open a fresh in-memory SQLite database, run migrations, and wrap it in a
 /// `Ledger`. Point the connection string at a file (e.g.
 /// `"sqlite://ledger.db?mode=rwc"`) or a Postgres URL for a persistent ledger.
-async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
+async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
     kuatia_storage_sql::install_drivers()?;
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
@@ -61,6 +60,6 @@ async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
         .await?;
     let store = SqlStore::new(pool);
     store.migrate().await?;
-    let ledger = Arc::new(Ledger::new(store));
+    let ledger = Ledger::new(store);
     Ok(ledger)
 }

@@ -26,7 +26,7 @@ Kuatia provides the same guarantees over a UTXO-style, posting-based model:
 
 | Classical accounting | Kuatia |
 |---|---|
-| Journal (book of original entry) | Transfer log (`TransferStore` of `EnvelopeRecord`s) |
+| Journal (book of original entry) | Transfer log (`TransferStore` of `TransferRecord`s) |
 | Journal entry (one balanced event) | Committed `Transfer` resolved into an `Envelope` |
 | Compound journal entry | `Transfer` with multiple `Movement`s |
 | `Σ debits = Σ credits` | Per-asset conservation `sum(consumed) == sum(created)` |
@@ -76,7 +76,7 @@ let transfer = TransferBuilder::new()
     .pay(customer, revenue, usd, Cent::from(100))
     .pay(customer, tax_payable, usd, Cent::from(15))
     .build();
-// One Transfer -> one Envelope -> one EnvelopeRecord in the transfer log.
+// One Transfer -> one Envelope -> one TransferRecord in the transfer log.
 ```
 
 Both are a single balanced event. In the classical entry `Σ Dr (115) = Σ Cr
@@ -108,11 +108,11 @@ One entry and the journal differ only in grain:
 
 - A `Transfer` / `Envelope` is one record: one journal entry.
 - The transfer log is the collection of all records: the accounting journal.
-  `TransferStore` persists each committed envelope as `EnvelopeRecord {
+  `TransferStore` persists each committed envelope as `TransferRecord {
   envelope, receipt, created_at }` in append-only order.
 
 Committing an entry returns a `Receipt { transfer_id }` naming the committed
-envelope. The `EnvelopeId` is content-addressed (the double-SHA-256 of the
+envelope. The `TransferId` is content-addressed (the double-SHA-256 of the
 canonical envelope bytes), which gives idempotency (re-committing the same
 envelope returns the cached receipt) and tamper evidence (any edit changes the
 id).
@@ -126,7 +126,7 @@ which postings moved. See
 ## Auditability by replay
 
 There are no stored balances to drift. An account's balance is the sum of its
-`Active` postings, computed on demand. Re-applying every `EnvelopeRecord` in
+`Live` postings, computed on demand. Re-applying every `TransferRecord` in
 order reconstructs all balances exactly. Because each entry is balanced per
 asset and the log is append-only and content-addressed, the journal is both
 verifiable (recompute any balance) and tamper-evident (any change to a past

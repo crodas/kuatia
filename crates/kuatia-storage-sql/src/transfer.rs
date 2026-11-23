@@ -8,13 +8,13 @@ use kuatia_storage::store::*;
 use kuatia_types::*;
 
 use crate::SqlStore;
-use crate::row::{deserialize_json, envelope_id_to_hex, serialize_json};
+use crate::row::{deserialize_json, transfer_id_to_hex};
 
 #[async_trait]
 impl TransferStore for SqlStore {
-    async fn get_transfer(&self, id: &EnvelopeId) -> Result<Option<EnvelopeRecord>, StoreError> {
+    async fn get_transfer(&self, id: &TransferId) -> Result<Option<TransferRecord>, StoreError> {
         let row = sqlx::query("SELECT transfer, receipt, created_at FROM transfers WHERE id = $1")
-            .bind(envelope_id_to_hex(id))
+            .bind(transfer_id_to_hex(id))
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -31,7 +31,7 @@ impl TransferStore for SqlStore {
                 let created_at: i64 = row
                     .try_get("created_at")
                     .map_err(|e| StoreError::Internal(e.to_string()))?;
-                Ok(Some(EnvelopeRecord {
+                Ok(Some(TransferRecord {
                     envelope: deserialize_json(&transfer_json)?,
                     receipt: deserialize_json(&receipt_json)?,
                     created_at,
@@ -40,56 +40,11 @@ impl TransferStore for SqlStore {
         }
     }
 
-    async fn store_transfer(
-        &self,
-        record: EnvelopeRecord,
-        involved: &[AccountId],
-    ) -> Result<u64, StoreError> {
-        let tid = record.receipt.transfer_id;
-        let tid_hex = envelope_id_to_hex(&tid);
-        let transfer_json = serialize_json(&record.envelope)?;
-        let receipt_json = serialize_json(&record.receipt)?;
-
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-
-        let res = sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING")
-            .bind(&tid_hex)
-            .bind(&transfer_json)
-            .bind(&receipt_json)
-            .bind(record.created_at)
-            .bind(record.envelope.book().0)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let inserted = res.rows_affected();
-
-        // Index every involved account (caller supplies the set; storage does no
-        // computation). Idempotent so a replay is harmless.
-        for account in involved {
-            sqlx::query("INSERT INTO transfer_accounts (transfer_id, account_id, subaccount) VALUES ($1, $2, $3) ON CONFLICT (transfer_id, account_id, subaccount) DO NOTHING")
-                .bind(&tid_hex)
-                .bind(account.id)
-                .bind(account.sub)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(inserted)
-    }
-
     async fn get_transfers_for_account(
         &self,
         id: i64,
         sub: Option<i64>,
-    ) -> Result<Vec<EnvelopeRecord>, StoreError> {
+    ) -> Result<Vec<TransferRecord>, StoreError> {
         // `sub == None` spans every subaccount of `id`; `Some(s)` restricts to
         // one. The subaccount is matched only for equality.
         let mut sql = String::from(
@@ -120,7 +75,7 @@ impl TransferStore for SqlStore {
             let created_at: i64 = row
                 .try_get("created_at")
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
-            result.push(EnvelopeRecord {
+            result.push(TransferRecord {
                 envelope: deserialize_json(&transfer_json)?,
                 receipt: deserialize_json(&receipt_json)?,
                 created_at,
@@ -132,7 +87,7 @@ impl TransferStore for SqlStore {
     async fn query_transfers(
         &self,
         query: &TransferQuery,
-    ) -> Result<Page<EnvelopeRecord>, StoreError> {
+    ) -> Result<Page<TransferRecord>, StoreError> {
         // Push every predicate into SQL so the database returns only the
         // requested page, not the whole table (or the account's whole history).
         // This is what bounds the `balance()` tail scan by the watermark
@@ -217,7 +172,7 @@ impl TransferStore for SqlStore {
             let created_at: i64 = row
                 .try_get("created_at")
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
-            items.push(EnvelopeRecord {
+            items.push(TransferRecord {
                 envelope: deserialize_json(&transfer_json)?,
                 receipt: deserialize_json(&receipt_json)?,
                 created_at,

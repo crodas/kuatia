@@ -1,12 +1,12 @@
 //! Hashing and tamper-evidence for the ledger.
 //!
-//! Every transfer gets a content-addressed [`EnvelopeId`] (double-SHA256 of its
+//! Every transfer gets a content-addressed [`TransferId`] (double-SHA256 of its
 //! canonical serialization), which serves as both the idempotency key and the
 //! tamper-evidence artifact.
 
 use sha2::{Digest, Sha256};
 
-use kuatia_types::{Account, AccountSnapshotId, Envelope, EnvelopeId, ToBytes};
+use kuatia_types::{Account, AccountSnapshotId, Envelope, ToBytes, TransferId};
 
 // ---------------------------------------------------------------------------
 // Double-SHA256
@@ -31,13 +31,13 @@ pub fn canonical_bytes(envelope: &Envelope) -> Vec<u8> {
     envelope.to_bytes()
 }
 
-/// Double-SHA256 content hash. Returns a [`EnvelopeId`].
-pub fn content_hash(data: &[u8]) -> EnvelopeId {
-    EnvelopeId(double_sha256(data))
+/// Double-SHA256 content hash. Returns a [`TransferId`].
+pub fn content_hash(data: &[u8]) -> TransferId {
+    TransferId(double_sha256(data))
 }
 
-/// Convenience: `envelope.to_bytes()` → double-SHA256 → [`EnvelopeId`].
-pub fn envelope_id(envelope: &Envelope) -> EnvelopeId {
+/// Convenience: `envelope.to_bytes()` → double-SHA256 → [`TransferId`].
+pub fn envelope_id(envelope: &Envelope) -> TransferId {
     content_hash(&envelope.to_bytes())
 }
 
@@ -96,9 +96,9 @@ mod tests {
     }
 
     #[test]
-    fn payer_does_not_affect_envelope_id() {
+    fn payer_does_not_affect_transfer_id() {
         // payer is provenance, not identity: two envelopes differing only in
-        // payer must share an EnvelopeId, and thus one idempotency key.
+        // payer must share an TransferId, and thus one idempotency key.
         let a = sample_envelope();
         let mut b = sample_envelope();
         b.creates[0].payer = Some(AccountId::new(9));

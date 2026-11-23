@@ -1,6 +1,6 @@
 # Merge the active/reserved hot indexes into one `live_postings` table
 
-* Status: accepted
+* Status: accepted (`reservation` column superseded by ADR-0025)
 * Authors: Cesar Rodas
 * Date: 2026-08-01
 * Targeted modules: `kuatia-storage-sql` (schema, migration 008,

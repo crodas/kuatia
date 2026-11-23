@@ -12,15 +12,13 @@
 //!
 //! See `doc/adr/0014-inflight-holds-via-holding-accounts.md`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-
 use kuatia_core::{
-    Account, AccountFlags, AccountId, AssetId, BookId, Cent, EnvelopeId, InsufficientFunds,
-    Receipt, SUB_BITS, Transfer, TransferBuilder, hash::double_sha256,
+    Account, AccountFlags, AccountId, AssetId, BookId, Cent, InsufficientFunds, Receipt, SUB_BITS,
+    Transfer, TransferBuilder, TransferId, hash::double_sha256,
 };
-use kuatia_storage::store::EnvelopeRecord;
+use kuatia_storage::store::TransferRecord;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::LedgerError;
 use crate::ledger::Ledger;
@@ -51,7 +49,7 @@ pub struct InflightLeg {
 #[derive(Debug, Clone)]
 pub struct Authorization {
     /// Handle for the inflight transaction: the authorize transfer's id.
-    pub inflight: EnvelopeId,
+    pub inflight: TransferId,
     /// The legs, one per original movement.
     pub legs: Vec<InflightLeg>,
 }
@@ -104,7 +102,7 @@ pub struct InflightLegStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InflightStatus {
     /// The inflight handle.
-    pub inflight: EnvelopeId,
+    pub inflight: TransferId,
     /// One entry per (destination, asset).
     pub legs: Vec<InflightLegStatus>,
     /// Overall state.
@@ -133,10 +131,7 @@ impl Ledger {
     /// subaccount derived from the trade, so re-authorizing the identical trade is
     /// rejected (its holds already exist), while different trades to the same
     /// destination run concurrently under distinct subaccounts.
-    pub async fn authorize(
-        self: &Arc<Self>,
-        transfer: Transfer,
-    ) -> Result<Authorization, LedgerError> {
+    pub async fn authorize(&self, transfer: Transfer) -> Result<Authorization, LedgerError> {
         // All holds of this inflight share one subaccount, derived from the
         // submitted trade so it is stable and known before the holds are created
         // (the authorize transfer's own id cannot be used: it is a hash of the
@@ -185,7 +180,7 @@ impl Ledger {
                 asset: m.asset,
                 amount: m.amount,
             });
-            builder = builder.movement_ref(m.from, hold, m.asset, m.amount);
+            builder = builder.movement(m.from, hold, m.asset, m.amount);
         }
         let mut md = transfer.metadata.clone();
         md.insert(
@@ -207,10 +202,7 @@ impl Ledger {
 
     /// Confirm the entire inflight transaction: sweep every hold's remaining
     /// balance to its destination and close the drained holds.
-    pub async fn confirm_all(
-        self: &Arc<Self>,
-        inflight: &EnvelopeId,
-    ) -> Result<Vec<Receipt>, LedgerError> {
+    pub async fn confirm_all(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
         let mut receipts = Vec::new();
@@ -252,8 +244,8 @@ impl Ledger {
     /// Movements settle in order, each its own commit, so the batch is not atomic:
     /// a later movement failing leaves earlier confirmations applied.
     pub async fn confirm(
-        self: &Arc<Self>,
-        inflight: &EnvelopeId,
+        &self,
+        inflight: &TransferId,
         confirms: Transfer,
     ) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
@@ -302,10 +294,7 @@ impl Ledger {
 
     /// Void the entire inflight transaction: return every hold's remaining
     /// balance to the funders recorded in the leg table and close the holds.
-    pub async fn void(
-        self: &Arc<Self>,
-        inflight: &EnvelopeId,
-    ) -> Result<Vec<Receipt>, LedgerError> {
+    pub async fn void(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
         let mut receipts = Vec::new();
@@ -346,14 +335,14 @@ impl Ledger {
     /// from balances and the metadata-tagged settling transfers.
     pub async fn inflight_status(
         &self,
-        inflight: &EnvelopeId,
+        inflight: &TransferId,
     ) -> Result<InflightStatus, LedgerError> {
         let (_record, legs) = self.load_inflight(inflight).await?;
 
         // Load exactly what the projection reads: each hold's settle history and
         // its live per-asset balance. `group_holds` names the holds to fetch;
         // `derive_status` re-derives its own grouping to fold the status.
-        let mut hold_history: Vec<(AccountId, Vec<EnvelopeRecord>)> = Vec::new();
+        let mut hold_history: Vec<(AccountId, Vec<TransferRecord>)> = Vec::new();
         let mut held: BTreeMap<(AccountId, AssetId), Cent> = BTreeMap::new();
         for group in group_holds(&legs, *inflight)? {
             hold_history.push((group.hold, self.history(&group.hold).await?));
@@ -392,8 +381,8 @@ impl Ledger {
     /// Load the authorize transfer and decode its leg table.
     async fn load_inflight(
         &self,
-        inflight: &EnvelopeId,
-    ) -> Result<(EnvelopeRecord, Vec<InflightLeg>), LedgerError> {
+        inflight: &TransferId,
+    ) -> Result<(TransferRecord, Vec<InflightLeg>), LedgerError> {
         let record = self
             .store()
             .get_transfer(inflight)
@@ -409,9 +398,9 @@ impl Ledger {
     /// Commit a `hold -> target` settling transfer tagged with the inflight role.
     #[allow(clippy::too_many_arguments)]
     async fn settle(
-        self: &Arc<Self>,
+        &self,
         book: BookId,
-        inflight: EnvelopeId,
+        inflight: TransferId,
         hold: AccountId,
         target: AccountId,
         destination: AccountId,
@@ -431,14 +420,14 @@ impl Ledger {
         };
         let tx = TransferBuilder::new()
             .book(book)
-            .pay_ref(hold, target, asset, amount)
+            .pay(hold, target, asset, amount)
             .metadata(meta_map(&meta)?)
             .build();
         self.commit(tx).await
     }
 
-    /// Close a holding account once it has no live (active or reserved) postings
-    /// left. No-op if already closed or still holding funds.
+    /// Close a holding account once it has no unspent postings left. No-op if
+    /// already closed or still holding funds.
     async fn close_if_drained(&self, hold: &AccountId) -> Result<(), LedgerError> {
         if self.has_live_postings(hold).await? {
             return Ok(());

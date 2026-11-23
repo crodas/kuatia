@@ -28,7 +28,7 @@ A hold is keyed by destination, so `hold(fee)` collects EUR from B and BTC from
 A. Each holding posting's funder is recorded in the authorize transfer's leg
 table, so a void returns each posting to the account that paid it.
 
-Nothing new is stored. The authorize transfer is the record: its `EnvelopeId` is
+Nothing new is stored. The authorize transfer is the record: its `TransferId` is
 the inflight handle, and its metadata carries the leg table. Every artifact
 (holding accounts, authorize, confirm, void) is tagged with a CBOR-encoded
 payload under a single `inflight` metadata key, so the lifecycle is read from
@@ -86,7 +86,7 @@ let open = ledger.list_open_inflights().await?;
 ```
 
 `authorize` returns an `Authorization { inflight, receipt, legs }`. The
-`inflight` field (an `EnvelopeId`) is the handle passed to every other call.
+`inflight` field (an `TransferId`) is the handle passed to every other call.
 
 ## Guarantees
 
@@ -95,8 +95,9 @@ let open = ledger.list_open_inflights().await?;
   fails validation. The sum of confirmations can never exceed the authorized
   amount.
 - **No double-spend under concurrency.** Concurrent confirmations serialize on
-  the shared holding posting via the reservation protocol. On contention, one
-  wins and the caller retries the other against the new remaining balance.
+  the shared holding posting: the commit transaction's delete is the atomic
+  single-winner claim, so one wins and the caller retries the other against the
+  new remaining balance.
 - **State is derived.** The amount still held on a leg is `balance(hold, asset)`.
   Confirmed and voided amounts are summed from the metadata-tagged settling
   transfers. Nothing mutable is stored.

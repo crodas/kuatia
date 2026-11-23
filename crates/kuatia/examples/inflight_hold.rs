@@ -11,7 +11,6 @@
 //! cargo run -p kuatia --example inflight_hold
 //! ```
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use kuatia::prelude::*;
@@ -117,7 +116,7 @@ fn confirm_one(from: AccountId, to: AccountId, asset: AssetId, amount: Cent) -> 
 }
 
 async fn print_balances(
-    ledger: &Arc<Ledger>,
+    ledger: &Ledger,
     money: &Amount,
     customer: AccountId,
     merchant: AccountId,
@@ -134,9 +133,9 @@ async fn print_balances(
 }
 
 async fn print_status(
-    ledger: &Arc<Ledger>,
+    ledger: &Ledger,
     money: &Amount,
-    inflight: &EnvelopeId,
+    inflight: &TransferId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let status = ledger.inflight_status(inflight).await?;
     println!("  state: {:?}", status.state);
@@ -156,7 +155,7 @@ async fn print_status(
 /// Open a fresh in-memory SQLite database, run migrations, and wrap it in a
 /// `Ledger`. Point the connection string at a file or a Postgres URL for a
 /// persistent ledger.
-async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
+async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
     kuatia_storage_sql::install_drivers()?;
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
@@ -164,6 +163,6 @@ async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
         .await?;
     let store = SqlStore::new(pool);
     store.migrate().await?;
-    let ledger = Arc::new(Ledger::new(store));
+    let ledger = Ledger::new(store);
     Ok(ledger)
 }

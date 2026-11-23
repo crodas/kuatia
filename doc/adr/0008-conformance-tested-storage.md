@@ -1,6 +1,6 @@
 # Conformance-tested storage with an in-memory reference
 
-* Status: accepted
+* Status: accepted (amended by ADR-0025)
 * Authors: Cesar Rodas
 * Date: 2026-06-29
 * Targeted modules: `kuatia-storage` (`store_tests!`, `InMemoryStore`), `kuatia-storage-sql`

@@ -40,7 +40,7 @@ pub struct PlanInput<'a> {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
     /// Content-addressed id of the validated transfer.
-    pub transfer_id: EnvelopeId,
+    pub transfer_id: TransferId,
     /// Postings the consumer must spend (mark `Spent`).
     pub postings_to_deactivate: Vec<PostingId>,
     /// New postings to persist.
@@ -322,11 +322,11 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     let consumed_by_id: HashMap<PostingId, &Posting> =
         input.consumed_postings.iter().map(|p| (p.id, p)).collect();
 
-    // 3. Every consumed posting exists. Its lifecycle state (not already
-    // spent / owned by this saga) is not decidable here: a `Posting` carries no
-    // state and this check is a snapshot-in-time read. The authoritative
-    // double-spend guard is the reserve CAS plus `consume_reserved` in the
-    // finalize step (ADR-0021 maps the full commit-safety invariant).
+    // 3. Every consumed posting exists. Whether it is still unspent is not
+    // decidable here: a `Posting` carries no state and this check is a
+    // snapshot-in-time read. The authoritative double-spend guard is the
+    // commit transaction's own delete (ADR-0021 maps the full commit-safety
+    // invariant).
     for pid in envelope.consumes() {
         consumed_by_id
             .get(pid)
@@ -651,7 +651,7 @@ mod tests {
     #[test]
     fn posting_not_found() {
         let missing_pid = PostingId {
-            transfer: EnvelopeId([0; 32]),
+            transfer: TransferId([0; 32]),
             index: 0,
         };
         let envelope = Envelope {
@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn no_overdraft_exceeded() {
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let posting = Posting {
@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn overdraft_may_spend_past_positive_balance() {
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let posting = Posting {
@@ -819,7 +819,7 @@ mod tests {
     #[test]
     fn debit_must_not_exceed_credit_rejects_negative_projection() {
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let posting = Posting {
@@ -867,7 +867,7 @@ mod tests {
     #[test]
     fn overdraft_allows_negative_balance() {
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let posting = Posting {
@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn duplicate_consumed_posting_rejected() {
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let envelope = Envelope {
@@ -942,7 +942,7 @@ mod tests {
     fn internal_transfer_with_change() {
         // account1 has a 100 posting, sends 60 to account2, gets 40 change
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let posting = Posting {
@@ -1236,7 +1236,7 @@ mod tests {
         // must appear even though the envelope's creates never name it as a
         // debit source directly.
         let pid = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let posting = Posting {
@@ -1288,11 +1288,11 @@ mod tests {
         // accounts 2 and 3. Balance keys are per (owner, asset), so account 1
         // contributes one key per asset it spends.
         let pid_a = PostingId {
-            transfer: EnvelopeId([1; 32]),
+            transfer: TransferId([1; 32]),
             index: 0,
         };
         let pid_b = PostingId {
-            transfer: EnvelopeId([2; 32]),
+            transfer: TransferId([2; 32]),
             index: 0,
         };
         let consumed = vec![

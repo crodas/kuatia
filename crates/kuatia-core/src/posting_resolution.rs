@@ -281,7 +281,7 @@ mod tests {
     fn posting(owner: AccountId, index: u16, value: i64) -> Posting {
         Posting::new(
             PostingId {
-                transfer: EnvelopeId([index as u8; 32]),
+                transfer: TransferId([index as u8; 32]),
                 index,
             },
             owner,

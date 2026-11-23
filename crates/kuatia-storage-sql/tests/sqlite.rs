@@ -2,6 +2,7 @@
 #![cfg(feature = "sqlite")]
 
 use kuatia_storage::store::{AccountStore, PostingStore};
+use kuatia_storage::store_tests::{seed_live, spend_live};
 use kuatia_storage_sql::SqlStore;
 use kuatia_types::*;
 use sqlx::{Any, Pool, Row};
@@ -44,7 +45,7 @@ async fn columns_store_hex_ids_and_json_text() {
     };
     store.create_account(account).await.unwrap();
 
-    let tid = EnvelopeId([0xab; 32]);
+    let tid = TransferId([0xab; 32]);
     let posting = Posting::new(
         PostingId {
             transfer: tid,
@@ -54,7 +55,7 @@ async fn columns_store_hex_ids_and_json_text() {
         AssetId::new(1),
         Cent::from(100),
     );
-    store.insert_postings(&[posting]).await.unwrap();
+    seed_live(&store, 0xab, &[posting]).await;
 
     // The 32-byte transfer id is stored as its 64-char lower-case hex form.
     let row = sqlx::query("SELECT transfer_id FROM postings")
@@ -107,14 +108,14 @@ async fn subaccount_columns_round_trip() {
 
     let posting = Posting::new(
         PostingId {
-            transfer: EnvelopeId([0xcd; 32]),
+            transfer: TransferId([0xcd; 32]),
             index: 0,
         },
         sub,
         AssetId::new(1),
         Cent::from(500),
     );
-    store.insert_postings(&[posting]).await.unwrap();
+    seed_live(&store, 0xcd, &[posting]).await;
 
     // Filtering by the subaccount returns it; the main account holds nothing.
     let by_sub = store
@@ -254,6 +255,7 @@ async fn migration_004_backfills_index_tables() {
         "009_saga_kind",
         "010_drop_sagas",
         "011_native_amounts",
+        "012_drop_reservation",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -347,6 +349,7 @@ async fn migration_005_backfills_account_head() {
         "009_saga_kind",
         "010_drop_sagas",
         "011_native_amounts",
+        "012_drop_reservation",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -420,6 +423,7 @@ async fn migration_008_merges_live_postings() {
         "009_saga_kind",
         "010_drop_sagas",
         "011_native_amounts",
+        "012_drop_reservation",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -483,16 +487,15 @@ async fn migrate_is_idempotent() {
 
 /// The id-batch primitives chunk a large id set so it never exceeds the
 /// backend's bind-parameter limit (SQLite caps a statement at 32766 variables).
-/// A batch larger than one chunk must reserve, read, and deactivate every id
-/// exactly as a small one does.
+/// A batch larger than one chunk must be created, read, and spent exactly as a
+/// small one is. The commit's consume SELECT and DELETE are the chunked writes
+/// this guards.
 #[tokio::test]
-async fn id_batch_primitives_chunk_large_batches() {
-    // Comfortably larger than the internal chunk size so the batch spans
-    // multiple statements.
+async fn id_batches_chunk_across_reads_and_commit() {
     const N: u16 = 9000;
     let store = new_store().await;
 
-    let tid = EnvelopeId([0xcd; 32]);
+    let tid = TransferId([0xcd; 32]);
     let postings: Vec<Posting> = (0..N)
         .map(|i| {
             Posting::new(
@@ -508,29 +511,15 @@ async fn id_batch_primitives_chunk_large_batches() {
         .collect();
     let ids: Vec<PostingId> = postings.iter().map(|p| p.id).collect();
 
-    assert_eq!(
-        store.insert_postings(&postings).await.unwrap(),
-        u64::from(N)
-    );
+    seed_live(&store, 0xcd, &postings).await;
 
-    // Reserve the whole batch in one call: every id is claimed across chunks.
-    let rid = ReservationId::new(1);
-    assert_eq!(
-        store.reserve_postings(&ids, rid).await.unwrap(),
-        u64::from(N)
-    );
-
-    // Reads span chunks and return every id.
     let states = store.get_posting_states(&ids).await.unwrap();
     assert_eq!(states.len(), N as usize);
-    assert!(states.iter().all(|s| *s == PostingState::Reserved(rid)));
+    assert!(states.iter().all(|s| *s == PostingState::Live));
     assert_eq!(store.get_postings(&ids).await.unwrap().len(), N as usize);
 
-    // Deactivating the whole batch spends every id.
-    assert_eq!(
-        store.deactivate_postings(&ids, Some(rid)).await.unwrap(),
-        u64::from(N)
-    );
+    spend_live(&store, 0xce, &ids).await;
+
     let after = store.get_posting_states(&ids).await.unwrap();
     assert!(after.iter().all(|s| *s == PostingState::Spent));
 }
@@ -683,17 +672,14 @@ async fn value_beyond_i64_round_trips() {
     let value = Cent::from_str("170141183460469231731687303715884105727").unwrap();
     let posting = Posting::new(
         PostingId {
-            transfer: EnvelopeId([0x5c; 32]),
+            transfer: TransferId([0x5c; 32]),
             index: 0,
         },
         AccountId::new(1),
         AssetId::new(1),
         value,
     );
-    store
-        .insert_postings(std::slice::from_ref(&posting))
-        .await
-        .unwrap();
+    seed_live(&store, 0x5c, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
     assert_eq!(got[0].value, value);
@@ -704,6 +690,75 @@ async fn value_beyond_i64_round_trips() {
             .unwrap(),
         value
     );
+}
+
+/// The 012 migration drops the reservation column and leaves every live row
+/// live, including one that still carried a token: it was never consumed, so it
+/// must stay spendable and keep counting toward the balance.
+#[tokio::test]
+async fn migration_012_drops_reservation_and_keeps_rows_live() {
+    let pool = new_pool().await;
+
+    // Post-011 shape: native blob amounts, reservation column still present.
+    for ddl in [
+        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, reservation BIGINT, PRIMARY KEY (transfer_id, idx))",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.unwrap();
+    }
+    for (tid, value, reservation) in [("aa", 100i128, None), ("bb", 250i128, Some(77i64))] {
+        sqlx::query("INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, 0, 1, 0, 1, $2, $3)")
+            .bind(tid)
+            .bind(encoded(value))
+            .bind(reservation)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Record every migration except 012 as applied so migrate() runs only 012.
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    assert!(
+        sqlx::query("SELECT reservation FROM live_postings")
+            .fetch_all(&pool)
+            .await
+            .is_err(),
+        "the reservation column is gone"
+    );
+
+    // Both rows are still live, and the previously reserved one still sums in.
+    let row = sqlx::query("SELECT COUNT(*) AS n, kuatia_i128_sum(value) AS s FROM live_postings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<i64, _>("n").unwrap(), 2);
+    assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 350);
 }
 
 /// The 011 migration rewrites the existing text amounts into the native blob
@@ -741,6 +796,7 @@ async fn migration_011_converts_text_amounts() {
         "008_live_postings",
         "009_saga_kind",
         "010_drop_sagas",
+        "012_drop_reservation",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)

@@ -1,6 +1,6 @@
 [package]
 name = "kuatia"
-description = "Append-only, auditable, multi-asset UTXO-style ledger: async resource and saga commit pipeline."
+description = "Append-only, auditable, multi-asset UTXO-style ledger: async resource and atomic commit engine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

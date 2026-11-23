@@ -16,7 +16,7 @@ use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
 use kuatia_core::{Account, AccountId, AssetId, Cent, PostingId, PostingState};
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
-use kuatia_storage::store::{EnvelopeRecord, TransferQuery};
+use kuatia_storage::store::{TransferQuery, TransferRecord};
 use serde::Serialize;
 use tera::Tera;
 
@@ -156,7 +156,7 @@ async fn account_dto(state: &AppState, account: &Account) -> Result<AccountDto, 
     })
 }
 
-fn transfer_dto(record: &EnvelopeRecord) -> TransferDto {
+fn transfer_dto(record: &TransferRecord) -> TransferDto {
     let legs = record
         .envelope
         .creates
@@ -253,11 +253,10 @@ pub async fn accounts(state: &AppState) -> Result<Vec<AccountDto>, ApiError> {
     Ok(out)
 }
 
-/// Human-readable label for a posting's derived lifecycle state.
+/// Human-readable label for a posting's derived state.
 fn posting_state_label(state: &PostingState) -> &'static str {
     match state {
-        PostingState::Active => "Active",
-        PostingState::Reserved(_) => "Reserved",
+        PostingState::Live => "Live",
         PostingState::Spent => "Spent",
         PostingState::Missing => "Missing",
     }

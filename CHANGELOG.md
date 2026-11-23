@@ -7,13 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `TransferBuilder::reference(..)`, which writes a caller-supplied reference
+  under the reserved `REFERENCE_KEY` metadata key. A transfer's id is the hash
+  of its content, so a transfer that consumes nothing (a deposit, an issuance)
+  cannot distinguish itself from an identical earlier one and the second commit
+  is reported as a replay. Setting a distinct reference makes two real deposits
+  two transfers; repeating one keeps a retry idempotent. See
+  [doc/transfers.md](doc/transfers.md#transfer-identity-give-every-distinct-transfer-a-reference).
+
 ### Changed
 
+- The ledger no longer has to be held in an `Arc`. `commit`, `commit_envelope`,
+  `reverse`, the inflight entry points and `workflow::run_transfers` take
+  `&self`, so `Ledger::new(store)` is usable directly; an `Arc<Ledger>` still
+  derefs, so sharing stays available to callers who want it. *(breaking only
+  for code naming the receiver type)* (ADR-0026)
+- `EnvelopeId` is `TransferId` and `EnvelopeRecord` is `TransferRecord`, so the
+  public surface speaks of transfers throughout. `Envelope`, `EnvelopeBuilder`
+  and `commit_envelope` keep their names as the resolved form. Nothing stored
+  changes: no migration, no content address and no dedup key moves.
+  *(breaking)* (ADR-0026)
+- `Ledger::compute_balance` is `balance_exact`, beside `balance`, so a call site
+  says whether it took the cached read or the authoritative one. *(breaking)*
+  (ADR-0026)
+- `Ledger::with_snapshot_interval` and `with_projection_grace_ms` become one
+  `with_projection_config(ProjectionConfig { .. })`. *(breaking)* (ADR-0026)
+- `kuatia::saga` is now `kuatia::workflow`, and `run_movements` is
+  `run_transfers`, taking the transfers themselves. Its own `Movement`,
+  `PayInput` and `DepositInput` described legs it then rebuilt with
+  `TransferBuilder`, and that `Movement` shadowed `kuatia_types::Movement`.
+  *(breaking)*
 - `ValidationError::OverdraftExceeded` no longer carries a `floor` field. The
   balance model is binary (an account either permits unbounded overdraft or
   forbids any negative balance), so the floor was always zero and implied a
   configurable bound that does not exist. *(breaking for callers matching on the
   variant)*
+
+### Removed
+
+- `TransferBuilder::movement_ref` and `pay_ref`. Both pushed the same `Movement`
+  as `movement` and `pay`: ADR-0012 meant them for subaccount endpoints, but
+  every endpoint is a full `AccountId` already. *(breaking)* (ADR-0026)
+- `Ledger::append_cache_point` moves to `ledger.projection().append_cache_point(..)`,
+  since it maintains the balance cache rather than reading a balance.
+  *(breaking)* (ADR-0026)
+- The reservation protocol, which the atomic commit of ADR-0023 had left without
+  a producer. `PostingState::Reserved`, `PostingFilter::{Active, Reserved}`,
+  `ReservationId` and `TransitionId` are gone, and `live_postings.reservation` is
+  dropped by migration `012_drop_reservation`. A posting is live or spent, with
+  nothing in between. *(breaking: `PostingState::Active` is now `Live`, which
+  also changes its serde representation, and the dashboard reports a posting's
+  status as "Live" rather than "Active")* (ADR-0025)
+- Six `Store` write methods: `reserve_postings`, `release_postings`,
+  `deactivate_postings`, `insert_postings`, `append_account_version` and
+  `store_transfer`. Nothing called them, and because `Ledger::store()` returns
+  the trait they were a public route to spend a posting or append a version while
+  skipping the guards the commit transaction enforces. `CommitStore` is now the
+  only way either is written. *(breaking for out-of-tree backends)* (ADR-0025)
+
 
 ## [0.3.0] - 2026-07-30
 

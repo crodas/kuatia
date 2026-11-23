@@ -56,4 +56,6 @@
   - [0022: Merge the active/reserved hot indexes into one `live_postings` table](adr/0022-merged-live-postings-hot-index.md)
   - [0023: Atomic storage commit, retiring the write-ahead saga and `legend`](adr/0023-atomic-storage-commit.md)
   - [0024: Native money columns, and exact summation in the database](adr/0024-native-money-columns.md)
+  - [0025: One live set: retire the reservation protocol and the saga-era store primitives](adr/0025-one-live-set-no-reservations.md)
+  - [0026: Let the public API speak the caller's vocabulary](adr/0026-public-api-vocabulary.md)
   - [ADR template](adr/template.md)

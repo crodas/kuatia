@@ -12,7 +12,7 @@ use kuatia_storage::events::LedgerEvent;
 
 use super::Ledger;
 use crate::error::LedgerError;
-use crate::store::{EnvelopeRecord, Page, PostingQuery, TransferQuery};
+use crate::store::{Page, PostingQuery, TransferQuery, TransferRecord};
 
 impl Ledger {
     /// List all accounts (latest version of each).
@@ -29,7 +29,7 @@ impl Ledger {
     }
 
     /// Return all transfers involving the given account (exact subaccount).
-    pub async fn history(&self, account: &AccountId) -> Result<Vec<EnvelopeRecord>, LedgerError> {
+    pub async fn history(&self, account: &AccountId) -> Result<Vec<TransferRecord>, LedgerError> {
         Ok(self
             .store
             .get_transfers_for_account(account.id, Some(account.sub))
@@ -40,7 +40,7 @@ impl Ledger {
     pub async fn query_transfers(
         &self,
         query: &TransferQuery,
-    ) -> Result<Page<EnvelopeRecord>, LedgerError> {
+    ) -> Result<Page<TransferRecord>, LedgerError> {
         Ok(self.store.query_transfers(query).await?)
     }
 
@@ -53,7 +53,7 @@ impl Ledger {
     }
 
     /// Return all postings for the given account paired with their derived
-    /// lifecycle state (active, reserved, or spent).
+    /// state, which distinguishes an unspent posting from a spent one.
     pub async fn postings_with_state(
         &self,
         account: &AccountId,

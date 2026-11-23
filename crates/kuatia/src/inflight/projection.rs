@@ -7,13 +7,13 @@
 //! `self`, no IO, no async); the async [`Ledger`](crate::ledger::Ledger)
 //! methods in the parent module only load raw records and call these functions.
 //! It stays in the `kuatia` crate rather than moving to `kuatia-core` because it
-//! reads [`EnvelopeRecord`], a `kuatia-storage` type the pure core avoids.
+//! reads [`TransferRecord`], a `kuatia-storage` type the pure core avoids.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kuatia_core::{AccountId, AssetId, Cent, EnvelopeId, Metadata, OverflowError};
+use kuatia_core::{AccountId, AssetId, Cent, Metadata, OverflowError, TransferId};
 use kuatia_storage::error::StoreError;
-use kuatia_storage::store::EnvelopeRecord;
+use kuatia_storage::store::TransferRecord;
 use serde::{Deserialize, Serialize};
 
 use super::{InflightLeg, InflightLegStatus, InflightState, InflightStatus};
@@ -37,17 +37,17 @@ pub(super) enum InflightMeta {
     Hold { destination: AccountId },
     /// Tags a settling transfer that delivers to a destination.
     Confirm {
-        tx: EnvelopeId,
+        tx: TransferId,
         destination: AccountId,
     },
     /// Tags a settling transfer that returns to a funder.
     Void {
-        tx: EnvelopeId,
+        tx: TransferId,
         destination: AccountId,
     },
 }
 
-fn malformed(tid: EnvelopeId) -> LedgerError {
+fn malformed(tid: TransferId) -> LedgerError {
     LedgerError::NotInflightTransaction(tid)
 }
 
@@ -92,7 +92,7 @@ pub(super) struct HoldGroup {
 /// leg table and yields holds in sorted order (each with its assets sorted).
 pub(super) fn group_holds(
     legs: &[InflightLeg],
-    inflight: EnvelopeId,
+    inflight: TransferId,
 ) -> Result<Vec<HoldGroup>, LedgerError> {
     holds_of(legs)
         .into_iter()
@@ -120,7 +120,7 @@ fn assets_of(legs: &[InflightLeg], hold: AccountId) -> BTreeSet<AssetId> {
 fn destination_of(
     legs: &[InflightLeg],
     hold: AccountId,
-    inflight: EnvelopeId,
+    inflight: TransferId,
 ) -> Result<AccountId, LedgerError> {
     legs.iter()
         .find(|l| l.hold == hold)
@@ -137,11 +137,11 @@ fn destination_of(
 /// the projection reads.
 pub(super) struct StatusInput<'a> {
     /// The inflight handle.
-    pub(super) inflight: EnvelopeId,
+    pub(super) inflight: TransferId,
     /// The leg table from the authorize transfer.
     pub(super) legs: &'a [InflightLeg],
     /// Settle transfers found in each hold's history, tagged with that hold.
-    pub(super) hold_history: &'a [(AccountId, Vec<EnvelopeRecord>)],
+    pub(super) hold_history: &'a [(AccountId, Vec<TransferRecord>)],
     /// Live held balance per (hold, asset).
     pub(super) held: &'a BTreeMap<(AccountId, AssetId), Cent>,
 }
@@ -170,7 +170,7 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
 
     // Index history by hold so attribution keys on the fetched-for hold, never
     // on the records' order relative to `groups`.
-    let history_by_hold: BTreeMap<AccountId, &[EnvelopeRecord]> = hold_history
+    let history_by_hold: BTreeMap<AccountId, &[TransferRecord]> = hold_history
         .iter()
         .map(|(hold, recs)| (*hold, recs.as_slice()))
         .collect();
@@ -448,8 +448,8 @@ mod tests {
 
     // -- derive_status end-to-end vectors ----------------------------------
 
-    fn settle_record(meta: InflightMeta, creates: Vec<NewPosting>) -> EnvelopeRecord {
-        EnvelopeRecord {
+    fn settle_record(meta: InflightMeta, creates: Vec<NewPosting>) -> TransferRecord {
+        TransferRecord {
             envelope: Envelope {
                 consumes: vec![],
                 creates,
@@ -458,7 +458,7 @@ mod tests {
                 metadata: meta_map(&meta).unwrap(),
             },
             receipt: Receipt {
-                transfer_id: EnvelopeId([0; 32]),
+                transfer_id: TransferId([0; 32]),
             },
             created_at: 0,
         }
@@ -478,7 +478,7 @@ mod tests {
         // A single leg authorized 100. One confirm settle delivers 60 to the
         // destination and returns 40 change to the hold. The change posting must
         // not count toward `confirmed`.
-        let inflight = EnvelopeId([9; 32]);
+        let inflight = TransferId([9; 32]);
         let hold = AccountId::with_sub(2, 7);
         let dest = AccountId::new(2);
         let legs = [leg(1, 7, 1, 100)];
@@ -515,7 +515,7 @@ mod tests {
     fn derive_status_confirmed_and_voided_bucketing() {
         // Authorized 100, fully settled: 70 confirmed to the destination, 30
         // voided back to the funder, nothing held -> Mixed.
-        let inflight = EnvelopeId([9; 32]);
+        let inflight = TransferId([9; 32]);
         let hold = AccountId::with_sub(2, 7);
         let dest = AccountId::new(2);
         let funder = AccountId::new(1);
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn derive_status_all_held_when_no_settles() {
-        let inflight = EnvelopeId([9; 32]);
+        let inflight = TransferId([9; 32]);
         let hold = AccountId::with_sub(2, 7);
         let legs = [leg(1, 7, 1, 100)];
         let hold_history = vec![(hold, vec![])];

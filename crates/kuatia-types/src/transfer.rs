@@ -2,7 +2,7 @@
 //! the [`Receipt`] returned on commit.
 
 use crate::envelope::Metadata;
-use crate::ids::{AccountId, AssetId, BookId, EnvelopeId};
+use crate::ids::{AccountId, AssetId, BookId, TransferId};
 use kuatia_money::{Cent, OverflowError};
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     /// Content-addressed id of the committed transfer.
-    pub transfer_id: EnvelopeId,
+    pub transfer_id: TransferId,
 }
 
 /// A single movement within a transfer: move value from one account to another.
@@ -30,11 +30,11 @@ pub struct Movement {
     pub amount: Cent,
 }
 
-/// A transfer intent — one or more movements to execute atomically.
+/// A transfer intent: one or more movements to execute atomically.
 ///
-/// The saga pipeline resolves movements into concrete postings
-/// ([`Envelope`](crate::Envelope)) during execution. Callers express *what*
-/// should happen, not *which postings* to consume.
+/// `resolve` turns the movements into the concrete postings of an
+/// [`Envelope`](crate::Envelope) at commit time. Callers express *what* should
+/// happen, not *which postings* to consume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     /// Movements to execute atomically.
@@ -44,6 +44,11 @@ pub struct Transfer {
     /// Free-form key-value metadata.
     pub metadata: Metadata,
 }
+
+/// Metadata key holding a transfer's caller-supplied reference. Reserved, so a
+/// reference set through [`TransferBuilder::reference`] and one written straight
+/// into [`Transfer::metadata`] are the same field.
+pub const REFERENCE_KEY: &str = "reference";
 
 /// Builder for constructing [`Transfer`] values.
 #[derive(Default)]
@@ -57,13 +62,9 @@ impl TransferBuilder {
         Self::default()
     }
 
-    /// Add a raw movement between main subaccounts.
-    pub fn movement(self, from: AccountId, to: AccountId, asset: AssetId, amount: Cent) -> Self {
-        self.movement_ref(from, to, asset, amount)
-    }
-
-    /// Add a raw movement between specific subaccounts.
-    pub fn movement_ref(
+    /// Add a movement. The neutral spelling, for a leg that is not a payment:
+    /// each side of an exchange, for instance.
+    pub fn movement(
         mut self,
         from: AccountId,
         to: AccountId,
@@ -79,15 +80,10 @@ impl TransferBuilder {
         self
     }
 
-    /// Add a pay movement between main subaccounts.
+    /// Add a payment. Both endpoints carry their own subaccount, so this spans
+    /// subaccounts as readily as main accounts.
     pub fn pay(self, from: AccountId, to: AccountId, asset: AssetId, amount: Cent) -> Self {
         self.movement(from, to, asset, amount)
-    }
-
-    /// Add a pay movement between two specific subaccounts. See
-    /// [`movement_ref`](Self::movement_ref).
-    pub fn pay_ref(self, from: AccountId, to: AccountId, asset: AssetId, amount: Cent) -> Self {
-        self.movement_ref(from, to, asset, amount)
     }
 
     /// Add a deposit: creates an offset posting on the external account and
@@ -123,7 +119,32 @@ impl TransferBuilder {
         self
     }
 
-    /// Set the free-form metadata.
+    /// Attach the caller's own reference for this transfer: a payment reference,
+    /// an order id, whatever identifies the event in the system asking for it.
+    ///
+    /// Give every distinct transfer a distinct reference. A transfer's id is the
+    /// hash of its content, so two transfers that are byte-identical *are* one
+    /// transfer, and the second commit is reported as an already-committed
+    /// replay rather than applied. A payment distinguishes itself, because the
+    /// postings it consumes differ from the previous payment's. A transfer that
+    /// consumes nothing cannot: two deposits of the same amount to the same
+    /// account are identical, and without a reference the second is discarded.
+    ///
+    /// Retry safety is the same mechanism read the other way: repeat the
+    /// reference to make a retry idempotent, and a redelivered request collapses
+    /// onto the transfer it already committed.
+    ///
+    /// Set this before [`metadata`](Self::metadata), which replaces the whole
+    /// map.
+    pub fn reference(mut self, reference: impl Into<String>) -> Self {
+        self.transfer
+            .metadata
+            .insert(REFERENCE_KEY.to_string(), reference.into().into_bytes());
+        self
+    }
+
+    /// Set the free-form metadata, replacing the whole map including any
+    /// [`reference`](Self::reference) already set.
     pub fn metadata(mut self, metadata: Metadata) -> Self {
         self.transfer.metadata = metadata;
         self

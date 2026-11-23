@@ -1,21 +1,21 @@
 //! Storage abstraction separating the pure decision logic from IO.
 //!
-//! The [`Store`] trait composes focused sub-traits, each a dumb instruction
-//! follower: writes apply one update and report an affected-row count (or an I/O
-//! error). The saga, not the store, interprets counts and owns idempotency and
-//! compensation.
-//! - [`AccountStore`] — account CRUD and versioning
-//! - [`PostingStore`] — posting reads and lifecycle transitions
-//! - [`TransferStore`] — transfer persistence and queries
-//! - [`CommitStore`] — the atomic commit boundary (ADR-0023)
-//! - [`EventStore`] — the ledger event log
-//! - [`BookStore`] — book persistence
-//! - [`BalanceProjectionStore`] — the cached balance projection (ADR-0019)
+//! The [`Store`] trait composes focused sub-traits. Every posting and
+//! account-version write goes through [`CommitStore`], which applies a whole
+//! transfer or a whole transition in one transaction (ADR-0023), so no caller
+//! can leave half of one applied.
+//! - [`AccountStore`]: account creation and version reads
+//! - [`PostingStore`]: posting reads and the live balance
+//! - [`TransferStore`]: committed transfer reads
+//! - [`CommitStore`]: the atomic commit boundary (ADR-0023)
+//! - [`EventStore`]: the ledger event log
+//! - [`BookStore`]: book persistence
+//! - [`BalanceProjectionStore`]: the cached balance projection (ADR-0019)
 
 use async_trait::async_trait;
 use kuatia_types::{
-    Account, AccountId, AssetId, Book, BookId, Cent, Envelope, EnvelopeId, Posting, PostingFilter,
-    PostingId, PostingState, Receipt, ReservationId,
+    Account, AccountId, AssetId, Book, BookId, Cent, Envelope, Posting, PostingFilter, PostingId,
+    PostingState, Receipt, TransferId,
 };
 
 use crate::error::StoreError;
@@ -23,7 +23,7 @@ use crate::events::{EventStore, LedgerEvent};
 
 /// Pairs a committed transfer with its receipt.
 #[derive(Debug, Clone)]
-pub struct EnvelopeRecord {
+pub struct TransferRecord {
     /// The envelope that was committed.
     pub envelope: Envelope,
     /// The receipt proving commitment.
@@ -87,7 +87,8 @@ pub struct Page<T> {
 // Sub-traits
 // ---------------------------------------------------------------------------
 
-/// Account persistence: create, version, query.
+/// Account creation and version reads; a version is only ever appended by
+/// [`CommitStore::commit_transition`].
 #[async_trait]
 pub trait AccountStore: Send + Sync {
     /// Fetch a single account by id.
@@ -99,27 +100,18 @@ pub trait AccountStore: Send + Sync {
     /// was newly created, **0** if an account with this id already existed. The
     /// caller decides what `0` means.
     async fn create_account(&self, account: Account) -> Result<u64, StoreError>;
-    /// Append a new version to an existing account. A dumb instruction with a
-    /// guarded write: the version lands only when it is exactly one past the
-    /// current head (`version == current + 1`) and not already present, which
-    /// keeps the version chain gap-free and single-winner under contention.
-    /// Returns the **number of versions appended** — **1** if it landed, **0**
-    /// otherwise (no such account, a gap/stale append, or an already-applied
-    /// replay). The caller reads state to disambiguate a `0`.
-    async fn append_account_version(&self, account: Account) -> Result<u64, StoreError>;
     /// Return the full version history for an account.
     async fn get_account_history(&self, id: &AccountId) -> Result<Vec<Account>, StoreError>;
     /// List all accounts (latest version of each).
     async fn list_accounts(&self) -> Result<Vec<Account>, StoreError>;
 }
 
-/// Posting persistence: an immutable posting table plus two id-only index
-/// tables (active, reserved) whose membership expresses lifecycle state.
+/// Posting reads over an immutable posting table plus an index of the live set.
 ///
-/// A posting is written once into the immutable table and never updated. Its
-/// state is derived from which index it is in: active → spendable, reserved →
-/// claimed by a saga, neither → spent. All lifecycle transitions are inserts
-/// and deletes on the index tables; the posting row itself never changes.
+/// A posting is written once and never updated, so [`PostingState`] is derived
+/// from index membership rather than stored: in the index it is spendable, and
+/// out of it (but still in the immutable table) it is spent. Only
+/// [`CommitStore::commit_envelope`] moves a posting between the two.
 #[async_trait]
 pub trait PostingStore: Send + Sync {
     /// Fetch postings by their ids from the immutable table. Consumed (spent)
@@ -138,50 +130,8 @@ pub trait PostingStore: Send + Sync {
         filter: PostingFilter,
     ) -> Result<Vec<Posting>, StoreError>;
     /// Return the derived [`PostingState`] of each id, aligned to the input
-    /// order. This is the single membership probe used by the saga verifier and
-    /// the finalize guards. An id absent from the immutable table is `Missing`.
+    /// order. An id absent from the immutable table is `Missing`.
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError>;
-    /// Reserve postings: move each id from the active index into the reserved
-    /// index under `reservation`. A dumb instruction — an id moves only if it
-    /// was in the active index (the delete-returns-one is the atomic
-    /// single-winner claim under contention); returns the **number of rows
-    /// reserved** (0 ≤ n ≤ ids.len()). The caller (saga) interprets a short
-    /// count.
-    async fn reserve_postings(
-        &self,
-        ids: &[PostingId],
-        reservation: ReservationId,
-    ) -> Result<u64, StoreError>;
-    /// Release postings: move each id reserved by `reservation` back into the
-    /// active index. A dumb instruction — only ids reserved by this
-    /// `reservation` move; returns the **number of rows released**. Releasing an
-    /// id that is already active or reserved by another saga does not count.
-    async fn release_postings(
-        &self,
-        ids: &[PostingId],
-        reservation: ReservationId,
-    ) -> Result<u64, StoreError>;
-
-    /// Deactivate postings: remove each id from an index so it becomes spent
-    /// (present only in the immutable table). A dumb instruction — it applies
-    /// the conditional delete and returns the **number of rows removed**.
-    /// - `reservation == None` (raw): remove ids from the active index.
-    /// - `reservation == Some(rid)`: remove ids from the reserved index that are
-    ///   owned by `rid`.
-    /// Returns the count actually removed (0 ≤ n ≤ ids.len()).
-    async fn deactivate_postings(
-        &self,
-        ids: &[PostingId],
-        reservation: Option<ReservationId>,
-    ) -> Result<u64, StoreError>;
-
-    /// Insert postings if absent, and add each newly-inserted id to the active
-    /// index. A dumb instruction — inserts each posting into the immutable table
-    /// unless one with the same id already exists, activating only the rows that
-    /// were newly inserted, and returns the **number of immutable rows
-    /// inserted** (already-present postings contribute 0, and do not get
-    /// re-activated). The caller decides what a short count means.
-    async fn insert_postings(&self, postings: &[Posting]) -> Result<u64, StoreError>;
 
     /// Sum the live postings of one `(account, asset)` pair: the account's
     /// balance in that asset.
@@ -204,31 +154,18 @@ pub trait PostingStore: Send + Sync {
     }
 }
 
-/// Transfer persistence: store and query committed transfers.
+/// Committed transfer reads; the commit transaction is what writes them.
 #[async_trait]
 pub trait TransferStore: Send + Sync {
     /// Fetch a transfer record by its content-addressed id.
-    async fn get_transfer(&self, id: &EnvelopeId) -> Result<Option<EnvelopeRecord>, StoreError>;
-    /// Persist a transfer record if absent (idempotent) and index it under every
-    /// account in `involved` (both created and consumed owners — the caller
-    /// supplies the set so storage computes nothing). Every backend indexes the
-    /// transfer under exactly these accounts and derives participation from
-    /// nowhere else, so `get_transfers_for_account` returns the same set of
-    /// transfers regardless of backend. A dumb instruction: returns **1** if the
-    /// transfer row was newly inserted, **0** if it already existed. The caller
-    /// decides what `0` means.
-    async fn store_transfer(
-        &self,
-        record: EnvelopeRecord,
-        involved: &[AccountId],
-    ) -> Result<u64, StoreError>;
+    async fn get_transfer(&self, id: &TransferId) -> Result<Option<TransferRecord>, StoreError>;
     /// Return all transfers involving the given base account. `sub == None`
     /// spans every subaccount of `id`; `sub == Some(s)` restricts to one.
     async fn get_transfers_for_account(
         &self,
         id: i64,
         sub: Option<i64>,
-    ) -> Result<Vec<EnvelopeRecord>, StoreError>;
+    ) -> Result<Vec<TransferRecord>, StoreError>;
 
     /// Query transfers with filtering and pagination.
     ///
@@ -242,7 +179,7 @@ pub trait TransferStore: Send + Sync {
     async fn query_transfers(
         &self,
         query: &TransferQuery,
-    ) -> Result<Page<EnvelopeRecord>, StoreError>;
+    ) -> Result<Page<TransferRecord>, StoreError>;
 }
 
 /// Book persistence.
@@ -323,13 +260,13 @@ pub trait BalanceProjectionStore: Send + Sync {
 /// check and the write.
 pub struct CommitRequest<'a> {
     /// Content-addressed id of the transfer being committed.
-    pub transfer_id: EnvelopeId,
+    pub transfer_id: TransferId,
     /// Postings to spend (delete from the live set). Empty for a deposit.
     pub consume: &'a [PostingId],
     /// New postings to insert and activate.
     pub create: &'a [Posting],
     /// The transfer record to persist (envelope + receipt + created_at).
-    pub record: EnvelopeRecord,
+    pub record: TransferRecord,
     /// Owners of the created and consumed postings: both the transfer's account
     /// index and the set whose freeze/close/floor the store re-checks.
     pub involved: &'a [AccountId],

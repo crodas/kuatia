@@ -349,7 +349,7 @@ async fn reauthorize_after_settlement() {
 #[tokio::test]
 async fn unknown_inflight_is_an_error() {
     let ledger = setup().await;
-    let bogus = EnvelopeId([7u8; 32]);
+    let bogus = TransferId([7u8; 32]);
     assert!(matches!(
         ledger.confirm_all(&bogus).await.unwrap_err(),
         LedgerError::InflightNotFound(_)

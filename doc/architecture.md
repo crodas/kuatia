@@ -7,7 +7,7 @@ exactly one account. A positive posting is value controlled by the account; a
 negative posting is an offset position (issuance, external flow, or system
 balancing).
 
-Account balance = sum of non-`Inactive` postings (`Active + PendingInactive`)
+Account balance = sum of the live (unspent) postings
 for that (account, asset) pair. There is no mutable balance field to drift out
 of sync.
 
@@ -27,13 +27,12 @@ graph LR
     subgraph "kuatia (async, IO)"
         L[Ledger]
         ST[Store sub-traits]
-        SG[Saga steps]
+        W[workflow::run_transfers]
     end
     L --> V
     L --> S
     L --> ST
-    SG --> L
-    SG --> ST
+    W --> L
 ```
 
 **kuatia-core** contains all validation logic with no IO, no async runtime, and
@@ -62,21 +61,18 @@ classDiagram
         +get_account(id)
         +get_accounts(ids)
         +create_account(account)
-        +append_account_version(account)
         +get_account_history(id)
         +list_accounts()
     }
     class PostingStore {
         +get_postings(ids)
-        +get_postings_by_account(account, asset?, status?)
-        +reserve_postings(ids, reservation) u64
-        +release_postings(ids, reservation) u64
-        +deactivate_postings(ids, reservation?) u64
-        +insert_postings(postings) u64
+        +get_postings_by_account(account, sub?, asset?, filter)
+        +get_posting_states(ids)
+        +live_balance(account, asset)
+        +query_postings(query)
     }
     class TransferStore {
         +get_transfer(id)
-        +store_transfer(record, involved) u64
         +get_transfers_for_account(account)
         +query_transfers(query)
     }
@@ -93,6 +89,10 @@ classDiagram
         +get_book(id)
         +list_books()
     }
+    class BalanceProjectionStore {
+        +append_balance_projection(account, asset, balance, watermark)
+        +get_closest_balance_projection(account, asset, as_of)
+    }
     class Store {
         <<composite>>
     }
@@ -102,6 +102,7 @@ classDiagram
     Store --|> CommitStore
     Store --|> EventStore
     Store --|> BookStore
+    Store --|> BalanceProjectionStore
 ```
 
 A whole transfer is committed atomically by `CommitStore::commit_envelope`, so
@@ -156,12 +157,12 @@ ledger core. See
 
 `reverse()` builds a reversal envelope and runs the same `commit_envelope` path.
 Multiple transfers compose into an all-or-nothing workflow through
-`saga::run_movements`, which commits them in order and reverses the committed
+`workflow::run_transfers`, which commits them in order and reverses the committed
 ones LIFO on failure.
 
 ## Content-Addressed Transfers
 
-`EnvelopeId` is the double-SHA-256 of a transfer's canonical binary
+`TransferId` is the double-SHA-256 of a transfer's canonical binary
 serialization. This serves two purposes:
 
 - **Idempotency**: committing the same transfer twice returns the cached
@@ -284,61 +285,42 @@ share one selection pass, avoiding double-selection of the same postings.
 
 ## Posting Lifecycle
 
-A committed transfer moves a posting straight from `Active` to `Inactive` inside
-the atomic commit (the live row is deleted). The intermediate `PendingInactive`
-(reserved) state and the `reserve_postings`/`release_postings` primitives remain
-as generic single-winner claim operations, unused by the commit path:
+A posting is live while the live index holds it and spent once the atomic commit
+deletes it, so its state is derived from one membership question and never stored
+on the posting:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active: insert_postings
-    Active --> PendingInactive: reserve_postings
-    PendingInactive --> Active: release_postings (compensation)
-    PendingInactive --> Inactive: deactivate_postings(reservation)
-    Active --> Inactive: deactivate_postings(None)
+    [*] --> Live: commit creates it
+    Live --> Spent: commit consumes it
 ```
 
-| State | Available | In balance | Description |
+| State | Spendable | In balance | Description |
 |-------|-----------|------------|-------------|
-| **Active** | Yes | Yes | Available for consumption |
-| **PendingInactive** | No | Yes | Reserved for a transfer. Reverts to Active on compensation |
-| **Inactive** | No | No | Consumed. Kept for audit trail (void) |
+| **Live** | Yes | Yes | Available for consumption |
+| **Spent** | No | No | Consumed. Kept for audit trail (void) |
 
-### Batch semantics
-
-The batch posting methods are dumb: each id's conditional update is applied
-independently, and the method returns the number of rows it changed. There is
-no all-or-nothing batch rejection. A posting that does not meet the condition is
-simply skipped (it does not count and does not error), so a batch can apply to
-some ids and not others. The caller interprets the returned count; the Store
-never decides.
-
-- **`reserve_postings(ids, rid)`**: flips each `Active` posting to
-  `PendingInactive` stamped with `rid`. Each flip is a single atomic conditional
-  update; a posting that is not Active is skipped. Returns the number flipped.
-- **`release_postings(ids, rid)`**: reverts each `PendingInactive` posting owned
-  by `rid` to `Active`. Others are skipped. Returns the number reverted.
-
-Each posting's update is atomic on its own row, so this enables shard-local
-writes with no cross-shard coordination. Atomicity is per posting, not across
-the batch.
+A consumed posting is deleted from the live index, never from the immutable
+record, so history stays complete. There is no intermediate reserved state: the
+commit transaction's own delete is the single-winner claim, which is why nothing
+needs to hold a posting between a check and a write. See
+[ADR-0025](adr/0025-one-live-set-no-reservations.md).
 
 ## Multi-Transfer Composition
 
 A single commit is already atomic in the store, so composing several transfers
 into one all-or-nothing workflow (an FX trade, a multi-leg settlement) needs only
-a thin runner, not a saga VM. `saga::run_movements` commits a list of
-`Movement`s in order and, on the first failure, reverses the already-committed
-receipts LIFO via `ledger.reverse(..)`:
+a thin runner, not a saga VM. `workflow::run_transfers` commits the transfers in
+order and, on the first failure, reverses the already-committed receipts LIFO via
+`ledger.reverse(..)`:
 
 ```rust
-use std::sync::Arc;
-use kuatia::saga::{DepositInput, Movement, PayInput, run_movements};
+use kuatia::workflow::run_transfers;
 
-let ledger: Arc<Ledger> = /* ... */;
-let receipts = run_movements(&ledger, &[
-    Movement::Deposit(DepositInput { to: alice, asset: usd, amount, external: bank }),
-    Movement::Pay(PayInput { from: alice, to: bob, asset: usd, amount }),
+let ledger: Ledger = /* ... */;
+let receipts = run_transfers(&ledger, &[
+    TransferBuilder::new().deposit(alice, usd, amount, bank)?.build(),
+    TransferBuilder::new().pay(alice, bob, usd, amount).build(),
 ])
 .await?;
 ```

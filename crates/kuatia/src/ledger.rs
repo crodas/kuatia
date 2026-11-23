@@ -22,10 +22,12 @@ use crate::error::LedgerError;
 mod balance;
 mod commit;
 mod lifecycle;
+mod projection;
 mod query;
 mod transition;
 
 pub use balance::SubAccountBalance;
+pub use projection::Projection;
 
 /// Default grace window (milliseconds) for the balance projection watermark: how
 /// far behind live a snapshot is allowed to advance, covering commit-to-visibility
@@ -35,6 +37,29 @@ pub const DEFAULT_PROJECTION_GRACE_MS: i64 = 60_000;
 /// Default number of credits/debits that must accrue for a `(account, asset)`
 /// since its latest cache point before a read appends a new one. See ADR-0019.
 pub const DEFAULT_SNAPSHOT_INTERVAL: u64 = 128;
+
+/// How the balance projection maintains itself (ADR-0019). Grouped into one type
+/// because these only tune the cache: correctness never depends on them, so a
+/// caller can ignore them entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionConfig {
+    /// How far behind live (ms) a new cache point's watermark sits, which also
+    /// debounces the background append.
+    pub grace_ms: i64,
+    /// Credits/debits that must accrue since the latest cache point before a
+    /// read appends a new one. Smaller snapshots more often: shorter read tails,
+    /// more rows.
+    pub snapshot_interval: u64,
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            grace_ms: DEFAULT_PROJECTION_GRACE_MS,
+            snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
+        }
+    }
+}
 
 /// Return the current time as Unix milliseconds.
 pub(crate) fn now_millis() -> Result<i64, LedgerError> {
@@ -47,12 +72,7 @@ pub(crate) fn now_millis() -> Result<i64, LedgerError> {
 /// Async ledger resource composing the commit pipeline.
 pub struct Ledger {
     store: Arc<dyn Store>,
-    /// Grace window (ms) a cache point keeps behind live when its watermark is
-    /// set (ADR-0019).
-    projection_grace_ms: i64,
-    /// Credits/debits that must accrue since the latest cache point before a read
-    /// appends a new one (ADR-0019).
-    snapshot_interval: u64,
+    projection: ProjectionConfig,
 }
 
 impl Ledger {
@@ -60,24 +80,21 @@ impl Ledger {
     pub fn new(store: impl Store + 'static) -> Self {
         Self {
             store: Arc::new(store),
-            projection_grace_ms: DEFAULT_PROJECTION_GRACE_MS,
-            snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
+            projection: ProjectionConfig::default(),
         }
     }
 
-    /// Set the cache-point grace window (ms). Larger is safer against
-    /// commit-to-visibility lag but keeps the read tail longer. See ADR-0019.
-    pub fn with_projection_grace_ms(mut self, grace_ms: i64) -> Self {
-        self.projection_grace_ms = grace_ms;
+    /// Tune how the balance projection maintains itself. Cache behaviour only;
+    /// the defaults suit any ledger that is not measuring its read latency.
+    pub fn with_projection_config(mut self, projection: ProjectionConfig) -> Self {
+        self.projection = projection;
         self
     }
 
-    /// Set how many credits/debits accrue before a read appends a new cache
-    /// point. Smaller snapshots more often (shorter tails, more rows); larger
-    /// snapshots less often. See ADR-0019.
-    pub fn with_snapshot_interval(mut self, interval: u64) -> Self {
-        self.snapshot_interval = interval;
-        self
+    /// The balance projection's maintenance surface, kept off the balance reads
+    /// because nothing here answers what an account holds.
+    pub fn projection(&self) -> Projection<'_> {
+        Projection::new(self)
     }
 
     /// Returns a reference to the underlying store.

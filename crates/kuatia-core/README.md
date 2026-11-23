@@ -20,7 +20,7 @@ with golden vectors. Depends only on `kuatia-types` and `sha2`.
 1. Non-empty transfer
 2. No duplicate consumed postings
 3. All consumed postings exist
-4. All consumed postings are Active or PendingInactive
+4. All consumed postings exist in the immutable record
 5. All accounts exist, not frozen, not closed
 6. Account snapshot pinning (OCC)
 7. Book policy (if a book is loaded): referenced assets/accounts/flags allowed

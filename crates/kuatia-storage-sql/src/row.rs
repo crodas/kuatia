@@ -74,9 +74,9 @@ pub(crate) fn deserialize_json<T: serde::de::DeserializeOwned>(s: &str) -> Resul
     serde_json::from_str(s).map_err(|e| StoreError::Internal(format!("bad json: {e}")))
 }
 
-/// Lower-case hex encoding. Binary identifiers (content-addressed hashes) and
-/// opaque saga bytes are stored as hex `TEXT` so a row is legible in any SQL
-/// client and matches the hex form used in logs and `Debug` output.
+/// Lower-case hex encoding. Binary identifiers (content-addressed hashes) are
+/// stored as hex `TEXT` so a row is legible in any SQL client and matches the
+/// hex form used in logs and `Debug` output.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -100,16 +100,16 @@ pub(crate) fn from_hex(s: &str) -> Result<Vec<u8>, StoreError> {
         .collect()
 }
 
-pub(crate) fn envelope_id_to_hex(id: &EnvelopeId) -> String {
+pub(crate) fn transfer_id_to_hex(id: &TransferId) -> String {
     to_hex(&id.0)
 }
 
-pub(crate) fn envelope_id_from_hex(s: &str) -> Result<EnvelopeId, StoreError> {
+pub(crate) fn transfer_id_from_hex(s: &str) -> Result<TransferId, StoreError> {
     let bytes = from_hex(s)?;
     let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         StoreError::Internal(format!("expected 32-byte id, got {} bytes", bytes.len()))
     })?;
-    Ok(EnvelopeId(arr))
+    Ok(TransferId(arr))
 }
 
 pub(crate) fn row_to_account(row: &AnyRow) -> Result<Account, StoreError> {
@@ -161,7 +161,7 @@ pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, 
 
     Ok(Posting {
         id: PostingId {
-            transfer: envelope_id_from_hex(&transfer_id)?,
+            transfer: transfer_id_from_hex(&transfer_id)?,
             index: idx as u16,
         },
         owner: AccountId::with_sub(owner, subaccount),

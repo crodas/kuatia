@@ -7,7 +7,7 @@
 //! the time-window/book predicate and the `total` + `skip`/`take` cut, is the
 //! same contract regardless of backend and lives here.
 
-use crate::store::{EnvelopeRecord, Page, TransferQuery};
+use crate::store::{Page, TransferQuery, TransferRecord};
 
 /// Keep only the transfers matching a query's time-window and book predicates.
 ///
@@ -17,9 +17,9 @@ use crate::store::{EnvelopeRecord, Page, TransferQuery};
 /// backend can push down. This covers every remaining predicate so both
 /// backends agree on the contract.
 pub fn filter_transfers(
-    records: Vec<EnvelopeRecord>,
+    records: Vec<TransferRecord>,
     query: &TransferQuery,
-) -> Vec<EnvelopeRecord> {
+) -> Vec<TransferRecord> {
     records
         .into_iter()
         .filter(|r| {

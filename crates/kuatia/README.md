@@ -57,23 +57,23 @@ step.
 
 | Method | Description |
 |--------|-------------|
-| `balance(account, asset)` | Current balance (sum of non-Inactive postings) |
+| `balance(account, asset)` | Current balance (sum of the unspent postings) |
 | `query_transfers(query)` | Paginated, filtered transfer history |
 | `history(account)` | All transfers for an account |
-| `postings(account)` | All postings (any status) |
+| `postings(account)` | All postings (live and spent) |
 | `get_events_since(seq, limit)` | Query ledger event log |
 
 ### Multi-transfer composition
 
-Combine transfers into an all-or-nothing workflow with `run_movements`, which
+Combine transfers into an all-or-nothing workflow with `run_transfers`, which
 commits them in order and reverses the committed ones LIFO on failure:
 
 ```rust
-use kuatia::saga::{DepositInput, Movement, PayInput, run_movements};
+use kuatia::workflow::run_transfers;
 
-let receipts = run_movements(&ledger, &[
-    Movement::Deposit(DepositInput { to: alice, asset: usd, amount, external: bank }),
-    Movement::Pay(PayInput { from: alice, to: bob, asset: usd, amount }),
+let receipts = run_transfers(&ledger, &[
+    TransferBuilder::new().deposit(alice, usd, amount, bank)?.build(),
+    TransferBuilder::new().pay(alice, bob, usd, amount).build(),
 ])
 .await?;
 ```

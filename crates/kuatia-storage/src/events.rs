@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use kuatia_types::{AccountId, EnvelopeId};
+use kuatia_types::{AccountId, TransferId};
 
 use crate::error::StoreError;
 
@@ -13,7 +13,7 @@ pub enum LedgerEventKind {
     /// A transfer was committed.
     TransferCommitted {
         /// The content-addressed id of the committed transfer.
-        transfer_id: EnvelopeId,
+        transfer_id: TransferId,
     },
     /// An account was created.
     AccountCreated {

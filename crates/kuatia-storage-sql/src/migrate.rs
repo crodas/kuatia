@@ -109,6 +109,10 @@ impl SqlStore {
                     sqlite: include_str!("migrations/011_native_amounts.sqlite.sql"),
                 },
             ),
+            (
+                "012_drop_reservation",
+                Migration::Shared(include_str!("migrations/012_drop_reservation.sql")),
+            ),
         ];
 
         for (name, migration) in migrations {

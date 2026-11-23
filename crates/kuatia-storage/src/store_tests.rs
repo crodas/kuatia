@@ -38,7 +38,7 @@ fn make_posting(
 ) -> Posting {
     Posting::new(
         PostingId {
-            transfer: EnvelopeId(transfer_hash),
+            transfer: TransferId(transfer_hash),
             index,
         },
         AccountId::new(owner),
@@ -57,7 +57,7 @@ fn make_posting_sub(
 ) -> Posting {
     Posting::new(
         PostingId {
-            transfer: EnvelopeId(transfer_hash),
+            transfer: TransferId(transfer_hash),
             index,
         },
         AccountId::with_sub(owner, sub),
@@ -66,7 +66,7 @@ fn make_posting_sub(
     )
 }
 
-fn make_envelope_with_book(book: BookId) -> (Envelope, EnvelopeId) {
+fn make_envelope_with_book(book: BookId) -> (Envelope, TransferId) {
     let t = EnvelopeBuilder::new()
         .creates(vec![
             NewPosting {
@@ -84,14 +84,14 @@ fn make_envelope_with_book(book: BookId) -> (Envelope, EnvelopeId) {
         ])
         .book(book)
         .build();
-    // Use book id to create distinct EnvelopeIds.
+    // Use book id to create distinct TransferIds.
     let mut tid_bytes = [0u8; 32];
     tid_bytes[0] = book.0 as u8;
     tid_bytes[1] = 42;
-    (t, EnvelopeId(tid_bytes))
+    (t, TransferId(tid_bytes))
 }
 
-fn make_envelope() -> (Envelope, EnvelopeId) {
+fn make_envelope() -> (Envelope, TransferId) {
     let t = EnvelopeBuilder::new()
         .creates(vec![
             NewPosting {
@@ -108,29 +108,121 @@ fn make_envelope() -> (Envelope, EnvelopeId) {
             },
         ])
         .build();
-    // Use a fixed EnvelopeId — store tests don't need content-addressing.
-    let tid = EnvelopeId([42; 32]);
+    // Use a fixed TransferId — store tests don't need content-addressing.
+    let tid = TransferId([42; 32]);
     (t, tid)
 }
 
-/// Seed `create` as Active postings via the dumb `insert_postings` primitive.
-/// `tag` is unused now (kept so existing call sites read unchanged).
-async fn seed_active(store: &(impl Store + 'static), _tag: u8, create: &[Posting]) {
-    store.insert_postings(create).await.unwrap();
+/// Account record for an arbitrary owner, overdraft permitting so a seed can
+/// plant a negative posting without tripping the commit's floor guard.
+fn seed_account(id: AccountId) -> Account {
+    Account {
+        id,
+        version: 1,
+        flags: AccountFlags::empty(),
+        book: BookId(0),
+        metadata: BTreeMap::new(),
+    }
+}
+
+/// Apply one transfer through `commit_envelope`, the store's only posting write.
+/// Every referenced owner is created first because the commit's freeze/close
+/// guard refuses an unknown account.
+///
+/// Asserts the outcome is `Committed`: a transfer id reused within one test is
+/// an idempotent replay that applies nothing, which would otherwise leave the
+/// test running against an unseeded store.
+async fn commit_as(
+    store: &(impl Store + 'static),
+    tid: TransferId,
+    consume: &[PostingId],
+    create: &[Posting],
+    created_at: i64,
+    book: BookId,
+) {
+    let mut involved: Vec<AccountId> = create.iter().map(|p| p.owner).collect();
+    if !consume.is_empty() {
+        for p in store.get_postings(consume).await.unwrap() {
+            involved.push(p.owner);
+        }
+    }
+    involved.sort();
+    involved.dedup();
+    for owner in &involved {
+        store.create_account(seed_account(*owner)).await.unwrap();
+    }
+
+    let envelope = EnvelopeBuilder::new()
+        .consumes(consume.to_vec())
+        .creates(
+            create
+                .iter()
+                .map(|p| NewPosting {
+                    owner: p.owner,
+                    asset: p.asset,
+                    value: p.value,
+                    payer: None,
+                })
+                .collect(),
+        )
+        .book(book)
+        .build();
+
+    let outcome = store
+        .commit_envelope(CommitRequest {
+            transfer_id: tid,
+            consume,
+            create,
+            record: TransferRecord {
+                envelope,
+                receipt: Receipt { transfer_id: tid },
+                created_at,
+            },
+            involved: &involved,
+            event: committed_event(tid),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, CommitOutcome::Committed(_)),
+        "seed commit {tid:?} did not apply: {outcome:?}"
+    );
+}
+
+/// Transfer id for a seeding commit, marked so it can never collide with a
+/// transfer id a test mints for itself.
+fn seed_tid(marker: u8, tag: u8) -> TransferId {
+    let mut bytes = [tag; 32];
+    bytes[0] = marker;
+    TransferId(bytes)
+}
+
+/// Seed `create` as live postings. `tag` distinguishes the seeding transfer, so
+/// two seeds in one test need different tags.
+///
+/// Seeds commit at time zero so they sort before, and stay outside the time
+/// windows of, the transfers a test queries.
+pub async fn seed_live(store: &(impl Store + 'static), tag: u8, create: &[Posting]) {
+    commit_as(store, seed_tid(0xFE, tag), &[], create, 0, BookId(0)).await;
+}
+
+/// Spend `ids`, the only route to a spent posting now that the atomic commit is
+/// the sole posting write.
+pub async fn spend_live(store: &(impl Store + 'static), tag: u8, ids: &[PostingId]) {
+    commit_as(store, seed_tid(0xFD, tag), ids, &[], 0, BookId(0)).await;
 }
 
 /// Fetch the derived [`PostingState`] of a single posting.
-async fn state_of(store: &(impl Store + 'static), id: PostingId) -> PostingState {
+pub async fn state_of(store: &(impl Store + 'static), id: PostingId) -> PostingState {
     store.get_posting_states(&[id]).await.unwrap()[0]
 }
 
 /// Persist `envelope` as a committed transfer, deriving its created postings the
-/// way the ledger does (`PostingId { transfer: tid, index }`) and indexing the
-/// created owners — the same shape the saga produces.
-async fn commit_envelope(
+/// way the ledger does (`PostingId { transfer: tid, index }`).
+async fn commit_record(
     store: &(impl Store + 'static),
     envelope: Envelope,
-    tid: EnvelopeId,
+    tid: TransferId,
     created_at: i64,
 ) {
     let create: Vec<Posting> = envelope
@@ -149,21 +241,7 @@ async fn commit_envelope(
             )
         })
         .collect();
-    let mut involved: Vec<AccountId> = create.iter().map(|p| p.owner).collect();
-    involved.sort();
-    involved.dedup();
-    store.insert_postings(&create).await.unwrap();
-    store
-        .store_transfer(
-            EnvelopeRecord {
-                envelope,
-                receipt: Receipt { transfer_id: tid },
-                created_at,
-            },
-            &involved,
-        )
-        .await
-        .unwrap();
+    commit_as(store, tid, &[], &create, created_at, envelope.book()).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -211,64 +289,6 @@ pub async fn get_accounts_batch(store: &(impl Store + 'static)) {
     assert_eq!(accs.len(), 2);
 }
 
-/// Append a new version and verify get returns the latest.
-pub async fn append_account_version(store: &(impl Store + 'static)) {
-    let acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
-    store.create_account(acc.clone()).await.unwrap();
-
-    let mut v2 = acc.clone();
-    v2.version = 2;
-    v2.flags = AccountFlags::FROZEN;
-    store.append_account_version(v2).await.unwrap();
-
-    let got = store.get_account(&AccountId::new(1)).await.unwrap();
-    assert_eq!(got.version, 2);
-    assert!(got.is_frozen());
-}
-
-/// Appending a version that would leave a gap (not `current + 1`) lands nothing
-/// and reports 0, keeping the chain contiguous.
-pub async fn append_version_gap_reports_zero(store: &(impl Store + 'static)) {
-    let acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
-    store.create_account(acc.clone()).await.unwrap();
-
-    let mut bad = acc.clone();
-    bad.version = 5;
-    assert_eq!(store.append_account_version(bad).await.unwrap(), 0);
-
-    // The head is untouched: still the sole version 1.
-    let history = store.get_account_history(&AccountId::new(1)).await.unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].version, 1);
-}
-
-/// Re-appending an already-taken version is rejected and leaves the history
-/// intact: no gap, no duplicate. Exercises the version guard and the insert
-/// backstop of the locking append.
-pub async fn append_duplicate_version_rejected(store: &(impl Store + 'static)) {
-    let acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
-    store.create_account(acc.clone()).await.unwrap();
-
-    let mut v2 = acc.clone();
-    v2.version = 2;
-    v2.flags = AccountFlags::FROZEN;
-    store.append_account_version(v2).await.unwrap();
-
-    // A second append that also targets version 2 (now the current max) lands
-    // nothing (reports 0) rather than duplicating or overwriting it.
-    let mut v2_again = acc.clone();
-    v2_again.version = 2;
-    v2_again.flags = AccountFlags::CLOSED;
-    assert_eq!(store.append_account_version(v2_again).await.unwrap(), 0);
-
-    // Exactly one row at version 2, and it is the first (frozen) write.
-    let history = store.get_account_history(&AccountId::new(1)).await.unwrap();
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[1].version, 2);
-    assert!(history[1].is_frozen());
-    assert!(!history[1].is_closed());
-}
-
 /// Account history returns all versions.
 pub async fn get_account_history(store: &(impl Store + 'static)) {
     let acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
@@ -276,7 +296,21 @@ pub async fn get_account_history(store: &(impl Store + 'static)) {
 
     let mut v2 = acc.clone();
     v2.version = 2;
-    store.append_account_version(v2).await.unwrap();
+    v2.flags = AccountFlags::FROZEN;
+    store
+        .commit_transition(
+            v2,
+            LedgerEvent {
+                seq: 0,
+                timestamp: 1000,
+                kind: LedgerEventKind::AccountFrozen {
+                    account_id: AccountId::new(1),
+                    version: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
 
     let history = store.get_account_history(&AccountId::new(1)).await.unwrap();
     assert_eq!(history.len(), 2);
@@ -305,7 +339,7 @@ pub async fn list_accounts(store: &(impl Store + 'static)) {
 /// Committing with empty deactivate creates new postings.
 pub async fn commit_creates_postings(store: &(impl Store + 'static)) {
     let p = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&p)).await;
+    seed_live(store, 200, std::slice::from_ref(&p)).await;
 
     let got = store.get_postings(&[p.id]).await.unwrap();
     assert_eq!(got.len(), 1);
@@ -315,7 +349,7 @@ pub async fn commit_creates_postings(store: &(impl Store + 'static)) {
 /// Get non-existent posting returns NotFound.
 pub async fn get_postings_missing_fails(store: &(impl Store + 'static)) {
     let missing = PostingId {
-        transfer: EnvelopeId([0; 32]),
+        transfer: TransferId([0; 32]),
         index: 0,
     };
     let err = store.get_postings(&[missing]).await.unwrap_err();
@@ -327,7 +361,7 @@ pub async fn get_postings_by_account_filters(store: &(impl Store + 'static)) {
     let p1 = make_posting([1; 32], 0, 1, 1, 100);
     let p2 = make_posting([1; 32], 1, 1, 2, 200);
     let p3 = make_posting([1; 32], 2, 2, 1, 300);
-    seed_active(store, 200, &[p1, p2, p3]).await;
+    seed_live(store, 200, &[p1, p2, p3]).await;
 
     let all = store
         .get_postings_by_account(1, None, None, PostingFilter::All)
@@ -343,7 +377,7 @@ pub async fn get_postings_by_account_filters(store: &(impl Store + 'static)) {
     assert_eq!(filtered[0].value, Cent::from(100));
 
     let active = store
-        .get_postings_by_account(1, None, None, PostingFilter::Active)
+        .get_postings_by_account(1, None, None, PostingFilter::Live)
         .await
         .unwrap();
     assert_eq!(active.len(), 2);
@@ -357,7 +391,7 @@ pub async fn get_postings_by_subaccount(store: &(impl Store + 'static)) {
     let main = make_posting_sub([7; 32], 0, 1, 0, 1, 100);
     let sub7a = make_posting_sub([7; 32], 1, 1, 7, 1, 200);
     let sub7b = make_posting_sub([7; 32], 2, 1, 7, 1, 50);
-    seed_active(store, 0, &[main, sub7a, sub7b]).await;
+    seed_live(store, 0, &[main, sub7a, sub7b]).await;
 
     // sub = None spans every subaccount of base id 1.
     let all = store
@@ -402,7 +436,7 @@ pub async fn query_postings_pagination(store: &(impl Store + 'static)) {
     let postings: Vec<Posting> = (0..5)
         .map(|i| make_posting([1; 32], i, 1, 1, (i as i64 + 1) * 100))
         .collect();
-    seed_active(store, 200, &postings).await;
+    seed_live(store, 200, &postings).await;
 
     // Page 1: first 2
     let page1 = store
@@ -465,241 +499,26 @@ pub async fn query_postings_pagination(store: &(impl Store + 'static)) {
     assert_eq!(filtered.items.len(), 5);
 }
 
-/// Reserve a batch of postings: active index → reserved index.
-pub async fn reserve_postings_batch(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    let p2 = make_posting([1; 32], 1, 1, 1, 200);
-    seed_active(store, 200, &[p1.clone(), p2.clone()]).await;
-
-    let rid = ReservationId::new(1);
-    store.reserve_postings(&[p1.id, p2.id], rid).await.unwrap();
-
-    let states = store.get_posting_states(&[p1.id, p2.id]).await.unwrap();
-    assert!(states.iter().all(|s| *s == PostingState::Reserved(rid)));
-}
-
-/// Reserve only flips the still-Active postings and reports that count; an
-/// already-reserved posting in the batch is skipped (the saga interprets the
-/// short count).
-pub async fn reserve_skips_non_active(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    let p2 = make_posting([1; 32], 1, 1, 1, 200);
-    seed_active(store, 200, &[p1.clone(), p2.clone()]).await;
-
-    assert_eq!(
-        store
-            .reserve_postings(&[p1.id], ReservationId::new(1))
-            .await
-            .unwrap(),
-        1
-    );
-
-    // p1 already reserved → only p2 (still active) reserves.
-    assert_eq!(
-        store
-            .reserve_postings(&[p1.id, p2.id], ReservationId::new(1))
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        state_of(store, p2.id).await,
-        PostingState::Reserved(ReservationId::new(1))
-    );
-}
-
-/// Release reserved postings back to Active.
-pub async fn release_postings_batch(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&p1)).await;
-    store
-        .reserve_postings(&[p1.id], ReservationId::new(1))
-        .await
-        .unwrap();
-
-    store
-        .release_postings(&[p1.id], ReservationId::new(1))
-        .await
-        .unwrap();
-
-    assert_eq!(state_of(store, p1.id).await, PostingState::Active);
-}
-
-/// Releasing an Active posting is a no-op (succeeds silently).
-pub async fn release_active_is_noop(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&p1)).await;
-
-    store
-        .release_postings(&[p1.id], ReservationId::new(1))
-        .await
-        .unwrap();
-
-    assert_eq!(state_of(store, p1.id).await, PostingState::Active);
-}
-
-/// Releasing a spent posting is a no-op: zero rows released.
-pub async fn release_inactive_zero(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&p1)).await;
-
-    // Deactivate p1 (raw path: still active) so the release sees a spent posting.
-    assert_eq!(store.deactivate_postings(&[p1.id], None).await.unwrap(), 1);
-
-    assert_eq!(
-        store
-            .release_postings(&[p1.id], ReservationId::new(1))
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(state_of(store, p1.id).await, PostingState::Spent);
-}
-
-/// Deactivating a reserved posting (saga path) removes it from the reserved
-/// index (→ spent) while a separate insert adds and activates the created
-/// posting.
-pub async fn commit_deactivates_postings(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&p1)).await;
-    store
-        .reserve_postings(&[p1.id], ReservationId::new(1))
-        .await
-        .unwrap();
-
-    let p2 = make_posting([2; 32], 0, 1, 1, 100);
-    // Saga path: p1 is reserved by reservation 1.
-    assert_eq!(
-        store
-            .deactivate_postings(&[p1.id], Some(ReservationId::new(1)))
-            .await
-            .unwrap(),
-        1
-    );
-    store
-        .insert_postings(std::slice::from_ref(&p2))
-        .await
-        .unwrap();
-
-    assert_eq!(state_of(store, p1.id).await, PostingState::Spent);
-    assert_eq!(state_of(store, p2.id).await, PostingState::Active);
-}
-
-// ---------------------------------------------------------------------------
-// Dumb count-returning primitives (storage reports counts, never interprets)
-// ---------------------------------------------------------------------------
-
-/// `insert_postings` reports how many rows were newly inserted; already-present
-/// postings contribute zero (idempotent).
-pub async fn insert_postings_counts(store: &(impl Store + 'static)) {
-    let p1 = make_posting([3; 32], 0, 1, 1, 100);
-    let p2 = make_posting([3; 32], 1, 1, 1, 200);
-    assert_eq!(
-        store
-            .insert_postings(std::slice::from_ref(&p1))
-            .await
-            .unwrap(),
-        1
-    );
-    // p1 already present, p2 new → 1
-    assert_eq!(
-        store
-            .insert_postings(&[p1.clone(), p2.clone()])
-            .await
-            .unwrap(),
-        1
-    );
-    // both present → 0
-    assert_eq!(store.insert_postings(&[p1, p2]).await.unwrap(), 0);
-}
-
-/// `deactivate_postings` (raw path) removes active ids (→ spent) and reports the
-/// count; a replay over already-spent postings reports zero.
-pub async fn deactivate_postings_counts(store: &(impl Store + 'static)) {
-    let p1 = make_posting([4; 32], 0, 1, 1, 100);
-    let p2 = make_posting([4; 32], 1, 1, 1, 200);
-    store
-        .insert_postings(&[p1.clone(), p2.clone()])
-        .await
-        .unwrap();
-
-    assert_eq!(
-        store
-            .deactivate_postings(&[p1.id, p2.id], None)
-            .await
-            .unwrap(),
-        2
-    );
-    // replay: already spent → 0
-    assert_eq!(
-        store
-            .deactivate_postings(&[p1.id, p2.id], None)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(state_of(store, p1.id).await, PostingState::Spent);
-}
-
-/// `deactivate_postings` (saga path) only flips postings reserved by the given
-/// reservation; a non-matching reservation reports zero.
-pub async fn deactivate_postings_saga_path(store: &(impl Store + 'static)) {
-    let p1 = make_posting([5; 32], 0, 1, 1, 100);
-    store
-        .insert_postings(std::slice::from_ref(&p1))
-        .await
-        .unwrap();
-    store
-        .reserve_postings(&[p1.id], ReservationId::new(7))
-        .await
-        .unwrap();
-
-    // wrong reservation → 0 (storage doesn't error; the saga decides)
-    assert_eq!(
-        store
-            .deactivate_postings(&[p1.id], Some(ReservationId::new(8)))
-            .await
-            .unwrap(),
-        0
-    );
-    // right reservation → 1
-    assert_eq!(
-        store
-            .deactivate_postings(&[p1.id], Some(ReservationId::new(7)))
-            .await
-            .unwrap(),
-        1
-    );
-}
-
-/// `get_posting_states` reflects index membership across every derived state:
-/// active, reserved (with its owner), spent, and missing.
+/// `get_posting_states` reflects live-index membership across every derived
+/// state: active, spent, and missing.
 pub async fn get_posting_states_reflect_membership(store: &(impl Store + 'static)) {
     let active = make_posting([9; 32], 0, 1, 1, 100);
-    let reserved = make_posting([9; 32], 1, 1, 1, 200);
-    let spent = make_posting([9; 32], 2, 1, 1, 300);
+    let spent = make_posting([9; 32], 1, 1, 1, 300);
     let missing = PostingId {
-        transfer: EnvelopeId([0xEE; 32]),
+        transfer: TransferId([0xEE; 32]),
         index: 0,
     };
-    store
-        .insert_postings(&[active.clone(), reserved.clone(), spent.clone()])
-        .await
-        .unwrap();
-
-    let rid = ReservationId::new(3);
-    store.reserve_postings(&[reserved.id], rid).await.unwrap();
-    store.deactivate_postings(&[spent.id], None).await.unwrap();
+    seed_live(store, 9, &[active.clone(), spent.clone()]).await;
+    spend_live(store, 10, &[spent.id]).await;
 
     let states = store
-        .get_posting_states(&[active.id, reserved.id, spent.id, missing])
+        .get_posting_states(&[active.id, spent.id, missing])
         .await
         .unwrap();
     assert_eq!(
         states,
         vec![
-            PostingState::Active,
-            PostingState::Reserved(rid),
+            PostingState::Live,
             PostingState::Spent,
             PostingState::Missing,
         ]
@@ -712,39 +531,25 @@ pub async fn get_posting_states_reflect_membership(store: &(impl Store + 'static
 /// per-id state positionally (duplicates resolve to the same state).
 pub async fn get_posting_states_batch_preserves_order(store: &(impl Store + 'static)) {
     let active = make_posting([7; 32], 0, 1, 1, 100);
-    let reserved = make_posting([7; 32], 1, 1, 1, 200);
+    let other = make_posting([7; 32], 1, 1, 1, 200);
     let spent = make_posting([7; 32], 2, 1, 1, 300);
     let missing = PostingId {
-        transfer: EnvelopeId([0xAB; 32]),
+        transfer: TransferId([0xAB; 32]),
         index: 5,
     };
-    store
-        .insert_postings(&[active.clone(), reserved.clone(), spent.clone()])
-        .await
-        .unwrap();
+    seed_live(store, 7, &[active.clone(), other.clone(), spent.clone()]).await;
+    spend_live(store, 8, &[spent.id]).await;
 
-    let rid = ReservationId::new(7);
-    store.reserve_postings(&[reserved.id], rid).await.unwrap();
-    store.deactivate_postings(&[spent.id], None).await.unwrap();
-
-    // Interleaved, out of insertion order, with `active` and `missing` repeated.
-    let query = [
-        missing,
-        spent.id,
-        active.id,
-        reserved.id,
-        active.id,
-        missing,
-    ];
+    let query = [missing, spent.id, active.id, other.id, active.id, missing];
     let states = store.get_posting_states(&query).await.unwrap();
     assert_eq!(
         states,
         vec![
             PostingState::Missing,
             PostingState::Spent,
-            PostingState::Active,
-            PostingState::Reserved(rid),
-            PostingState::Active,
+            PostingState::Live,
+            PostingState::Live,
+            PostingState::Live,
             PostingState::Missing,
         ]
     );
@@ -757,8 +562,8 @@ pub async fn get_posting_states_batch_preserves_order(store: &(impl Store + 'sta
 /// table forever: `get_postings` still returns it while its state is `Spent`.
 pub async fn spent_posting_remains_in_immutable_table(store: &(impl Store + 'static)) {
     let p = make_posting([0xA1; 32], 0, 1, 1, 100);
-    seed_active(store, 0, std::slice::from_ref(&p)).await;
-    store.deactivate_postings(&[p.id], None).await.unwrap();
+    seed_live(store, 0, std::slice::from_ref(&p)).await;
+    spend_live(store, 1, &[p.id]).await;
 
     let got = store.get_postings(&[p.id]).await.unwrap();
     assert_eq!(got.len(), 1);
@@ -766,21 +571,14 @@ pub async fn spent_posting_remains_in_immutable_table(store: &(impl Store + 'sta
     assert_eq!(state_of(store, p.id).await, PostingState::Spent);
 }
 
-/// The `Live` filter returns active and reserved postings but excludes spent
-/// ones (the balance-bearing set of active plus reserved postings).
+/// The `Live` filter returns the balance-bearing postings and excludes spent
+/// ones.
 pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static)) {
-    let active = make_posting([0xB2; 32], 0, 1, 1, 100);
-    let reserved = make_posting([0xB2; 32], 1, 1, 1, 200);
+    let first = make_posting([0xB2; 32], 0, 1, 1, 100);
+    let second = make_posting([0xB2; 32], 1, 1, 1, 200);
     let spent = make_posting([0xB2; 32], 2, 1, 1, 300);
-    store
-        .insert_postings(&[active.clone(), reserved.clone(), spent.clone()])
-        .await
-        .unwrap();
-    store
-        .reserve_postings(&[reserved.id], ReservationId::new(1))
-        .await
-        .unwrap();
-    store.deactivate_postings(&[spent.id], None).await.unwrap();
+    seed_live(store, 0xB2, &[first.clone(), second.clone(), spent.clone()]).await;
+    spend_live(store, 0xB3, &[spent.id]).await;
 
     let live = store
         .get_postings_by_account(1, None, None, PostingFilter::Live)
@@ -788,7 +586,7 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
         .unwrap();
     let mut ids: Vec<PostingId> = live.iter().map(|p| p.id).collect();
     ids.sort_by_key(|id| id.index);
-    assert_eq!(ids, vec![active.id, reserved.id]);
+    assert_eq!(ids, vec![first.id, second.id]);
 }
 
 /// `live_balance` agrees with summing the same live postings in Rust, and keeps
@@ -806,26 +604,22 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
 
     let active = make_posting([0xC7; 32], 0, 70, 1, 900);
     let negative = make_posting([0xC7; 32], 1, 70, 1, -250);
-    let reserved = make_posting([0xC7; 32], 2, 70, 1, 40);
-    let spent = make_posting([0xC7; 32], 3, 70, 1, 10_000);
-    let other_asset = make_posting([0xC7; 32], 4, 70, 2, 77);
-    let other_sub = make_posting_sub([0xC7; 32], 5, 70, 9, 1, 500);
-    store
-        .insert_postings(&[
+    let spent = make_posting([0xC7; 32], 2, 70, 1, 10_000);
+    let other_asset = make_posting([0xC7; 32], 3, 70, 2, 77);
+    let other_sub = make_posting_sub([0xC7; 32], 4, 70, 9, 1, 500);
+    seed_live(
+        store,
+        0xC7,
+        &[
             active.clone(),
             negative.clone(),
-            reserved.clone(),
             spent.clone(),
             other_asset.clone(),
             other_sub.clone(),
-        ])
-        .await
-        .unwrap();
-    store
-        .reserve_postings(&[reserved.id], ReservationId::new(7))
-        .await
-        .unwrap();
-    store.deactivate_postings(&[spent.id], None).await.unwrap();
+        ],
+    )
+    .await;
+    spend_live(store, 0xC8, &[spent.id]).await;
 
     for (account, asset) in [
         (account, asset),
@@ -849,58 +643,24 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
         );
     }
 
-    // Reserved postings are still live, the spent one is not, and the negative
-    // one is subtracted rather than dropped.
     assert_eq!(
         store.live_balance(&account, &asset).await.unwrap(),
-        Cent::from(690)
+        Cent::from(650)
     );
 }
 
-/// `store_transfer` returns 1 when the record is newly inserted, 0 on replay,
-/// and indexes the involved accounts.
-pub async fn store_transfer_counts(store: &(impl Store + 'static)) {
-    let (envelope, tid) = make_envelope(); // creates owners 1 and 99
-    let record = EnvelopeRecord {
-        envelope,
-        receipt: Receipt { transfer_id: tid },
-        created_at: 1000,
-    };
-    let involved = [AccountId::new(1), AccountId::new(99)];
-
-    assert_eq!(
-        store
-            .store_transfer(record.clone(), &involved)
-            .await
-            .unwrap(),
-        1
-    );
-    // replay → 0
-    assert_eq!(store.store_transfer(record, &involved).await.unwrap(), 0);
-    assert!(store.get_transfer(&tid).await.unwrap().is_some());
-    assert_eq!(
-        store
-            .get_transfers_for_account(1, None)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-/// `store_transfer` indexes the transfer under exactly the `involved` set the
-/// caller supplies and derives participation from nowhere else. A consumed
-/// posting's owner (account 7) is distinct from every created owner (account 8),
-/// and that consumed posting is deliberately never seeded into the store, so the
-/// transfer can be found for account 7 only if the backend trusts `involved`.
-/// This is the case where a derive-from-postings backend and a trust-`involved`
-/// backend would disagree; both must return the transfer for both accounts.
-pub async fn store_transfer_indexes_involved(store: &(impl Store + 'static)) {
+/// A commit indexes its transfer under exactly the `involved` set the caller
+/// supplies and derives participation from nowhere else. Account 7 owns no
+/// posting at all, so the transfer can only be found for it if the backend
+/// trusts `involved`; a backend deriving participation from postings would
+/// disagree here.
+pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
     let consumed = PostingId {
-        transfer: EnvelopeId([9; 32]),
+        transfer: TransferId([9; 32]),
         index: 0,
     };
-    let tid = EnvelopeId([7; 32]);
+    let tid = TransferId([7; 32]);
+    let create = vec![make_posting(tid.0, 0, 8, 1, 100)];
     let envelope = EnvelopeBuilder::new()
         .consumes(vec![consumed])
         .creates(vec![NewPosting {
@@ -910,75 +670,35 @@ pub async fn store_transfer_indexes_involved(store: &(impl Store + 'static)) {
             payer: None,
         }])
         .build();
-    let record = EnvelopeRecord {
-        envelope,
-        receipt: Receipt { transfer_id: tid },
-        created_at: 2000,
-    };
-    // Full participation set: created owner 8 plus consumed owner 7. Account 7's
-    // posting is never inserted, so only `involved` can surface the transfer.
     let involved = [AccountId::new(8), AccountId::new(7)];
+    for id in involved {
+        store.create_account(seed_account(id)).await.unwrap();
+    }
 
-    assert_eq!(store.store_transfer(record, &involved).await.unwrap(), 1);
+    let outcome = store
+        .commit_envelope(CommitRequest {
+            transfer_id: tid,
+            consume: &[],
+            create: &create,
+            record: TransferRecord {
+                envelope,
+                receipt: Receipt { transfer_id: tid },
+                created_at: 2000,
+            },
+            involved: &involved,
+            event: committed_event(tid),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
 
-    // Consumed-owner branch: found purely because `involved` said so.
     let for_consumed = store.get_transfers_for_account(7, None).await.unwrap();
     assert_eq!(for_consumed.len(), 1);
     assert_eq!(for_consumed[0].receipt.transfer_id, tid);
 
-    // The created owner is indexed identically.
     let for_created = store.get_transfers_for_account(8, None).await.unwrap();
     assert_eq!(for_created.len(), 1);
     assert_eq!(for_created[0].receipt.transfer_id, tid);
-}
-
-// ---------------------------------------------------------------------------
-// Reservation / double-spend regressions (sequential — the conformance harness
-// holds a single `&store`; the second attempt is what must report zero).
-// ---------------------------------------------------------------------------
-
-/// A posting reserved by one reservation cannot be reserved by another: the
-/// second reserve flips zero rows (the saga reads the count to know it lost).
-pub async fn reserve_twice_second_zero(store: &(impl Store + 'static)) {
-    let p1 = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&p1)).await;
-
-    assert_eq!(
-        store
-            .reserve_postings(&[p1.id], ReservationId::new(1))
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store
-            .reserve_postings(&[p1.id], ReservationId::new(2))
-            .await
-            .unwrap(),
-        0
-    );
-}
-
-/// A posting cannot be deactivated twice: once spent, a second raw deactivate
-/// reports zero, the double-spend guard at the storage layer.
-pub async fn deactivate_twice_second_zero(store: &(impl Store + 'static)) {
-    let consumed = make_posting([7; 32], 0, 1, 1, 100);
-    seed_active(store, 200, std::slice::from_ref(&consumed)).await;
-
-    assert_eq!(
-        store
-            .deactivate_postings(&[consumed.id], None)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store
-            .deactivate_postings(&[consumed.id], None)
-            .await
-            .unwrap(),
-        0
-    );
 }
 
 /// `append_event` is idempotent on a transfer's dedup key: re-appending the same
@@ -988,7 +708,7 @@ pub async fn append_event_idempotent(store: &(impl Store + 'static)) {
         seq: 0,
         timestamp: 1000,
         kind: LedgerEventKind::TransferCommitted {
-            transfer_id: EnvelopeId([8; 32]),
+            transfer_id: TransferId([8; 32]),
         },
     };
     let seq1 = store.append_event(&event).await.unwrap();
@@ -1036,7 +756,7 @@ pub async fn append_event_transition_idempotent(store: &(impl Store + 'static)) 
 /// Commit a transfer and retrieve it by id.
 pub async fn commit_and_get_transfer(store: &(impl Store + 'static)) {
     let (envelope, tid) = make_envelope();
-    commit_envelope(store, envelope, tid, 1000).await;
+    commit_record(store, envelope, tid, 1000).await;
 
     let got = store.get_transfer(&tid).await.unwrap();
     assert!(got.is_some());
@@ -1045,14 +765,14 @@ pub async fn commit_and_get_transfer(store: &(impl Store + 'static)) {
 
 /// Get non-existent transfer returns None.
 pub async fn get_missing_transfer(store: &(impl Store + 'static)) {
-    let got = store.get_transfer(&EnvelopeId([0; 32])).await.unwrap();
+    let got = store.get_transfer(&TransferId([0; 32])).await.unwrap();
     assert!(got.is_none());
 }
 
 /// Query transfers by account.
 pub async fn get_transfers_for_account(store: &(impl Store + 'static)) {
     let (envelope, tid) = make_envelope();
-    commit_envelope(store, envelope, tid, 1000).await;
+    commit_record(store, envelope, tid, 1000).await;
 
     let records = store.get_transfers_for_account(1, None).await.unwrap();
     assert_eq!(records.len(), 1);
@@ -1064,7 +784,7 @@ pub async fn get_transfers_for_account(store: &(impl Store + 'static)) {
 /// Verify that created_at roundtrips through commit/retrieve.
 pub async fn commit_preserves_created_at(store: &(impl Store + 'static)) {
     let (envelope, tid) = make_envelope();
-    commit_envelope(store, envelope, tid, 1718000000000).await;
+    commit_record(store, envelope, tid, 1718000000000).await;
 
     let got = store.get_transfer(&tid).await.unwrap().unwrap();
     assert_eq!(got.created_at, 1718000000000);
@@ -1077,10 +797,10 @@ pub async fn commit_preserves_created_at(store: &(impl Store + 'static)) {
 /// Query transfers by date range.
 pub async fn query_transfers_by_date_range(store: &(impl Store + 'static)) {
     let (e1, t1) = make_envelope();
-    commit_envelope(store, e1, t1, 1000).await;
+    commit_record(store, e1, t1, 1000).await;
 
     let (e2, t2) = make_envelope_with_book(BookId(1));
-    commit_envelope(store, e2, t2, 2000).await;
+    commit_record(store, e2, t2, 2000).await;
 
     let page = store
         .query_transfers(&TransferQuery {
@@ -1102,8 +822,8 @@ pub async fn query_transfers_pagination(store: &(impl Store + 'static)) {
         let mut tid_bytes = [0u8; 32];
         tid_bytes[0] = i + 10;
         let (envelope, _) = make_envelope();
-        let tid = EnvelopeId(tid_bytes);
-        commit_envelope(store, envelope, tid, (i as i64 + 1) * 1000).await;
+        let tid = TransferId(tid_bytes);
+        commit_record(store, envelope, tid, (i as i64 + 1) * 1000).await;
     }
 
     let page = store
@@ -1136,10 +856,10 @@ pub async fn query_transfers_pagination(store: &(impl Store + 'static)) {
 /// Query transfers by book.
 pub async fn query_transfers_by_book(store: &(impl Store + 'static)) {
     let (e1, t1) = make_envelope(); // book = 0
-    commit_envelope(store, e1, t1, 1000).await;
+    commit_record(store, e1, t1, 1000).await;
 
     let (e2, t2) = make_envelope_with_book(BookId(5));
-    commit_envelope(store, e2, t2, 2000).await;
+    commit_record(store, e2, t2, 2000).await;
 
     let page = store
         .query_transfers(&TransferQuery {
@@ -1160,10 +880,10 @@ pub async fn query_transfers_by_book(store: &(impl Store + 'static)) {
 /// (in-memory errored, SQL scanned).
 pub async fn query_transfers_store_wide(store: &(impl Store + 'static)) {
     let (e1, t1) = make_envelope_with_book(BookId(1));
-    commit_envelope(store, e1, t1, 1000).await;
+    commit_record(store, e1, t1, 1000).await;
 
     let (e2, t2) = make_envelope_with_book(BookId(2));
-    commit_envelope(store, e2, t2, 2000).await;
+    commit_record(store, e2, t2, 2000).await;
 
     // No account filter: both transfers come back, newest bound honored.
     let page = store
@@ -1188,7 +908,7 @@ pub async fn query_transfers_store_wide(store: &(impl Store + 'static)) {
 // CommitStore (atomic commit) tests
 // ---------------------------------------------------------------------------
 
-fn committed_event(tid: EnvelopeId) -> LedgerEvent {
+fn committed_event(tid: TransferId) -> LedgerEvent {
     LedgerEvent {
         seq: 0,
         timestamp: 1000,
@@ -1218,7 +938,7 @@ pub async fn commit_atomic_creates_and_returns_receipt(store: &(impl Store + 'st
             transfer_id: tid,
             consume: &[],
             create: &create,
-            record: EnvelopeRecord {
+            record: TransferRecord {
                 envelope,
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
@@ -1229,7 +949,7 @@ pub async fn commit_atomic_creates_and_returns_receipt(store: &(impl Store + 'st
         .await
         .unwrap();
     assert!(matches!(outcome, CommitOutcome::Committed(_)));
-    assert_eq!(state_of(store, create[0].id).await, PostingState::Active);
+    assert_eq!(state_of(store, create[0].id).await, PostingState::Live);
     assert!(store.get_transfer(&tid).await.unwrap().is_some());
     assert_eq!(
         store
@@ -1263,7 +983,7 @@ pub async fn commit_atomic_idempotent(store: &(impl Store + 'static)) {
         transfer_id: tid,
         consume: &[],
         create: &create,
-        record: EnvelopeRecord {
+        record: TransferRecord {
             envelope: envelope.clone(),
             receipt: Receipt { transfer_id: tid },
             created_at: 1000,
@@ -1294,20 +1014,20 @@ pub async fn commit_atomic_double_spend_rejects_and_applies_nothing(
             .unwrap();
     }
     let funded = make_posting([1; 32], 0, 1, 1, 100);
-    seed_active(store, 0, std::slice::from_ref(&funded)).await;
+    seed_live(store, 0, std::slice::from_ref(&funded)).await;
 
-    let commit = |tid: EnvelopeId| {
+    let commit = |tid: TransferId| {
         let created = make_posting(tid.0, 0, 2, 1, 100);
         (tid, created)
     };
-    let (tid1, created1) = commit(EnvelopeId([0xC1; 32]));
+    let (tid1, created1) = commit(TransferId([0xC1; 32]));
     let involved = [AccountId::new(1), AccountId::new(2)];
     let first = store
         .commit_envelope(CommitRequest {
             transfer_id: tid1,
             consume: &[funded.id],
             create: std::slice::from_ref(&created1),
-            record: EnvelopeRecord {
+            record: TransferRecord {
                 envelope: EnvelopeBuilder::new().consumes(vec![funded.id]).build(),
                 receipt: Receipt { transfer_id: tid1 },
                 created_at: 1000,
@@ -1319,13 +1039,13 @@ pub async fn commit_atomic_double_spend_rejects_and_applies_nothing(
         .unwrap();
     assert!(matches!(first, CommitOutcome::Committed(_)));
 
-    let (tid2, created2) = commit(EnvelopeId([0xC2; 32]));
+    let (tid2, created2) = commit(TransferId([0xC2; 32]));
     let second = store
         .commit_envelope(CommitRequest {
             transfer_id: tid2,
             consume: &[funded.id],
             create: std::slice::from_ref(&created2),
-            record: EnvelopeRecord {
+            record: TransferRecord {
                 envelope: EnvelopeBuilder::new().consumes(vec![funded.id]).build(),
                 receipt: Receipt { transfer_id: tid2 },
                 created_at: 2000,
@@ -1349,14 +1069,14 @@ pub async fn commit_atomic_rejects_frozen(store: &(impl Store + 'static)) {
         .create_account(make_account(1, AccountFlags::FROZEN))
         .await
         .unwrap();
-    let tid = EnvelopeId([0xF1; 32]);
+    let tid = TransferId([0xF1; 32]);
     let create = make_posting(tid.0, 0, 1, 1, 100);
     let outcome = store
         .commit_envelope(CommitRequest {
             transfer_id: tid,
             consume: &[],
             create: std::slice::from_ref(&create),
-            record: EnvelopeRecord {
+            record: TransferRecord {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
@@ -1380,14 +1100,14 @@ pub async fn commit_atomic_rejects_closed(store: &(impl Store + 'static)) {
         .create_account(make_account(1, AccountFlags::CLOSED))
         .await
         .unwrap();
-    let tid = EnvelopeId([0xC0; 32]);
+    let tid = TransferId([0xC0; 32]);
     let create = make_posting(tid.0, 0, 1, 1, 100);
     let outcome = store
         .commit_envelope(CommitRequest {
             transfer_id: tid,
             consume: &[],
             create: std::slice::from_ref(&create),
-            record: EnvelopeRecord {
+            record: TransferRecord {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
@@ -1411,7 +1131,7 @@ pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
         .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
         .await
         .unwrap();
-    let tid = EnvelopeId([0x0D; 32]);
+    let tid = TransferId([0x0D; 32]);
     // A negative posting on an overdraft-forbidding account drives its projected
     // balance below zero; the store must refuse it.
     let create = make_posting(tid.0, 0, 1, 1, -30);
@@ -1420,7 +1140,7 @@ pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
             transfer_id: tid,
             consume: &[],
             create: std::slice::from_ref(&create),
-            record: EnvelopeRecord {
+            record: TransferRecord {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
@@ -1498,6 +1218,56 @@ pub async fn commit_transition_idempotent_replay(store: &(impl Store + 'static))
         2
     );
     assert_eq!(store.get_events_since(0, 10).await.unwrap().len(), 1);
+}
+
+/// A replayed version keeps the flags the first write stored: the second call
+/// reports `AlreadyApplied` and overwrites nothing.
+pub async fn commit_transition_replay_keeps_stored_version(store: &(impl Store + 'static)) {
+    store
+        .create_account(make_account(1, AccountFlags::empty()))
+        .await
+        .unwrap();
+    let mut frozen = make_account(1, AccountFlags::FROZEN);
+    frozen.version = 2;
+    store
+        .commit_transition(
+            frozen,
+            LedgerEvent {
+                seq: 0,
+                timestamp: 1000,
+                kind: LedgerEventKind::AccountFrozen {
+                    account_id: AccountId::new(1),
+                    version: 2,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut closed = make_account(1, AccountFlags::CLOSED);
+    closed.version = 2;
+    assert_eq!(
+        store
+            .commit_transition(
+                closed,
+                LedgerEvent {
+                    seq: 0,
+                    timestamp: 2000,
+                    kind: LedgerEventKind::AccountClosed {
+                        account_id: AccountId::new(1),
+                        version: 2,
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+        TransitionOutcome::AlreadyApplied
+    );
+
+    let history = store.get_account_history(&AccountId::new(1)).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[1].is_frozen());
+    assert!(!history[1].is_closed());
 }
 
 /// A transition that skips a version (a gap) is a `VersionConflict`.
@@ -1587,7 +1357,7 @@ pub async fn append_and_query_events(store: &(impl Store + 'static)) {
         seq: 0,
         timestamp: 2000,
         kind: LedgerEventKind::TransferCommitted {
-            transfer_id: EnvelopeId([42; 32]),
+            transfer_id: TransferId([42; 32]),
         },
     };
 
@@ -1770,9 +1540,6 @@ macro_rules! store_tests {
             create_duplicate_account_reports_zero,
             get_missing_account_fails,
             get_accounts_batch,
-            append_account_version,
-            append_version_gap_reports_zero,
-            append_duplicate_version_rejected,
             get_account_history,
             list_accounts,
             // PostingStore
@@ -1781,25 +1548,12 @@ macro_rules! store_tests {
             get_postings_by_account_filters,
             get_postings_by_subaccount,
             query_postings_pagination,
-            reserve_postings_batch,
-            reserve_skips_non_active,
-            release_postings_batch,
-            release_active_is_noop,
-            release_inactive_zero,
-            commit_deactivates_postings,
-            insert_postings_counts,
-            deactivate_postings_counts,
-            deactivate_postings_saga_path,
             get_posting_states_reflect_membership,
             get_posting_states_batch_preserves_order,
             spent_posting_remains_in_immutable_table,
             get_postings_by_account_live_filter,
             live_balance_matches_rust_sum,
-            store_transfer_counts,
-            store_transfer_indexes_involved,
-            // Reservation / double-spend regressions
-            reserve_twice_second_zero,
-            deactivate_twice_second_zero,
+            commit_indexes_involved_accounts,
             append_event_idempotent,
             append_event_transition_idempotent,
             // TransferStore
@@ -1821,6 +1575,7 @@ macro_rules! store_tests {
             commit_atomic_rejects_overdraft,
             commit_transition_applies,
             commit_transition_idempotent_replay,
+            commit_transition_replay_keeps_stored_version,
             commit_transition_version_conflict,
             commit_transition_rejects_closed,
             // EventStore

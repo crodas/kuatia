@@ -5,8 +5,6 @@
 //! cargo run -p kuatia --example fund_and_trade
 //! ```
 
-use std::sync::Arc;
-
 use kuatia::ledger::Ledger;
 use kuatia_core::*;
 use kuatia_storage_sql::SqlStore;
@@ -66,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn print_balances(
-    ledger: &Arc<Ledger>,
+    ledger: &Ledger,
     alice: AccountId,
     bob: AccountId,
     usd: AssetId,
@@ -86,7 +84,7 @@ async fn print_balances(
     Ok(())
 }
 
-async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
+async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
     kuatia_storage_sql::install_drivers()?;
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
@@ -94,6 +92,6 @@ async fn connect() -> Result<Arc<Ledger>, Box<dyn std::error::Error>> {
         .await?;
     let store = SqlStore::new(pool);
     store.migrate().await?;
-    let ledger = Arc::new(Ledger::new(store));
+    let ledger = Ledger::new(store);
     Ok(ledger)
 }

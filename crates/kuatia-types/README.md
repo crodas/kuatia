@@ -11,14 +11,14 @@ This crate is the foundation — every other kuatia crate depends on it.
 |------|-------------|
 | `AccountId(i64)` | Stable account identity |
 | `AssetId(u32)` | Asset identifier — conservation boundary |
-| `EnvelopeId([u8; 32])` | Content-addressed transfer hash |
+| `TransferId([u8; 32])` | Content-addressed transfer hash |
 | `PostingId { transfer, index }` | Posting identity within a transfer |
 | `Cent(i64)` | Smallest monetary unit, checked arithmetic |
 | `Posting` | Signed amount owned by one account (positive = held, negative = offset) |
 | `Transfer` | Atomic unit: consumes + creates postings |
 | `Account` | Versioned entity with policy, flags, and book |
 | `Book` / `BookId` | Transfer policy scope — gates which accounts/assets may participate |
-| `PostingStatus` | `Active` → `PendingInactive` → `Inactive` |
+| `PostingState` | Derived from live-index membership: `Live`, `Spent`, `Missing` |
 
 ## Traits
 

@@ -18,6 +18,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kuatia_storage::store::PostingStore;
+use kuatia_storage::store_tests::seed_live;
 use kuatia_storage_sql::SqlStore;
 use kuatia_types::*;
 use sqlx::{Any, Pool, Row};
@@ -69,17 +70,14 @@ async fn amount_columns_are_numeric() {
     let (store, pool) = new_store_with_pool().await;
     let posting = Posting::new(
         PostingId {
-            transfer: EnvelopeId([0x3f; 32]),
+            transfer: TransferId([0x3f; 32]),
             index: 0,
         },
         AccountId::new(1),
         AssetId::new(1),
         Cent::from(-4321),
     );
-    store
-        .insert_postings(std::slice::from_ref(&posting))
-        .await
-        .unwrap();
+    seed_live(&store, 0x3f, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
     assert_eq!(got[0].value, Cent::from(-4321));
@@ -111,6 +109,45 @@ async fn amount_columns_are_numeric() {
             "{table}.{column}"
         );
     }
+}
+
+/// The 012 migration drops the reservation column and leaves every live row
+/// live, including one that still carried a token: it was never consumed, so it
+/// must stay spendable and keep counting toward the balance.
+#[tokio::test]
+async fn migration_012_drops_reservation_and_keeps_rows_live() {
+    let (_store, pool) = new_store_with_pool().await;
+
+    // Put the column back, with a reserved row in it, then replay 012 alone.
+    for stmt in [
+        "ALTER TABLE live_postings ADD COLUMN reservation BIGINT",
+        "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ('aa', 0, 1, 0, 1, 100, NULL)",
+        "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ('bb', 0, 1, 0, 1, 250, 77)",
+        "DELETE FROM _migrations WHERE name = '012_drop_reservation'",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+    }
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let columns = sqlx::query(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'live_postings' \
+         AND column_name = 'reservation'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(columns.is_empty(), "the reservation column is gone");
+
+    // Both rows are still live, and the previously reserved one still sums in.
+    let row = sqlx::query("SELECT COUNT(*) AS n, CAST(SUM(value) AS TEXT) AS s FROM live_postings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<i64, _>("n").unwrap(), 2);
+    assert_eq!(row.try_get::<String, _>("s").unwrap(), "350");
 }
 
 /// The 011 migration rewrites the existing text amounts into `NUMERIC`, keeping

@@ -2,7 +2,7 @@
 //!
 //! Everything that defines the hash preimage lives here in one place: the
 //! [`ToBytes`] trait, the [`CANONICAL_VERSION`] byte, the big-endian write
-//! helpers, and every `impl ToBytes`. [`EnvelopeId`](crate::EnvelopeId) and the
+//! helpers, and every `impl ToBytes`. [`TransferId`](crate::TransferId) and the
 //! account snapshot hashes are the double-SHA256 of these bytes, so a change to
 //! any impl below changes those ids. Keeping the trait, the version, and all the
 //! impls together makes the preimage auditable at a glance: what bytes are
@@ -14,7 +14,7 @@
 
 use crate::{
     Account, AccountFlags, AccountId, AccountSnapshotId, AssetId, BookId, Cent, Envelope,
-    EnvelopeId, NewPosting, Posting, PostingId, Receipt,
+    NewPosting, Posting, PostingId, Receipt, TransferId,
 };
 
 /// Deterministic binary serialization. Every domain type can produce its
@@ -91,7 +91,7 @@ impl ToBytes for AssetId {
     }
 }
 
-impl ToBytes for EnvelopeId {
+impl ToBytes for TransferId {
     fn to_bytes(&self) -> Vec<u8> {
         self.0.to_vec()
     }
@@ -121,7 +121,7 @@ impl ToBytes for BookId {
 impl ToBytes for NewPosting {
     fn to_bytes(&self) -> Vec<u8> {
         // `payer` is provenance, not identity: it is deliberately excluded from
-        // the content-address preimage so an EnvelopeId reflects only economic
+        // the content-address preimage so an TransferId reflects only economic
         // content (owner, asset, value). Two envelopes that differ only in a
         // payer annotation share an id, hence one idempotency key. Provenance is
         // still persisted on the envelope record for audit.

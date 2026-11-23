@@ -86,10 +86,9 @@ impl Ledger {
         .await
     }
 
-    /// Whether `account` (exact base id and subaccount) has any live posting: one
-    /// that is active or reserved by an in-flight saga. Spent postings do not
-    /// count. This is the emptiness test [`close`](Self::close) gates on, and the
-    /// inflight layer uses it to decide when a drained hold can be closed.
+    /// Whether `account` (exact base id and subaccount) holds any unspent
+    /// posting. This is the emptiness test [`close`](Self::close) gates on, and
+    /// the inflight layer uses it to decide when a drained hold can be closed.
     #[instrument(skip(self), name = "ledger.has_live_postings")]
     pub async fn has_live_postings(&self, account: &AccountId) -> Result<bool, LedgerError> {
         Ok(!self

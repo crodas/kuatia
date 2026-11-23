@@ -10,20 +10,18 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
-
 use tracing::instrument;
 
 use kuatia_core::{
     Account, AccountId, AccountSnapshotId, AssetId, Book, Cent, DEFAULT_BOOK, Envelope,
-    EnvelopeBuilder, EnvelopeId, NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId,
-    Receipt, ResolveInput, Transfer, ValidationError, account_snapshot_id, draft_movements,
+    EnvelopeBuilder, NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt,
+    ResolveInput, Transfer, TransferId, ValidationError, account_snapshot_id, draft_movements,
     envelope_id, required_state, resolve_envelope, validate_and_plan,
 };
 
 use kuatia_storage::error::StoreError;
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
-use kuatia_storage::store::{CommitOutcome, CommitRejection, CommitRequest, EnvelopeRecord};
+use kuatia_storage::store::{CommitOutcome, CommitRejection, CommitRequest, TransferRecord};
 
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
@@ -64,7 +62,7 @@ impl Ledger {
 
         let mut balances = HashMap::new();
         for (account_id, asset_id) in &required.balances {
-            let bal = self.compute_balance(account_id, asset_id).await?;
+            let bal = self.balance_exact(account_id, asset_id).await?;
             balances.insert((*account_id, *asset_id), bal);
         }
 
@@ -142,7 +140,7 @@ impl Ledger {
                     debit.account.id,
                     Some(debit.account.sub),
                     Some(&debit.asset),
-                    PostingFilter::Active,
+                    PostingFilter::Live,
                 )
                 .await?;
             available.insert((debit.account, debit.asset), postings);
@@ -173,7 +171,7 @@ impl Ledger {
     /// validates and applies it atomically. Resolution is read-only, and the
     /// apply is one store transaction, so a crash leaves no partial state.
     #[instrument(skip(self, transfer), fields(book = transfer.book.0), name = "ledger.commit")]
-    pub async fn commit(self: &Arc<Self>, transfer: Transfer) -> Result<Receipt, LedgerError> {
+    pub async fn commit(&self, transfer: Transfer) -> Result<Receipt, LedgerError> {
         let envelope = self.resolve(&transfer).await?;
         self.commit_envelope(envelope).await
     }
@@ -187,10 +185,7 @@ impl Ledger {
     /// single commit path; `commit()` and `reverse()` both funnel through it, and
     /// it is idempotent on the content-addressed transfer id.
     #[instrument(skip(self, envelope), name = "ledger.commit_envelope")]
-    pub async fn commit_envelope(
-        self: &Arc<Self>,
-        mut envelope: Envelope,
-    ) -> Result<Receipt, LedgerError> {
+    pub async fn commit_envelope(&self, mut envelope: Envelope) -> Result<Receipt, LedgerError> {
         if envelope.account_snapshots().is_empty() {
             let mut ids: Vec<AccountId> = envelope.creates().iter().map(|p| p.owner).collect();
             ids.sort();
@@ -224,7 +219,7 @@ impl Ledger {
         let receipt = Receipt {
             transfer_id: plan.transfer_id,
         };
-        let record = EnvelopeRecord {
+        let record = TransferRecord {
             envelope: envelope.clone(),
             receipt: receipt.clone(),
             created_at: ts,
@@ -260,7 +255,7 @@ impl Ledger {
 
     /// Create and commit a reversal envelope for the given envelope id.
     #[instrument(skip(self), name = "ledger.reverse")]
-    pub async fn reverse(self: &Arc<Self>, id: &EnvelopeId) -> Result<Receipt, LedgerError> {
+    pub async fn reverse(&self, id: &TransferId) -> Result<Receipt, LedgerError> {
         let record = self
             .store
             .get_transfer(id)
@@ -359,8 +354,8 @@ mod tests {
         }
     }
 
-    async fn funded_ledger() -> Arc<Ledger> {
-        let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    async fn funded_ledger() -> Ledger {
+        let ledger = Ledger::new(InMemoryStore::new());
         for (id, p) in [
             (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
             (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),

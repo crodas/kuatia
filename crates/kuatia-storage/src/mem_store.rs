@@ -3,14 +3,13 @@
 //! Accounts are stored as append-only version logs keyed by `AccountId`.
 
 use async_trait::async_trait;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::RwLock;
 
 use kuatia_types::autoid::AutoId;
 use kuatia_types::{
-    Account, AccountId, AssetId, Book, BookId, Cent, EnvelopeId, Posting, PostingFilter, PostingId,
-    PostingState, ReservationId,
+    Account, AccountId, AssetId, Book, BookId, Cent, Posting, PostingFilter, PostingId,
+    PostingState, TransferId,
 };
 
 use crate::error::StoreError;
@@ -18,33 +17,30 @@ use crate::events::{EventStore, LedgerEvent, event_dedup_key};
 use crate::query::{filter_transfers, paginate};
 use crate::store::{
     AccountStore, BalanceProjection, BalanceProjectionStore, BookStore, CommitOutcome,
-    CommitRejection, CommitRequest, CommitStore, EnvelopeRecord, Page, PostingStore, TransferQuery,
+    CommitRejection, CommitRequest, CommitStore, Page, PostingStore, TransferQuery, TransferRecord,
     TransferStore, TransitionOutcome, TransitionRejection,
 };
 
-/// Postings held as an immutable record table plus two index maps that carry
-/// full row copies of the live set, so a live-set read never merges back to the
-/// immutable record. Kept under one lock so the reserve claim (remove from
-/// active + insert into reserved) is atomic.
+/// Postings held as an immutable record table plus a live index carrying full
+/// row copies, so a live-set read never merges back to the immutable record.
+/// Both sit under one lock so a commit's spend is atomic.
 #[derive(Default)]
 struct PostingTables {
     /// The append-only record of every posting; never mutated or removed.
     immutable: HashMap<PostingId, Posting>,
-    /// Full copies of spendable postings.
-    active: HashMap<PostingId, Posting>,
-    /// Full copies of reserved postings, each with its owning reservation.
-    reserved: HashMap<PostingId, (Posting, ReservationId)>,
+    /// Full copies of the unspent postings.
+    live: HashMap<PostingId, Posting>,
 }
 
 /// In-memory [`Store`](crate::store::Store) implementation backed by `RwLock<HashMap>`.
 pub struct InMemoryStore {
     postings: RwLock<PostingTables>,
     accounts: RwLock<HashMap<AccountId, Vec<Account>>>,
-    transfers: RwLock<HashMap<EnvelopeId, EnvelopeRecord>>,
+    transfers: RwLock<HashMap<TransferId, TransferRecord>>,
     /// Transfer-participation index: the `involved` set the caller passed to
-    /// `store_transfer`, mirroring the SQL `transfer_accounts` table so both
-    /// backends resolve `get_transfers_for_account` from the same instruction.
-    transfer_accounts: RwLock<HashMap<EnvelopeId, Vec<AccountId>>>,
+    /// the commit, mirroring the SQL `transfer_accounts` table so both backends
+    /// resolve `get_transfers_for_account` from the same instruction.
+    transfer_accounts: RwLock<HashMap<TransferId, Vec<AccountId>>>,
     events: RwLock<Vec<LedgerEvent>>,
     books: RwLock<HashMap<BookId, Book>>,
     /// Append-only balance cache points keyed by `(account, asset)` (ADR-0019).
@@ -158,27 +154,6 @@ impl AccountStore for InMemoryStore {
         Ok(1)
     }
 
-    async fn append_account_version(&self, account: Account) -> Result<u64, StoreError> {
-        let id = account.id;
-        let mut accounts = self.accounts.write().await;
-        // A guarded write: no such account, or a version that is not exactly one
-        // past the head, matches nothing and reports 0. This is what keeps the
-        // chain gap-free (a stale or skipped version never lands) and makes a
-        // replay of an already-applied version a no-op.
-        let Some(versions) = accounts.get_mut(&id) else {
-            return Ok(0);
-        };
-        let current_version = versions.last().map(|a| a.version).unwrap_or(0);
-        let expected = current_version
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Internal("account version overflow".to_string()))?;
-        if account.version != expected {
-            return Ok(0);
-        }
-        versions.push(account);
-        Ok(1)
-    }
-
     async fn get_account_history(&self, id: &AccountId) -> Result<Vec<Account>, StoreError> {
         let accounts = self.accounts.read().await;
         accounts
@@ -228,19 +203,10 @@ impl PostingStore for InMemoryStore {
                 && sub.is_none_or(|s| p.owner.sub == s)
                 && asset.is_none_or(|a| p.asset == *a)
         };
-        // Read from the relevant set directly — no merge back to the immutable
-        // record. `Live` is the two disjoint live sets chained together.
-        let reserved = || postings.reserved.values().map(|(p, _)| p);
+        // Read the requested set directly, with no merge back to the immutable
+        // record.
         let mut result: Vec<Posting> = match filter {
-            PostingFilter::Active => postings.active.values().filter(matches).cloned().collect(),
-            PostingFilter::Reserved => reserved().filter(matches).cloned().collect(),
-            PostingFilter::Live => postings
-                .active
-                .values()
-                .chain(reserved())
-                .filter(matches)
-                .cloned()
-                .collect(),
+            PostingFilter::Live => postings.live.values().filter(matches).cloned().collect(),
             PostingFilter::All => postings
                 .immutable
                 .values()
@@ -272,10 +238,8 @@ impl PostingStore for InMemoryStore {
         Ok(ids
             .iter()
             .map(|id| {
-                if postings.active.contains_key(id) {
-                    PostingState::Active
-                } else if let Some((_, rid)) = postings.reserved.get(id) {
-                    PostingState::Reserved(*rid)
+                if postings.live.contains_key(id) {
+                    PostingState::Live
                 } else if postings.immutable.contains_key(id) {
                     PostingState::Spent
                 } else {
@@ -283,85 +247,6 @@ impl PostingStore for InMemoryStore {
                 }
             })
             .collect())
-    }
-
-    async fn reserve_postings(
-        &self,
-        ids: &[PostingId],
-        reservation: ReservationId,
-    ) -> Result<u64, StoreError> {
-        let mut postings = self.postings.write().await;
-        let mut reserved: u64 = 0;
-        for id in ids {
-            // Removing the active copy is the atomic claim: only one caller can
-            // remove a given id, and only then is the copy moved to the reserved
-            // set (carrying its data, so reserved reads never merge).
-            if let Some(p) = postings.active.remove(id) {
-                postings.reserved.insert(*id, (p, reservation));
-                reserved += 1;
-            }
-        }
-        Ok(reserved)
-    }
-
-    async fn release_postings(
-        &self,
-        ids: &[PostingId],
-        reservation: ReservationId,
-    ) -> Result<u64, StoreError> {
-        let mut postings = self.postings.write().await;
-        let mut released: u64 = 0;
-        for id in ids {
-            if postings.reserved.get(id).map(|(_, r)| *r) == Some(reservation) {
-                if let Some((p, _)) = postings.reserved.remove(id) {
-                    postings.active.insert(*id, p);
-                    released += 1;
-                }
-            }
-        }
-        Ok(released)
-    }
-
-    async fn deactivate_postings(
-        &self,
-        ids: &[PostingId],
-        reservation: Option<ReservationId>,
-    ) -> Result<u64, StoreError> {
-        let mut postings = self.postings.write().await;
-        let mut changed: u64 = 0;
-        for id in ids {
-            let removed = match reservation {
-                None => postings.active.remove(id).is_some(),
-                Some(rid) => {
-                    if postings.reserved.get(id).map(|(_, r)| *r) == Some(rid) {
-                        postings.reserved.remove(id);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if removed {
-                changed += 1;
-            }
-        }
-        Ok(changed)
-    }
-
-    async fn insert_postings(&self, postings: &[Posting]) -> Result<u64, StoreError> {
-        let mut store = self.postings.write().await;
-        let mut inserted: u64 = 0;
-        for posting in postings {
-            if let Entry::Vacant(e) = store.immutable.entry(posting.id) {
-                e.insert(posting.clone());
-                // Only newly-inserted postings are activated; a since-spent
-                // posting is not re-activated on a replayed insert. The active
-                // set carries a full copy so spendable reads never merge.
-                store.active.insert(posting.id, posting.clone());
-                inserted += 1;
-            }
-        }
-        Ok(inserted)
     }
 }
 
@@ -371,45 +256,23 @@ impl PostingStore for InMemoryStore {
 
 #[async_trait]
 impl TransferStore for InMemoryStore {
-    async fn get_transfer(&self, id: &EnvelopeId) -> Result<Option<EnvelopeRecord>, StoreError> {
+    async fn get_transfer(&self, id: &TransferId) -> Result<Option<TransferRecord>, StoreError> {
         let transfers = self.transfers.read().await;
         Ok(transfers.get(id).cloned())
-    }
-
-    async fn store_transfer(
-        &self,
-        record: EnvelopeRecord,
-        involved: &[AccountId],
-    ) -> Result<u64, StoreError> {
-        // Index the transfer under exactly the accounts the caller supplied,
-        // deriving nothing — the same instruction the SQL backend follows into
-        // its `transfer_accounts` table. Idempotent: a replay writes the same
-        // set. The returned count reflects only whether the transfer row was
-        // newly inserted; the caller decides what `0` means.
-        let tid = record.receipt.transfer_id;
-        // Lock order transfers → transfer_accounts, matching every other reader.
-        let mut transfers = self.transfers.write().await;
-        let mut transfer_accounts = self.transfer_accounts.write().await;
-        transfer_accounts.insert(tid, involved.to_vec());
-        if transfers.contains_key(&tid) {
-            return Ok(0);
-        }
-        transfers.insert(tid, record);
-        Ok(1)
     }
 
     async fn get_transfers_for_account(
         &self,
         id: i64,
         sub: Option<i64>,
-    ) -> Result<Vec<EnvelopeRecord>, StoreError> {
+    ) -> Result<Vec<TransferRecord>, StoreError> {
         // Resolve participation from the `involved` index, not from postings, so
-        // this backend answers exactly what `store_transfer` was told — matching
-        // the SQL `transfer_accounts` join. Lock order transfers → index.
+        // this backend answers exactly what the commit was told, matching the SQL
+        // `transfer_accounts` join. Lock order transfers then index.
         let transfers = self.transfers.read().await;
         let transfer_accounts = self.transfer_accounts.read().await;
         let matches = |owner: &AccountId| owner.id == id && sub.is_none_or(|s| owner.sub == s);
-        let mut result: Vec<EnvelopeRecord> = transfer_accounts
+        let mut result: Vec<TransferRecord> = transfer_accounts
             .iter()
             .filter(|(_, accounts)| accounts.iter().any(matches))
             .filter_map(|(tid, _)| transfers.get(tid).cloned())
@@ -421,7 +284,7 @@ impl TransferStore for InMemoryStore {
     async fn query_transfers(
         &self,
         query: &TransferQuery,
-    ) -> Result<Page<EnvelopeRecord>, StoreError> {
+    ) -> Result<Page<TransferRecord>, StoreError> {
         // Load candidates: narrow by the participation index when an account is
         // given, otherwise scan every stored transfer (the same store-wide
         // answer the SQL backend gives for `account == None`). Then apply the
@@ -430,7 +293,7 @@ impl TransferStore for InMemoryStore {
             Some(account) => self.get_transfers_for_account(account, query.sub).await?,
             None => {
                 let transfers = self.transfers.read().await;
-                let mut all: Vec<EnvelopeRecord> = transfers.values().cloned().collect();
+                let mut all: Vec<TransferRecord> = transfers.values().cloned().collect();
                 all.sort_by_key(|r| r.created_at);
                 all
             }
@@ -512,7 +375,7 @@ impl CommitStore for InMemoryStore {
         // Double-spend guard: every consumed id must still be Active. This is the
         // atomic single-winner claim; it applies nothing on a miss.
         for id in req.consume {
-            if !postings.active.contains_key(id) {
+            if !postings.live.contains_key(id) {
                 return Ok(CommitOutcome::Rejected(CommitRejection::DoubleSpend(*id)));
             }
         }
@@ -531,14 +394,14 @@ impl CommitStore for InMemoryStore {
                 assets.insert(p.asset);
             }
             for id in req.consume {
-                if let Some(p) = postings.active.get(id).filter(|p| p.owner == *aid) {
+                if let Some(p) = postings.live.get(id).filter(|p| p.owner == *aid) {
                     assets.insert(p.asset);
                 }
             }
             for asset in assets {
                 let live_sum = Cent::checked_sum(
                     postings
-                        .active
+                        .live
                         .values()
                         .filter(|p| {
                             p.owner == *aid && p.asset == asset && !consumed_set.contains(&p.id)
@@ -569,11 +432,11 @@ impl CommitStore for InMemoryStore {
         // Apply: spend consumed (immutable copy stays → Spent), insert+activate
         // created, store and index the transfer, append the event.
         for id in req.consume {
-            postings.active.remove(id);
+            postings.live.remove(id);
         }
         for p in req.create {
             postings.immutable.entry(p.id).or_insert_with(|| p.clone());
-            postings.active.insert(p.id, p.clone());
+            postings.live.insert(p.id, p.clone());
         }
         transfer_accounts.insert(tid, req.involved.to_vec());
         let receipt = req.record.receipt.clone();

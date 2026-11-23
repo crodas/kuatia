@@ -42,9 +42,8 @@ pub struct AutoId {
 impl AutoId {
     /// Create a new generator with counter starting at zero.
     ///
-    /// `const` so a single generator can back a process-global `static` (see
-    /// `ReservationId::default`), giving ids that are unique across threads
-    /// rather than per-thread.
+    /// `const` so a single generator can back a process-global `static`, giving
+    /// ids that are unique across threads rather than per-thread.
     pub const fn new() -> Self {
         Self {
             counter: AtomicU32::new(0),
