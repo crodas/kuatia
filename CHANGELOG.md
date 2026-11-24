@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `TransferBuilder::value_date(..)` and the `ValueDate` calendar-day type, for an
+  entry booked on a different day than it belongs to: a correction, a late
+  settlement, a future-dated order. `TransferQuery` gains `from_value_date` and
+  `to_value_date`, so a period report groups by the day an entry takes effect
+  rather than by the clock it was typed on. The value date is part of the
+  content address, so two entries differing only in that day are two transfers,
+  and `CANONICAL_VERSION` moves to 6: content addresses computed under an
+  earlier version do not reproduce. `created_at` is unchanged and still not
+  caller-supplied. Migration `013_value_date`. (ADR-0027)
 - `TransferBuilder::reference(..)`, which writes a caller-supplied reference
   under the reserved `REFERENCE_KEY` metadata key. A transfer's id is the hash
   of its content, so a transfer that consumes nothing (a deposit, an issuance)

@@ -3,6 +3,7 @@
 
 use crate::envelope::Metadata;
 use crate::ids::{AccountId, AssetId, BookId, TransferId};
+use crate::value_date::ValueDate;
 use kuatia_money::{Cent, OverflowError};
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,9 @@ pub struct Transfer {
     pub movements: Vec<Movement>,
     /// Book this entity belongs to.
     pub book: BookId,
+    /// Day this entry takes effect, when that differs from the day it is
+    /// committed. `None` means the two are the same.
+    pub value_date: Option<ValueDate>,
     /// Free-form key-value metadata.
     pub metadata: Metadata,
 }
@@ -140,6 +144,24 @@ impl TransferBuilder {
         self.transfer
             .metadata
             .insert(REFERENCE_KEY.to_string(), reference.into().into_bytes());
+        self
+    }
+
+    /// Set the day this entry takes effect, for an entry booked on a different
+    /// day than it belongs to: a backdated correction, a future-dated standing
+    /// order, a trade settling later.
+    ///
+    /// The value date is part of the transfer's content address, so two
+    /// otherwise identical entries valued on different days are two transfers.
+    /// It follows that a value date cannot be corrected in place: an entry
+    /// valued wrongly is reversed and reposted, which is the trail an auditor
+    /// expects anyway.
+    ///
+    /// This does not change when the transfer commits. The commit instant stays
+    /// the ledger's own clock, because that is what balance reads are ordered
+    /// by.
+    pub fn value_date(mut self, value_date: ValueDate) -> Self {
+        self.transfer.value_date = Some(value_date);
         self
     }
 

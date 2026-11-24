@@ -565,6 +565,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         }
     }
@@ -597,6 +598,7 @@ mod tests {
             creates: vec![],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = HashMap::new();
@@ -627,6 +629,7 @@ mod tests {
             }],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![make_account(
@@ -659,6 +662,7 @@ mod tests {
             creates: vec![],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = HashMap::new();
@@ -743,6 +747,7 @@ mod tests {
             }],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -792,6 +797,7 @@ mod tests {
             }],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -838,6 +844,7 @@ mod tests {
             }],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -886,6 +893,7 @@ mod tests {
             }],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -920,6 +928,7 @@ mod tests {
             creates: vec![],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = HashMap::new();
@@ -969,6 +978,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -1027,6 +1037,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -1071,6 +1082,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![
@@ -1119,6 +1131,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         // Only external account exists, account 999 doesn't
@@ -1158,6 +1171,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
         let accounts = accounts_map(vec![make_account(
@@ -1263,6 +1277,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
 
@@ -1327,6 +1342,7 @@ mod tests {
             ],
             book: BookId(0),
             account_snapshots: vec![],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
 
@@ -1374,6 +1390,7 @@ mod tests {
                 account: AccountId::new(7),
                 snapshot_id: [0; 32],
             }],
+            value_date: None,
             metadata: BTreeMap::new(),
         };
 

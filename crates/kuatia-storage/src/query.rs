@@ -33,6 +33,16 @@ pub fn filter_transfers(
             {
                 return false;
             }
+            if let Some(from) = query.from_value_date
+                && r.envelope.value_date().is_none_or(|d| d < from)
+            {
+                return false;
+            }
+            if let Some(to) = query.to_value_date
+                && r.envelope.value_date().is_none_or(|d| d >= to)
+            {
+                return false;
+            }
             if let Some(book) = query.book
                 && r.envelope.book() != book
             {

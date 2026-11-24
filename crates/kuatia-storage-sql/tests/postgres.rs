@@ -111,6 +111,35 @@ async fn amount_columns_are_numeric() {
     }
 }
 
+/// The 013 migration adds the value-date column, and an existing row gets NULL:
+/// an entry booked before the column existed was valued the day it was booked.
+#[tokio::test]
+async fn migration_013_adds_value_date_as_null_for_existing_rows() {
+    let (_store, pool) = new_store_with_pool().await;
+
+    for stmt in [
+        "ALTER TABLE transfers DROP COLUMN value_date",
+        "INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ('aa', '{}', '{}', 5, 0)",
+        "DELETE FROM _migrations WHERE name = '013_value_date'",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+    }
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let row = sqlx::query("SELECT value_date FROM transfers WHERE id = 'aa'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        row.try_get::<Option<i64>, _>("value_date")
+            .unwrap()
+            .is_none(),
+        "an entry booked before the column existed carries no value date"
+    );
+}
+
 /// The 012 migration drops the reservation column and leaves every live row
 /// live, including one that still carried a token: it was never consumed, so it
 /// must stay spendable and keep counting toward the balance.

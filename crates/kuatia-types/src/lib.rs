@@ -15,6 +15,7 @@ mod envelope;
 mod ids;
 mod posting;
 mod transfer;
+mod value_date;
 
 pub use account_code::{
     DEFAULT_ID_SEED, ID_BITS, ParseAccountIdError, SUB_BITS, id_seed, set_id_seed,
@@ -38,3 +39,4 @@ pub use envelope::{Envelope, EnvelopeBuilder, Metadata};
 pub use ids::{AccountId, AccountSnapshotId, AssetId, BookId, DEFAULT_BOOK, PostingId, TransferId};
 pub use posting::{NewPosting, Posting, PostingFilter, PostingState};
 pub use transfer::{Movement, REFERENCE_KEY, Receipt, Transfer, TransferBuilder};
+pub use value_date::{InvalidDate, ValueDate};

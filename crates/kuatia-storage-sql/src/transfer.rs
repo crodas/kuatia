@@ -125,6 +125,18 @@ impl TransferStore for SqlStore {
             binds.push(to);
             p += 1;
         }
+        // A row with no value date is valued the day it was booked, so it is
+        // outside any explicit value-date window rather than inside every one.
+        if let Some(from) = query.from_value_date {
+            conds.push(format!("t.value_date >= ${p}"));
+            binds.push(from.days());
+            p += 1;
+        }
+        if let Some(to) = query.to_value_date {
+            conds.push(format!("t.value_date < ${p}"));
+            binds.push(to.days());
+            p += 1;
+        }
         if let Some(book) = query.book {
             conds.push(format!("t.book = ${p}"));
             binds.push(book.0);

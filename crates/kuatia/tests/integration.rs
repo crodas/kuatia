@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use kuatia::ledger::Ledger;
 use kuatia::mem_store::InMemoryStore;
+use kuatia::store::TransferQuery;
 use kuatia_core::*;
 use std::collections::BTreeMap;
 
@@ -330,6 +331,109 @@ async fn identical_payments_are_distinct_without_a_reference() {
     assert_eq!(
         ledger.balance(&account(2), &usd()).await.unwrap(),
         Cent::from(20)
+    );
+}
+
+/// A value date is part of the content address, so two entries that differ only
+/// in the day they take effect are two transfers. This is also what lets a
+/// backdated deposit repeat without a reference.
+#[tokio::test]
+async fn value_date_distinguishes_otherwise_identical_transfers() {
+    let ledger = setup_ledger().await;
+    let dated = |y, m, d| {
+        TransferBuilder::new()
+            .deposit(account(1), usd(), Cent::from(100), external())
+            .unwrap()
+            .value_date(ValueDate::new(y, m, d).unwrap())
+            .build()
+    };
+
+    let first = ledger.commit(dated(2026, 11, 20)).await.unwrap();
+    let second = ledger.commit(dated(2026, 11, 21)).await.unwrap();
+    assert_ne!(first.transfer_id, second.transfer_id);
+    assert_eq!(
+        ledger.balance(&account(1), &usd()).await.unwrap(),
+        Cent::from(200)
+    );
+
+    // The same day twice is still one transfer: the date distinguishes, it does
+    // not excuse a caller from a reference.
+    let replay = ledger.commit(dated(2026, 11, 20)).await.unwrap();
+    assert_eq!(replay.transfer_id, first.transfer_id);
+    assert_eq!(
+        ledger.balance(&account(1), &usd()).await.unwrap(),
+        Cent::from(200)
+    );
+}
+
+/// Transfers are queryable by the day they take effect, independently of the
+/// instant they were committed. Everything here commits now, so a window on the
+/// commit clock cannot tell these apart.
+#[tokio::test]
+async fn transfers_filter_by_value_date_not_commit_time() {
+    let ledger = setup_ledger().await;
+    for (day, amount) in [(18, 10), (20, 20), (22, 30)] {
+        ledger
+            .commit(
+                TransferBuilder::new()
+                    .deposit(account(1), usd(), Cent::from(amount), external())
+                    .unwrap()
+                    .value_date(ValueDate::new(2026, 11, day).unwrap())
+                    .build(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let window = TransferQuery {
+        account: Some(1),
+        from_value_date: Some(ValueDate::new(2026, 11, 19).unwrap()),
+        to_value_date: Some(ValueDate::new(2026, 11, 22).unwrap()),
+        ..Default::default()
+    };
+    let page = ledger.query_transfers(&window).await.unwrap();
+    assert_eq!(page.total, 1, "only the entry valued on the 20th");
+
+    // An entry with no value date is valued when it was booked, so it sits
+    // outside an explicit window rather than inside every one.
+    deposit(&ledger, account(1), usd(), Cent::from(40), external()).await;
+    let page = ledger.query_transfers(&window).await.unwrap();
+    assert_eq!(page.total, 1);
+}
+
+/// A reversal carries the original's value date, so the period the entry landed
+/// in is the period it is undone in.
+#[tokio::test]
+async fn reversal_keeps_the_original_value_date() {
+    let ledger = setup_ledger().await;
+    let valued = ValueDate::new(2026, 11, 20).unwrap();
+    let receipt = ledger
+        .commit(
+            TransferBuilder::new()
+                .deposit(account(1), usd(), Cent::from(100), external())
+                .unwrap()
+                .value_date(valued)
+                .build(),
+        )
+        .await
+        .unwrap();
+
+    ledger.reverse(&receipt.transfer_id).await.unwrap();
+
+    let window = TransferQuery {
+        account: Some(1),
+        from_value_date: Some(valued),
+        to_value_date: Some(ValueDate::new(2026, 11, 21).unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ledger.query_transfers(&window).await.unwrap().total,
+        2,
+        "the entry and its reversal both fall in the period"
+    );
+    assert_eq!(
+        ledger.balance(&account(1), &usd()).await.unwrap(),
+        Cent::ZERO
     );
 }
 

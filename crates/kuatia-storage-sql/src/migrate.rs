@@ -113,6 +113,10 @@ impl SqlStore {
                 "012_drop_reservation",
                 Migration::Shared(include_str!("migrations/012_drop_reservation.sql")),
             ),
+            (
+                "013_value_date",
+                Migration::Shared(include_str!("migrations/013_value_date.sql")),
+            ),
         ];
 
         for (name, migration) in migrations {

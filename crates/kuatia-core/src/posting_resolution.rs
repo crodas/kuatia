@@ -261,12 +261,15 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
         }
     }
 
-    Ok(EnvelopeBuilder::new()
+    let mut envelope = EnvelopeBuilder::new()
         .consumes(consumes)
         .creates(creates)
         .book(transfer.book)
-        .metadata(transfer.metadata.clone())
-        .build())
+        .metadata(transfer.metadata.clone());
+    if let Some(value_date) = transfer.value_date {
+        envelope = envelope.value_date(value_date);
+    }
+    Ok(envelope.build())
 }
 
 #[cfg(test)]

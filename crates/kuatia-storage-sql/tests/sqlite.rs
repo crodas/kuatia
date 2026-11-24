@@ -1,7 +1,11 @@
 #![allow(missing_docs)]
 #![cfg(feature = "sqlite")]
 
-use kuatia_storage::store::{AccountStore, PostingStore};
+use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
+use kuatia_storage::store::{
+    AccountStore, CommitOutcome, CommitRequest, CommitStore, PostingStore, TransferQuery,
+    TransferRecord, TransferStore,
+};
 use kuatia_storage::store_tests::{seed_live, spend_live};
 use kuatia_storage_sql::SqlStore;
 use kuatia_types::*;
@@ -145,6 +149,15 @@ async fn migration_upgrades_existing_rows_to_main_account() {
     .execute(&pool)
     .await
     .unwrap();
+    // 001 is pinned as applied below, so its `transfers` table has to exist:
+    // a migration that alters it would otherwise fail against a fixture that
+    // claims 001 already ran.
+    sqlx::query(
+        "CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, asset INTEGER NOT NULL, value TEXT NOT NULL, status SMALLINT NOT NULL, reservation BIGINT, PRIMARY KEY (transfer_id, idx))",
     )
@@ -256,6 +269,7 @@ async fn migration_004_backfills_index_tables() {
         "010_drop_sagas",
         "011_native_amounts",
         "012_drop_reservation",
+        "013_value_date",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -350,6 +364,7 @@ async fn migration_005_backfills_account_head() {
         "010_drop_sagas",
         "011_native_amounts",
         "012_drop_reservation",
+        "013_value_date",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -424,6 +439,7 @@ async fn migration_008_merges_live_postings() {
         "010_drop_sagas",
         "011_native_amounts",
         "012_drop_reservation",
+        "013_value_date",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -692,6 +708,143 @@ async fn value_beyond_i64_round_trips() {
     );
 }
 
+/// The 013 migration adds the value-date column, and an existing row gets NULL:
+/// an entry booked before the column existed was valued the day it was booked.
+#[tokio::test]
+async fn migration_013_adds_value_date_as_null_for_existing_rows() {
+    let pool = new_pool().await;
+
+    // Post-012 shape: transfers without a value date.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ('aa', '{}', '{}', 5, 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    SqlStore::new(pool.clone()).migrate().await.unwrap();
+
+    let row = sqlx::query("SELECT value_date FROM transfers WHERE id = 'aa'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        row.try_get::<Option<i64>, _>("value_date")
+            .unwrap()
+            .is_none(),
+        "an entry booked before the column existed carries no value date"
+    );
+}
+
+/// The value-date window is a SQL predicate, not a filter applied after loading,
+/// so it has to behave the same as the in-memory backend: an entry with no value
+/// date sits outside an explicit window rather than inside every one.
+#[tokio::test]
+async fn value_date_window_filters_in_sql() {
+    let pool = new_pool().await;
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    store
+        .create_account(Account::new(AccountId::new(1)))
+        .await
+        .unwrap();
+
+    for (tag, day) in [(1u8, Some(18u32)), (2, Some(20)), (3, Some(22)), (4, None)] {
+        let tid = TransferId([tag; 32]);
+        let value_date = day.map(|d| ValueDate::new(2026, 11, d).unwrap());
+        let mut builder = EnvelopeBuilder::new().creates(vec![NewPosting {
+            owner: AccountId::new(1),
+            asset: AssetId::new(1),
+            value: Cent::from(10),
+            payer: None,
+        }]);
+        if let Some(date) = value_date {
+            builder = builder.value_date(date);
+        }
+        let envelope = builder.build();
+        let create = vec![Posting::new(
+            PostingId {
+                transfer: tid,
+                index: 0,
+            },
+            AccountId::new(1),
+            AssetId::new(1),
+            Cent::from(10),
+        )];
+        let involved = [AccountId::new(1)];
+        let outcome = store
+            .commit_envelope(CommitRequest {
+                transfer_id: tid,
+                consume: &[],
+                create: &create,
+                record: TransferRecord {
+                    envelope,
+                    receipt: Receipt { transfer_id: tid },
+                    created_at: 1000,
+                },
+                involved: &involved,
+                event: LedgerEvent {
+                    seq: 0,
+                    timestamp: 1000,
+                    kind: LedgerEventKind::TransferCommitted { transfer_id: tid },
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    }
+
+    let page = store
+        .query_transfers(&TransferQuery {
+            account: Some(1),
+            from_value_date: Some(ValueDate::new(2026, 11, 19).unwrap()),
+            to_value_date: Some(ValueDate::new(2026, 11, 22).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1, "only the entry valued on the 20th");
+    assert_eq!(
+        page.items[0].envelope.value_date(),
+        Some(ValueDate::new(2026, 11, 20).unwrap())
+    );
+
+    // The column is written at commit, so the database can answer without
+    // reading the envelope JSON back.
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM transfers WHERE value_date IS NULL")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<i64, _>("n").unwrap(), 1);
+}
+
 /// The 012 migration drops the reservation column and leaves every live row
 /// live, including one that still carried a token: it was never consumed, so it
 /// must stay spendable and keep counting toward the balance.
@@ -733,6 +886,7 @@ async fn migration_012_drops_reservation_and_keeps_rows_live() {
         "009_saga_kind",
         "010_drop_sagas",
         "011_native_amounts",
+        "013_value_date",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -797,6 +951,7 @@ async fn migration_011_converts_text_amounts() {
         "009_saga_kind",
         "010_drop_sagas",
         "012_drop_reservation",
+        "013_value_date",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)

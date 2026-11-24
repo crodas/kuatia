@@ -3,7 +3,7 @@
 Reference for the tables `kuatia-storage-sql` creates. This is the composed
 end-state after replaying every migration in
 `crates/kuatia-storage-sql/src/migrations/` (`001_init` through
-`012_drop_reservation`) plus the `_migrations` bookkeeping table created in
+`013_value_date`) plus the `_migrations` bookkeeping table created in
 `crates/kuatia-storage-sql/src/migrate.rs`. It is a living reference: update it
 when a migration lands. For *why* the schema looks this way, see the ADRs it
 links to, not this file.
@@ -81,6 +81,7 @@ erDiagram
         TEXT receipt
         BIGINT created_at
         BIGINT book
+        BIGINT value_date
     }
     transfer_accounts {
         TEXT transfer_id PK
@@ -236,11 +237,12 @@ Committed envelope records and the account index that finds them. Owned by
 | `id` | `TEXT` | PK | Content-addressed envelope id (hex). |
 | `transfer` | `TEXT` | | The `Envelope` as JSON. |
 | `receipt` | `TEXT` | | The `Receipt` as JSON. |
-| `created_at` | `BIGINT` | | Unix millis when stored (default `0`). |
+| `created_at` | `BIGINT` | | Unix millis when the ledger committed this entry (default `0`). Never caller-supplied: the balance cache folds its tail against it (ADR-0019). |
 | `book` | `BIGINT` | | Owning book id (default `0`). |
+| `value_date` | `BIGINT` | | Days since 1970-01-01 for the day this entry takes effect; `NULL` means the day it was committed. A filterable projection of `Envelope.value_date`, written at commit and never read back (ADR-0027). |
 
 - **Primary key**: `id`.
-- **Indexes**: `idx_transfers_created_at (created_at)`, `idx_transfers_book (book)`.
+- **Indexes**: `idx_transfers_created_at (created_at)`, `idx_transfers_book (book)`, `idx_transfers_value_date (value_date)`.
 
 ### `transfer_accounts`
 

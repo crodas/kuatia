@@ -32,7 +32,9 @@ pub trait ToBytes {
 /// `Envelope` and `Account` preimages.
 /// Bumped to 5 when the `policy` field was removed from the `Account` preimage
 /// (ADR-0018): the single balance constraint now lives in `flags`.
-pub const CANONICAL_VERSION: u8 = 5;
+/// Bumped to 6 when the `Envelope` preimage gained `value_date` (ADR-0027), so
+/// two entries that differ only in the day they take effect are two transfers.
+pub const CANONICAL_VERSION: u8 = 6;
 
 /// Append a `u16` in big-endian to `buf`.
 pub fn write_u16(buf: &mut Vec<u8>, v: u16) {
@@ -165,6 +167,16 @@ impl ToBytes for Envelope {
         }
 
         buf.extend(self.book.to_bytes());
+
+        // Tagged rather than omitted when absent, so "no value date" and "valued
+        // on day zero" cannot produce the same preimage.
+        match self.value_date {
+            None => buf.push(0),
+            Some(date) => {
+                buf.push(1);
+                buf.extend_from_slice(&date.days().to_be_bytes());
+            }
+        }
 
         write_u32(&mut buf, self.metadata.len() as u32);
         for (key, value) in &self.metadata {

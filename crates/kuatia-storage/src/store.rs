@@ -15,7 +15,7 @@
 use async_trait::async_trait;
 use kuatia_types::{
     Account, AccountId, AssetId, Book, BookId, Cent, Envelope, Posting, PostingFilter, PostingId,
-    PostingState, Receipt, TransferId,
+    PostingState, Receipt, TransferId, ValueDate,
 };
 
 use crate::error::StoreError;
@@ -56,10 +56,16 @@ pub struct TransferQuery {
     pub account: Option<i64>,
     /// Restrict to one subaccount; `None` spans every subaccount of `account`.
     pub sub: Option<i64>,
-    /// Inclusive lower bound (unix millis).
+    /// Inclusive lower bound on commit time (unix millis).
     pub from_ts: Option<i64>,
-    /// Exclusive upper bound (unix millis).
+    /// Exclusive upper bound on commit time (unix millis).
     pub to_ts: Option<i64>,
+    /// Inclusive lower bound on the value date. Separate from `from_ts`
+    /// because an entry can be booked in one period and valued in another, and
+    /// a report asks for one or the other, never both at once.
+    pub from_value_date: Option<ValueDate>,
+    /// Exclusive upper bound on the value date.
+    pub to_value_date: Option<ValueDate>,
     /// Filter by book.
     pub book: Option<BookId>,
     /// Max results to return.

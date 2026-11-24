@@ -194,6 +194,45 @@ the behaviour you want from a retry. One rule covers both. The reference is
 stored under the reserved `REFERENCE_KEY` metadata key, so it is part of the
 content address and part of the audit record.
 
+## Booking date and value date
+
+Two dates, and they answer different questions:
+
+| | Set by | Means | Query with |
+|---|---|---|---|
+| `created_at` | the ledger, at commit | the instant this entry was recorded | `from_ts` / `to_ts` |
+| `value_date` | the caller, optional | the day this entry takes effect | `from_value_date` / `to_value_date` |
+
+A caller cannot set `created_at`, and that is deliberate: it is the clock the
+balance cache folds its tail against (ADR-0019), so a backdated one would hide a
+transfer behind an existing cache point and silently wrong the cached balance.
+
+Set a value date on an entry that belongs to a different day than the one it is
+booked on, which is a correction, a late settlement or a future-dated order:
+
+```rust
+let correction = TransferBuilder::new()
+    .pay(alice, bob, usd, amount)
+    .value_date(ValueDate::new(2026, 11, 20)?)
+    .build();
+```
+
+`ValueDate` is a calendar day, not an instant, so no timezone can shift it.
+`ValueDate::new` rejects a date that does not exist, which keeps the builder
+method itself infallible.
+
+The value date is part of the content address, so two entries that differ only
+in the day they take effect are two transfers. That closes the duplicate trap
+above for dated entries: a backdated deposit repeats safely without a reference.
+It also means a value date cannot be corrected in place. An entry valued wrongly
+is reversed and reposted, and a reversal carries the original's value date, so
+the period the entry landed in is the period it is undone in.
+
+An entry with no value date takes effect the day it was committed, and falls
+outside an explicit value-date window rather than inside every one.
+
+See [ADR-0027](adr/0027-value-date-separate-from-commit-time.md).
+
 ## Transfer Builder
 
 The `TransferBuilder` provides a fluent API for constructing transfers:

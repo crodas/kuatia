@@ -283,12 +283,13 @@ impl CommitStore for SqlStore {
         // Store the transfer record and index it under the involved accounts.
         let transfer_json = serialize_json(&req.record.envelope)?;
         let receipt_json = serialize_json(&req.record.receipt)?;
-        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING")
+        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book, value_date) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING")
             .bind(&tid_hex)
             .bind(&transfer_json)
             .bind(&receipt_json)
             .bind(req.record.created_at)
             .bind(req.record.envelope.book().0)
+            .bind(req.record.envelope.value_date().map(|d| d.days()))
             .execute(&mut *tx)
             .await
             .map_err(internal)?;

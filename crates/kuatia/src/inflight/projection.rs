@@ -455,6 +455,7 @@ mod tests {
                 creates,
                 account_snapshots: vec![],
                 book: BookId(0),
+                value_date: None,
                 metadata: meta_map(&meta).unwrap(),
             },
             receipt: Receipt {

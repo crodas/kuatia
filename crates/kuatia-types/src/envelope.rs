@@ -2,6 +2,7 @@
 
 use crate::ids::{AccountId, AccountSnapshotId, BookId, PostingId};
 use crate::posting::NewPosting;
+use crate::value_date::ValueDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -21,6 +22,8 @@ pub struct Envelope {
     pub account_snapshots: Vec<AccountSnapshotId>,
     /// Book this envelope belongs to.
     pub book: BookId,
+    /// Day this entry takes effect; `None` means the day it was committed.
+    pub value_date: Option<ValueDate>,
     /// Free-form key-value metadata.
     pub metadata: Metadata,
 }
@@ -44,6 +47,11 @@ impl Envelope {
     /// Book this envelope belongs to.
     pub fn book(&self) -> BookId {
         self.book
+    }
+
+    /// Day this entry takes effect; `None` means the day it was committed.
+    pub fn value_date(&self) -> Option<ValueDate> {
+        self.value_date
     }
 
     /// Free-form key-value metadata.
@@ -92,6 +100,12 @@ impl EnvelopeBuilder {
     /// Set the book.
     pub fn book(mut self, book: BookId) -> Self {
         self.envelope.book = book;
+        self
+    }
+
+    /// Set the day this entry takes effect.
+    pub fn value_date(mut self, value_date: ValueDate) -> Self {
+        self.envelope.value_date = Some(value_date);
         self
     }
 

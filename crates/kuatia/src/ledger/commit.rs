@@ -290,12 +290,20 @@ impl Ledger {
             })
             .collect();
 
-        let reverse_envelope = EnvelopeBuilder::new()
+        // The reversal takes the original's value date, so the period the
+        // entry landed in is the period it is undone in. A compensating entry
+        // valued on a later day would leave the first period still reporting
+        // the amount it is meant to cancel. A caller who wants it dated
+        // otherwise builds the envelope and commits that.
+        let mut reverse_envelope = EnvelopeBuilder::new()
             .consumes(created_posting_ids)
             .creates(new_postings)
             .book(original.book())
-            .metadata(original.metadata().clone())
-            .build();
+            .metadata(original.metadata().clone());
+        if let Some(value_date) = original.value_date() {
+            reverse_envelope = reverse_envelope.value_date(value_date);
+        }
+        let reverse_envelope = reverse_envelope.build();
 
         self.commit_envelope(reverse_envelope).await
     }
