@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Ledger::balance_as_of(account, asset, as_of)`, the balance as it stood at a
+  past commit instant: the newest cache point at or before `as_of` plus the
+  transfers committed up to it. `as_of` is commit time in unix milliseconds and
+  never a value date, because the cache points a read folds against are
+  watermarked by the commit clock. A past balance cannot be taken from the
+  postings, which carry no timestamp, so the read folds transfers; with no cache
+  point below `as_of` it folds the whole history up to it. An as-of read appends
+  no cache point. No new storage method and no decision of its own: the storage
+  lookup already took an `as_of` (ADR-0019).
 - `TransferBuilder::value_date(..)` and the `ValueDate` calendar-day type, for an
   entry booked on a different day than it belongs to: a correction, a late
   settlement, a future-dated order. `TransferQuery` gains `from_value_date` and

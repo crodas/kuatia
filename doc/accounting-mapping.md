@@ -34,6 +34,7 @@ scope, not the accounting journal.
 | **Posting a transaction** (the verb) | **resolve + commit** (`Transfer` → `Envelope` → apply) | Confusing collision: in Kuatia a *posting* is a noun (a value fragment), not the act of recording. |
 | **Accounting book** | *no direct equivalent unless modeled separately* | Kuatia `Book` is **not** this. |
 | **Transfer policy scope** | **`Book`** | Gates which accounts/assets may participate. See [below](#where-book-fits-and-doesnt). |
+| **Chart of accounts** (accounts grouped by class) | *no equivalent* | An account carries no asset/liability/equity/income/expense dimension. See [accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class). |
 
 > A journal entry is one committed accounting event. In many accounting
 > texts this event is also called a transaction, a word that is overloaded
@@ -146,7 +147,8 @@ transfer (`BookPolicy { allowed_assets, allowed_flags, allowed_accounts }`).
 It is explicitly not:
 - the journal (that is the transfer log),
 - a journal entry (that is a `Transfer`/`Envelope`),
-- a balance partition (balances are global; a Book only gates participation).
+- a balance partition (balances are global; a Book only gates participation),
+- a tenant boundary (see [books are not a tenancy boundary](glossary.md#books-are-not-a-tenancy-boundary)).
 
 > Despite the name, a Kuatia `Book` must not be confused with an accounting
 > book. The accounting journal is the transfer log; `Book` is purely a policy
@@ -167,6 +169,7 @@ See the [glossary](glossary.md#book) for the Book model and worked examples.
 | Posting a transaction (verb) | Resolve + commit | Avoid confusion: Kuatia `Posting` is a noun. |
 | Accounting book | No direct equivalent unless modeled separately | Kuatia `Book` is not this. |
 | Transfer policy scope | `Book` | Gates allowed accounts/assets. |
+| Chart of accounts | No equivalent | An account carries no class; a class lives in metadata or a user flag bit. |
 | Proof a txn was recorded | `Receipt { transfer_id }` | Content-addressed `TransferId`. |
 | Lifecycle notifications | Event log (`LedgerEvent`) | Separate from the transfer log. |
 

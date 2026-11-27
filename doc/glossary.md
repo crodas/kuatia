@@ -29,7 +29,9 @@ A versioned entity that owns postings. Balance is never stored. It is always
 the sum of the live postings for a given (account, asset) pair.
 
 Accounts have **flags** (lifecycle, the `DEBIT_MUST_NOT_EXCEED_CREDIT` balance
-constraint, and user-defined bits) and a **book** assignment.
+constraint, and user-defined bits) and a **book** assignment. They carry no
+accounting class, so a class lives in metadata or a user flag bit: see
+[accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class).
 
 An account is identified by `AccountId { id: i64, sub: i64 }`: a base `id` plus a
 **subaccount**. `sub = 0` is the main account; a non-zero `sub` is a subaccount
@@ -148,8 +150,7 @@ and the [runnable programs](examples/runnable.md).
   assets and accounts are expected.
 - **Multiple flows**: separate books for sales, payments, inventory, banking.
   Prevents cross-contamination.
-- **Multi-tenant**: one book per tenant with `allowed_accounts` restricting to
-  that tenant's accounts.
+- **Multi-tenant**: one book per tenant, with `allowed_accounts` naming that tenant's accounts, records and gates which accounts may transact together. It does not isolate one tenant from another: see [books are not a tenancy boundary](#books-are-not-a-tenancy-boundary).
 
 ### Book scoping rules
 
@@ -166,9 +167,18 @@ An account passes the book check if:
 
 ### Books do NOT partition balances
 
-An account's balance is the sum of all its non-inactive postings across ALL
-books. If Alice receives 100 USD via the `deposits` book and spends 50 USD via
-the `trading` book, her balance is 50 USD, not 100 in one book and -50 in
-another.
+An account's balance is the sum of all its live postings across ALL books. If
+Alice receives 100 USD via the `deposits` book and spends 50 USD via the
+`trading` book, her balance is 50 USD, not 100 in one book and -50 in another.
 
 This is intentional: books scope *access*, not *state*.
+
+### Books are not a tenancy boundary
+
+A book gates which accounts and assets may appear in one transfer. It is not an isolation boundary, and what follows from that is not obvious from the name:
+
+- Balances are global, as above.
+- No read is restricted by book. `TransferQuery::book` is a filter a caller may pass, and `list_accounts`, `history` and the posting reads take no book at all, so nothing stops a query from returning another tenant's rows.
+- The gate is per transfer and the caller picks it. A transfer naming the default book when no such book is stored commits with no policy applied at all, so a book cannot be relied on to hold a caller in.
+
+Isolation is a deployment choice instead: give each tenant its own `Store`, meaning its own database or schema. A ledger over that store needs no cross-tenant check, because the store holds nothing belonging to another tenant.

@@ -137,8 +137,8 @@ entry breaks its id).
 Two Kuatia concepts are easy to mistake for the journal and are not:
 
 - `Book` is a transfer policy scope. It gates which accounts and assets may
-  participate in a transfer. It is not the journal, not a journal entry, and not
-  a balance partition. See
+  participate in a transfer. It is not the journal, not a journal entry, not a
+  balance partition, and not a tenancy boundary. See
   [accounting-mapping.md](accounting-mapping.md#where-book-fits-and-doesnt).
 - The event log records lifecycle notifications for subscribers. The transfer
   log is the source of truth for balances.

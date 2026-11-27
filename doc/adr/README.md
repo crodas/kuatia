@@ -75,3 +75,13 @@ captured as an ADR, roughly in priority order:
    sum over the live (active or reserved) postings, so a read concurrent
    with a commit is eventually consistent; the read-side guarantee is
    implied but never stated.
+9. **An accounting class on an account**: an account has no
+   asset/liability/equity/income/expense dimension, so a balance sheet or
+   a P&L cannot be grouped from the ledger; whether that class belongs on
+   the account, in metadata, or outside the ledger entirely is undecided.
+   See [accounts.md](../accounts.md#accounts-carry-no-accounting-class).
+10. **Whether tenancy belongs in the ledger**: `Book` gates participation
+    and isolates nothing, so today a tenant is a separate `Store`;
+    whether the ledger should own a tenant dimension instead is
+    undecided. See
+    [glossary.md](../glossary.md#books-are-not-a-tenancy-boundary).

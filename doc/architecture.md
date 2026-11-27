@@ -205,8 +205,9 @@ values must equal the sum of created posting values.
 
 Conservation boundaries are **per-asset only**. The `book` field on transfers
 and accounts is a transfer policy scope (which accounts/assets may
-participate). It does not affect conservation enforcement, and it does not
-partition balances.
+participate). It does not affect conservation enforcement, it does not
+partition balances, and it is not a tenancy boundary
+([glossary](glossary.md#books-are-not-a-tenancy-boundary)).
 
 ## Account Balance Constraint
 

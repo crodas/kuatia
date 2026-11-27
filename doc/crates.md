@@ -149,6 +149,7 @@ Transfers are built via `TransferBuilder` and committed with
 | Method | Description |
 |--------|-------------|
 | `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark |
+| `balance_as_of(account, asset, as_of)` | The balance at a past commit instant (unix ms), bounded above by `as_of`; commit time, never the value date |
 | `balance_exact(account, asset)` | The authoritative sum of the live (unspent) postings, uncached. What the commit path reads |
 | `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0012) |
 | `list_accounts()` | All current account snapshots |

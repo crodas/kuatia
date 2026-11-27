@@ -5,9 +5,11 @@ use crate::ids::{AccountId, AssetId, BookId};
 use serde::{Deserialize, Serialize};
 
 /// A Book is a transfer policy scope: it gates which accounts and assets may
-/// participate in a transfer. It is **not** the chronological entry log (the
-/// transfer log plays that role), and it does **not** partition balances —
-/// balances are global; a Book only gates participation.
+/// participate in a transfer. It is not the chronological entry log (the
+/// transfer log plays that role), it does not partition balances, and it is not
+/// a tenancy boundary: balances are global, no read is restricted by book, and a
+/// transfer naming [`DEFAULT_BOOK`](crate::DEFAULT_BOOK) with no such book
+/// stored commits with no policy applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
     /// Stable identity for this book.

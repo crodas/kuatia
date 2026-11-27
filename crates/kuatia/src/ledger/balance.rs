@@ -9,7 +9,9 @@
 //!   projector folds into snapshots, and what reconciliation checks against.
 //! - [`balance`](Ledger::balance) is the **everyday read**: the closest cache
 //!   point (at or before now) plus the folded tail of transfers committed after
-//!   its watermark.
+//!   its watermark. [`balance_as_of`](Ledger::balance_as_of) is that same read
+//!   bounded above by a past commit instant, which no live-posting sum can
+//!   answer because a posting carries no timestamp.
 //!
 //! The module's core contract: summing every one of an account's transfer deltas
 //! equals its live-posting sum, so **`balance` always equals `balance_exact` at
@@ -230,6 +232,46 @@ impl Ledger {
                 self.spawn_append(*account, *asset);
                 Ok(balance)
             }
+        }
+    }
+
+    /// The balance as it stood at `as_of`, a commit instant in unix
+    /// milliseconds: the closest cache point at or before `as_of`, plus the tail
+    /// of transfers committed after that point's watermark and up to `as_of`
+    /// (ADR-0019).
+    ///
+    /// `as_of` is commit time and never the value date, because the cache points
+    /// a read folds against are watermarked by the commit clock.
+    ///
+    /// With no cache point at or before `as_of`, this folds the whole history up
+    /// to it instead of taking the live-posting sum that
+    /// [`balance`](Ledger::balance) falls back on: a posting carries no
+    /// timestamp, so that sum is always "now". It also appends no cache point,
+    /// since a new one's watermark comes from the current clock and would
+    /// describe a window this read never looked at.
+    #[instrument(skip(self), name = "ledger.balance_as_of")]
+    pub async fn balance_as_of(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+        as_of: i64,
+    ) -> Result<Cent, LedgerError> {
+        let closest = self
+            .store
+            .get_closest_balance_projection(account, asset, as_of)
+            .await?;
+        let from_ts = closest.as_ref().map(|p| p.watermark.saturating_add(1));
+        let (tail, _) = fold_tail(
+            self.store(),
+            account,
+            asset,
+            from_ts,
+            Some(as_of.saturating_add(1)),
+        )
+        .await?;
+        match closest {
+            Some(p) => Ok(p.balance.checked_add(tail)?),
+            None => Ok(tail),
         }
     }
 

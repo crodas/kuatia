@@ -167,6 +167,8 @@ balance(account, asset) = sum(p.value for p in postings
 There is no stored balance field. This eliminates drift between the balance
 and the underlying postings.
 
+`balance_as_of(account, asset, as_of)` answers the same question at a past instant, by folding only the transfers committed up to `as_of` onto the newest cache point at or before it (ADR-0019). `as_of` is a commit instant in unix milliseconds, not a value date: the cache points a read folds against are watermarked by the commit clock, so an entry backdated with a [value date](transfers.md#booking-date-and-value-date) still lands at the instant it was committed. A past balance cannot come from the postings themselves, because a posting carries no timestamp.
+
 ## Account Types in Practice
 
 The single flag divides accounts into two kinds. Intent (wallet vs. boundary
@@ -193,3 +195,11 @@ An ordinary `Account::new(id)` may go negative without bound. This covers:
 
 When such an account's positive postings are insufficient for a debit, a negative
 posting covers the shortfall.
+
+## Accounts carry no accounting class
+
+There is no asset, liability, equity, income or expense dimension on an account. The [structure table](#structure) above is the whole record, and no field classifies it, so the ledger cannot group accounts the way a balance sheet or a profit-and-loss statement does. Those are the reports this blocks, and the only ones: a trial balance is a flat list of every account's balance, so it needs a read across accounts rather than a class.
+
+A class that is only reported on fits in `metadata`, which the ledger stores and never interprets. A class that has to be enforced fits better in one of the user-defined `AccountFlags` bits, because a book policy can gate participation on a flag and cannot gate on metadata. The [retail example](examples/retail.md) marks its revenue and warehouse accounts that way.
+
+> Classical accounting's "asset" names a class of account. Kuatia's [`Asset`](glossary.md#asset) names a currency or a commodity. The two senses are unrelated.
