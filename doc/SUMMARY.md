@@ -63,4 +63,5 @@
   - [0028: An amount carries its asset, and the ledger owns the asset registry](adr/0028-amount-carries-its-asset.md)
   - [0029: Stored amounts, and a public surface that never names `Cent`](adr/0029-stored-amounts-and-a-closed-money-surface.md)
   - [0030: An asset is named by its code, and the ledger mints its id](adr/0030-assets-named-by-code.md)
+  - [0031: Every read is account scoped: no aggregate crosses accounts](adr/0031-every-read-is-account-scoped.md)
   - [ADR template](adr/template.md)

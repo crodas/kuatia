@@ -19,6 +19,7 @@ use kuatia_core::{
 use kuatia_storage::store::TransferRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use tracing::instrument;
 
 use crate::error::LedgerError;
 use crate::ledger::Ledger;
@@ -128,6 +129,30 @@ impl Ledger {
     /// rejected (its holds already exist), while different trades to the same
     /// destination run concurrently under distinct subaccounts.
     pub async fn authorize(&self, transfer: Transfer) -> Result<Authorization, LedgerError> {
+        self.authorize_inner(transfer, None).await
+    }
+
+    /// Authorize with an expiry: a commit instant in unix milliseconds after
+    /// which [`expire_due`](Self::expire_due) may sweep the holds back to their
+    /// funders.
+    ///
+    /// The expiry is a permission to sweep, not a schedule. Nothing in the
+    /// ledger runs a timer, for the same reason the balance cache does not
+    /// (ADR-0019): a caller decides when to sweep, and an expired hold keeps
+    /// its funds parked until something asks.
+    pub async fn authorize_until(
+        &self,
+        transfer: Transfer,
+        expires_at: i64,
+    ) -> Result<Authorization, LedgerError> {
+        self.authorize_inner(transfer, Some(expires_at)).await
+    }
+
+    async fn authorize_inner(
+        &self,
+        transfer: Transfer,
+        expires_at: Option<i64>,
+    ) -> Result<Authorization, LedgerError> {
         // All holds of this inflight share one subaccount, derived from the
         // submitted trade so it is stable and known before the holds are created
         // (the authorize transfer's own id cannot be used: it is a hash of the
@@ -154,7 +179,10 @@ impl Ledger {
             // overdraft so it can never go negative.
             acct.flags = AccountFlags::INFLIGHT | AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
             acct.book = transfer.book;
-            acct.metadata = meta_map(&InflightMeta::Hold { destination: *dest })?;
+            acct.metadata = meta_map(&InflightMeta::Hold {
+                destination: *dest,
+                expires_at,
+            })?;
             match self.create_account(acct).await {
                 Ok(()) => {}
                 Err(LedgerError::AccountAlreadyExists(_)) => {
@@ -368,6 +396,86 @@ impl Ledger {
             .filter(|a| a.flags.contains(AccountFlags::INFLIGHT) && !a.is_closed())
             .map(|a| a.id)
             .collect())
+    }
+
+    // -----------------------------------------------------------------------
+    // Expiry
+    // -----------------------------------------------------------------------
+
+    /// Void one inflight if its holds have expired by `now`, a commit instant
+    /// in unix milliseconds.
+    ///
+    /// Settles through [`void`](Self::void), so an expiry returns funds by
+    /// exactly the route a caller's own void would, including the partial case:
+    /// what was confirmed stays, what is still held goes back to its funders.
+    /// Returns no receipts when the inflight has no expiry, has not reached it,
+    /// or is already drained, so a sweep can call it without checking first.
+    #[instrument(skip(self), name = "ledger.expire")]
+    pub async fn expire(
+        &self,
+        inflight: &TransferId,
+        now: i64,
+    ) -> Result<Vec<Receipt>, LedgerError> {
+        let (_, legs) = self.load_inflight(inflight).await?;
+        let mut due = false;
+        for hold in legs.iter().map(|l| l.hold) {
+            if self.hold_expiry(&hold).await?.is_some_and(|at| at <= now) {
+                due = true;
+                break;
+            }
+        }
+        if !due {
+            return Ok(Vec::new());
+        }
+        self.void(inflight).await
+    }
+
+    /// Sweep every open hold whose expiry has passed, voiding the inflights
+    /// they belong to, and report which ones were voided.
+    ///
+    /// Reads the expiry off the holding accounts, which is why it lives there:
+    /// the filter costs one account read per open hold and no transfer parsing.
+    /// Only the holds that are actually due pay for the history read that finds
+    /// their inflight.
+    #[instrument(skip(self), name = "ledger.expire_due")]
+    pub async fn expire_due(&self, now: i64) -> Result<Vec<TransferId>, LedgerError> {
+        let mut voided = Vec::new();
+        for hold in self.list_open_inflights().await? {
+            if !self.hold_expiry(&hold).await?.is_some_and(|at| at <= now) {
+                continue;
+            }
+            let Some(inflight) = self.inflight_of_hold(&hold).await? else {
+                continue;
+            };
+            if voided.contains(&inflight) {
+                continue; // another hold of the same inflight already swept it
+            }
+            self.void(&inflight).await?;
+            voided.push(inflight);
+        }
+        Ok(voided)
+    }
+
+    /// The expiry stamped on a holding account, if it has one.
+    async fn hold_expiry(&self, hold: &AccountId) -> Result<Option<i64>, LedgerError> {
+        let account = self.get_account(hold).await?;
+        match read_meta(&account.metadata) {
+            Some(InflightMeta::Hold { expires_at, .. }) => Ok(expires_at),
+            _ => Ok(None),
+        }
+    }
+
+    /// The inflight a holding account belongs to, found by the authorize
+    /// transfer in its history. The hold is created before that transfer is
+    /// committed, so its id cannot be stamped on the account and has to be read
+    /// back from the one record that carries the leg table.
+    async fn inflight_of_hold(&self, hold: &AccountId) -> Result<Option<TransferId>, LedgerError> {
+        for record in self.history(hold).await? {
+            if let Some(InflightMeta::Authorize { .. }) = read_meta(record.envelope.metadata()) {
+                return Ok(Some(record.receipt.transfer_id));
+            }
+        }
+        Ok(None)
     }
 
     // -----------------------------------------------------------------------

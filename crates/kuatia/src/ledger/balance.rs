@@ -351,6 +351,21 @@ impl Ledger {
         Ok(result)
     }
 
+    /// Everything one account holds, one entry per asset it has a live posting
+    /// of. Reads the registry for the asset list, so an asset nobody holds does
+    /// not appear.
+    #[instrument(skip(self), name = "ledger.holdings")]
+    pub async fn holdings(&self, account: &AccountId) -> Result<Vec<Amount>, LedgerError> {
+        let mut out = Vec::new();
+        for asset in self.list_assets().await? {
+            let amount = self.balance_exact_of(account, &asset.id).await?;
+            if !amount.is_zero() {
+                out.push(amount);
+            }
+        }
+        Ok(out)
+    }
+
     /// List the non-closed subaccounts of a base account.
     ///
     /// This scans every account row and filters in memory, so it pays for

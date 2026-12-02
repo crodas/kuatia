@@ -48,6 +48,7 @@ stateDiagram-v2
     Held --> Held: confirm (partial)
     Held --> Confirmed: confirm_all / drained
     Held --> Voided: void
+    Held --> Voided: expire (past its expiry)
     Confirmed --> [*]
     Voided --> [*]
 ```
@@ -89,6 +90,15 @@ let status = ledger.inflight_status(&auth.inflight).await?;
 
 // The holding accounts of every open inflight.
 let open = ledger.list_open_inflights().await?;
+
+// Authorize with a deadline, as unix milliseconds.
+let auth = ledger.authorize_until(trade, 1_767_225_600_000).await?;
+
+// Void one inflight if its expiry has passed. Nothing happens if it has not.
+ledger.expire(&auth.inflight, now_ms).await?;
+
+// Sweep every open hold whose expiry has passed, and report what was voided.
+let voided = ledger.expire_due(now_ms).await?;
 ```
 
 `authorize` returns an `Authorization { inflight, receipt, legs }`. The
@@ -134,10 +144,21 @@ summed.
   restricts participation by flag or account, it must admit the holds (for
   example by allowing the `INFLIGHT` flag).
 
+## Expiry
+
+An authorization with no expiry holds its funds until a caller settles it, which parks money indefinitely if the caller never comes back. `authorize_until` records a deadline on each holding account at creation, as unix milliseconds, and `authorize` is the same call with none.
+
+- **The deadline is on the hold, not in a timer.** It is written into the holding account's metadata, which is create-only, so it cannot drift after the fact. `list_open_inflights` already returns exactly those accounts, so a sweep reads no transfer bodies.
+- **Nothing expires on its own.** `expire_due(now)` is a method a caller schedules, the same way the balance projection refuses to own a timer ([adr/0019-cached-balance-projection.md](adr/0019-cached-balance-projection.md)). Passing the clock in also makes the behaviour testable without waiting.
+- **Expiry is a void.** It runs the existing `void` path, so there is one settlement route: funds return to the recorded funders, a partially confirmed hold returns only its remainder, and what was confirmed stays delivered.
+- **A sweep is idempotent.** Voiding drains and closes the holds, so the inflight is no longer open and a second sweep finds nothing. `expire` on an inflight that is already settled returns no receipts rather than an error.
+
+An expired hold is reported once per inflight, not once per leg, even when several legs of one authorization share the deadline.
+
 ## Where it lives
 
 - `crates/kuatia/src/inflight.rs` — the API and metadata schema.
 - `crates/kuatia/tests/inflight.rs` — authorize, confirm, partial confirm, void,
   over-confirm rejection, concurrent inflights per account, segregated balances,
-  and status tests.
+  status, and expiry tests.
 - `AccountFlags::INFLIGHT` — `crates/kuatia-types/src/lib.rs`.

@@ -1614,3 +1614,78 @@ async fn redefining_an_asset_is_refused() {
         2
     );
 }
+
+/// A minted asset id fits a signed 4-byte column, which is what the `asset`
+/// columns are. An unmasked fold would store half of them as negative numbers.
+#[tokio::test]
+async fn minted_asset_ids_are_positive() {
+    let ledger = bare_ledger();
+    for n in 0..256 {
+        let asset = ledger.asset(format!("A{n}"), "?", 2).await.unwrap();
+        assert!(
+            asset.id.0 <= i32::MAX as u32,
+            "minted id {} does not fit a signed 4-byte column",
+            asset.id.0
+        );
+    }
+    assert_eq!(ledger.list_assets().await.unwrap().len(), 256);
+}
+
+/// Conservation nets to zero in each asset, read one account at a time.
+///
+/// Value inside the ledger is mirrored by the offset postings that brought it
+/// in, so the accounts in play net to zero. Summed from per-account reads
+/// because that is the only balance read there is (ADR-0031), which also means
+/// a missing account makes the total non-zero rather than quietly shrinking it.
+#[tokio::test]
+async fn conservation_nets_to_zero_across_the_accounts_in_play() {
+    let ledger = setup_ledger().await;
+
+    deposit(&ledger, account(1), usd(), 1000, external()).await;
+    deposit(&ledger, account(2), eur(), 500, external()).await;
+    pay(&ledger, account(1), account(2), usd(), 250).await;
+    pay(&ledger, account(2), account(3), usd(), 50).await;
+
+    let involved = [account(1), account(2), account(3), external()];
+    for asset in [usd(), eur()] {
+        let mut total = 0i128;
+        for id in &involved {
+            total += ledger.balance_exact(id, asset).await.unwrap().minor_units();
+        }
+        assert_eq!(total, 0, "{asset:?} did not net to zero");
+    }
+
+    // The external boundary holds the negative side of the USD deposit.
+    assert_eq!(
+        ledger
+            .balance_exact(&external(), usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        -1000
+    );
+}
+
+/// What one account holds, across every registered asset, skipping the assets
+/// it has no live posting of.
+#[tokio::test]
+async fn holdings_lists_every_asset_an_account_holds() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, account(1), usd(), 1000, external()).await;
+
+    let one = ledger.holdings(&account(1)).await.unwrap();
+    assert_eq!(one.len(), 1, "account 1 holds only USD");
+    assert_eq!(one[0].asset_id(), usd());
+    assert_eq!(one[0].minor_units(), 1000);
+
+    deposit(&ledger, account(1), eur(), 25, external()).await;
+    let two = ledger.holdings(&account(1)).await.unwrap();
+    assert_eq!(two.len(), 2);
+    assert_eq!(
+        two.iter().map(|a| a.minor_units()).sum::<i128>(),
+        1025,
+        "both holdings are reported"
+    );
+
+    assert!(ledger.holdings(&account(3)).await.unwrap().is_empty());
+}

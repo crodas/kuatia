@@ -37,8 +37,14 @@ pub(super) const K_INFLIGHT: &str = "inflight";
 pub(super) enum InflightMeta {
     /// Tags the authorize transfer and carries its leg table.
     Authorize { legs: Vec<InflightLeg> },
-    /// Tags a per-destination holding subaccount.
-    Hold { destination: AccountId },
+    /// Tags a per-destination holding subaccount, with the instant after which
+    /// the hold may be swept. The expiry lives here rather than on the
+    /// authorize transfer because a sweep starts from the open holds, and
+    /// because account metadata is written once and never drifts.
+    Hold {
+        destination: AccountId,
+        expires_at: Option<i64>,
+    },
     /// Tags a settling transfer that delivers to a destination.
     Confirm {
         tx: TransferId,

@@ -409,3 +409,87 @@ async fn balances_are_segregated_by_subaccount() {
     assert_eq!(only_main.len(), 1);
     assert_eq!(only_main[0].account.sub, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Expiry
+// ---------------------------------------------------------------------------
+
+/// An authorization with no expiry is never swept, however late the sweep runs.
+#[tokio::test]
+async fn a_hold_without_an_expiry_is_never_swept() {
+    let ledger = setup().await;
+    let auth = ledger.authorize(trade()).await.unwrap();
+
+    assert!(ledger.expire_due(i64::MAX).await.unwrap().is_empty());
+    assert!(
+        ledger
+            .expire(&auth.inflight, i64::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(bal(&ledger, a(), eur()).await, 0, "funds are still held");
+}
+
+/// An expiry in the future is a permission, not a schedule: nothing moves until
+/// the sweep runs with a clock past it.
+#[tokio::test]
+async fn a_hold_is_swept_only_once_its_expiry_has_passed() {
+    let ledger = setup().await;
+    let auth = ledger.authorize_until(trade(), 5_000).await.unwrap();
+
+    assert!(ledger.expire_due(4_999).await.unwrap().is_empty());
+    assert_eq!(bal(&ledger, a(), eur()).await, 0);
+
+    let swept = ledger.expire_due(5_000).await.unwrap();
+    assert_eq!(swept, vec![auth.inflight], "the inflight is reported once");
+
+    // The funders have their money back, exactly as a void returns it.
+    assert_eq!(bal(&ledger, a(), eur()).await, 100);
+    assert_eq!(bal(&ledger, b(), btc()).await, 10);
+    assert_eq!(bal(&ledger, a(), btc()).await, 1);
+    assert_eq!(bal(&ledger, b(), eur()).await, 1);
+}
+
+/// A partially confirmed authorization expires only what is still held. What
+/// was delivered stays delivered.
+#[tokio::test]
+async fn expiry_returns_the_remainder_and_leaves_confirmations() {
+    let ledger = setup().await;
+    let auth = ledger.authorize_until(trade(), 1_000).await.unwrap();
+
+    let part = TransferBuilder::new()
+        .pay(a(), b(), money(eur(), 40))
+        .build()
+        .unwrap();
+    ledger.confirm(&auth.inflight, part).await.unwrap();
+
+    assert_eq!(ledger.expire_due(1_000).await.unwrap(), vec![auth.inflight]);
+
+    // B put its own 1 EUR into the fee hold at authorize and that leg was never
+    // confirmed, so the sweep returns it: 40 delivered plus the 1 back.
+    assert_eq!(bal(&ledger, b(), eur()).await, 41);
+    assert_eq!(
+        bal(&ledger, a(), eur()).await,
+        60,
+        "the remainder came back"
+    );
+    assert_eq!(
+        bal(&ledger, fee(), eur()).await,
+        0,
+        "nothing settled to the fee"
+    );
+}
+
+/// Sweeping twice is not an error and moves nothing the second time: the holds
+/// are drained and closed, so there is no inflight left to find.
+#[tokio::test]
+async fn sweeping_twice_moves_nothing_the_second_time() {
+    let ledger = setup().await;
+    ledger.authorize_until(trade(), 1).await.unwrap();
+
+    assert_eq!(ledger.expire_due(10).await.unwrap().len(), 1);
+    let before = bal(&ledger, a(), eur()).await;
+    assert!(ledger.expire_due(10).await.unwrap().is_empty());
+    assert_eq!(bal(&ledger, a(), eur()).await, before);
+}

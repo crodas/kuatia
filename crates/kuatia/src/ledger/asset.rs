@@ -16,12 +16,17 @@ use crate::error::LedgerError;
 const MINT_ATTEMPTS: usize = 8;
 
 /// Ids for assets come from the same generator accounts and books use, folded
-/// into the `u32` an [`AssetId`] carries. The high bit is cleared by the
-/// generator, so the fold keeps the counter and the low timestamp bits, which
-/// is what makes two registrations in one process differ.
+/// into the `u32` an [`AssetId`] carries. The fold keeps the counter and the
+/// low timestamp bits, which is what makes two registrations in one process
+/// differ.
+///
+/// Masked to 31 bits because the `asset` columns are a 4-byte signed integer:
+/// an id above that range still round-trips, since the bind and the read cast
+/// the same way, but it sits in the table as a negative number, which is a trap
+/// for anything that later reads the column as a magnitude.
 fn next_asset_id() -> u32 {
     static IDS: AutoId = AutoId::new();
-    IDS.next() as u32
+    (IDS.next() as u32) & 0x7fff_ffff
 }
 
 impl Ledger {

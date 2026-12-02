@@ -1,9 +1,9 @@
 [package]
 name = "kuatia-dashboard"
-version = "0.3.0"
-edition = "2024"
-rust-version = "1.85"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
 description = "Server-rendered dashboard and REST API for exploring a Kuatia ledger"
 
@@ -12,7 +12,7 @@ name = "kuatia-dashboard"
 path = "src/main.rs"
 
 [dependencies]
-kuatia = { path = "../kuatia", version = "0.3.0" }
+kuatia = { path = "../kuatia", version = "0.4.0" }
 kuatia-core = { workspace = true }
 kuatia-storage = { workspace = true }
 kuatia-storage-sql = { workspace = true, features = ["postgres"] }
