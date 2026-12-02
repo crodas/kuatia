@@ -8,8 +8,21 @@ use kuatia_storage::store::{
 };
 use kuatia_storage::store_tests::{seed_live, spend_live};
 use kuatia_storage_sql::SqlStore;
+use kuatia_types::internals::{decode_storage_i128, encode_storage_i128};
 use kuatia_types::*;
 use sqlx::{Any, Pool, Row};
+
+/// An amount of `asset` in minor units. These tests assert on ids and values,
+/// and an amount compares by asset id, so the metadata here is filler.
+fn money<V>(asset: AssetId, value: V) -> Amount
+where
+    Amount: From<(V, std::sync::Arc<Asset>)>,
+{
+    Amount::from((
+        value,
+        std::sync::Arc::new(Asset::new(asset, "TEST", "$", 2)),
+    ))
+}
 
 async fn new_pool() -> Pool<Any> {
     kuatia_storage_sql::install_drivers().expect("install sqlite money functions");
@@ -56,8 +69,7 @@ async fn columns_store_hex_ids_and_json_text() {
             index: 0,
         },
         AccountId::new(1),
-        AssetId::new(1),
-        Cent::from(100),
+        money(AssetId::new(1), 100),
     );
     seed_live(&store, 0xab, &[posting]).await;
 
@@ -116,8 +128,7 @@ async fn subaccount_columns_round_trip() {
             index: 0,
         },
         sub,
-        AssetId::new(1),
-        Cent::from(500),
+        money(AssetId::new(1), 500),
     );
     seed_live(&store, 0xcd, &[posting]).await;
 
@@ -520,8 +531,7 @@ async fn id_batches_chunk_across_reads_and_commit() {
                     index: i,
                 },
                 AccountId::new(1),
-                AssetId::new(1),
-                Cent::from(1),
+                money(AssetId::new(1), 1),
             )
         })
         .collect();
@@ -682,6 +692,7 @@ async fn blob_order_matches_numeric_order() {
 #[cfg(feature = "i128")]
 #[tokio::test]
 async fn value_beyond_i64_round_trips() {
+    use kuatia_types::internals::Cent;
     use std::str::FromStr;
 
     let store = new_store().await;
@@ -692,19 +703,19 @@ async fn value_beyond_i64_round_trips() {
             index: 0,
         },
         AccountId::new(1),
-        AssetId::new(1),
-        value,
+        money(AssetId::new(1), value),
     );
     seed_live(&store, 0x5c, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
-    assert_eq!(got[0].value, value);
+    assert_eq!(got[0].amount.minor_units(), value.minor_units());
     assert_eq!(
         store
             .live_balance(&AccountId::new(1), &AssetId::new(1))
             .await
-            .unwrap(),
-        value
+            .unwrap()
+            .minor_units(),
+        value.minor_units()
     );
 }
 
@@ -781,8 +792,7 @@ async fn value_date_window_filters_in_sql() {
         let value_date = day.map(|d| ValueDate::new(2026, 11, d).unwrap());
         let mut builder = EnvelopeBuilder::new().creates(vec![NewPosting {
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(10),
+            amount: money(AssetId::new(1), 10),
             payer: None,
         }]);
         if let Some(date) = value_date {
@@ -795,8 +805,7 @@ async fn value_date_window_filters_in_sql() {
                 index: 0,
             },
             AccountId::new(1),
-            AssetId::new(1),
-            Cent::from(10),
+            money(AssetId::new(1), 10),
         )];
         let involved = [AccountId::new(1)];
         let outcome = store

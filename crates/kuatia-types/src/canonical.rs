@@ -12,10 +12,12 @@
 //! prefixed with a `u32` length, and the top-level [`Envelope`](crate::Envelope)
 //! and [`Account`](crate::Account) preimages begin with [`CANONICAL_VERSION`].
 
+use crate::internals;
 use crate::{
-    Account, AccountFlags, AccountId, AccountSnapshotId, AssetId, BookId, Cent, Envelope,
-    NewPosting, Posting, PostingId, Receipt, TransferId,
+    Account, AccountFlags, AccountId, AccountSnapshotId, AssetId, BookId, Envelope, NewPosting,
+    Posting, PostingId, Receipt, TransferId,
 };
+use kuatia_money::Cent;
 
 /// Deterministic binary serialization. Every domain type can produce its
 /// canonical byte representation.
@@ -129,8 +131,8 @@ impl ToBytes for NewPosting {
         // still persisted on the envelope record for audit.
         let mut buf = Vec::new();
         buf.extend(self.owner.to_bytes());
-        buf.extend_from_slice(&self.asset.0.to_be_bytes());
-        buf.extend(self.value.to_bytes());
+        buf.extend_from_slice(&self.amount.asset_id().0.to_be_bytes());
+        buf.extend(internals::cent(&self.amount).to_bytes());
         buf
     }
 }
@@ -140,8 +142,8 @@ impl ToBytes for Posting {
         let mut buf = Vec::new();
         buf.extend(self.id.to_bytes());
         buf.extend(self.owner.to_bytes());
-        buf.extend_from_slice(&self.asset.0.to_be_bytes());
-        buf.extend(self.value.to_bytes());
+        buf.extend_from_slice(&self.amount.asset_id().0.to_be_bytes());
+        buf.extend(internals::cent(&self.amount).to_bytes());
         buf
     }
 }

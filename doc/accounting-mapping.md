@@ -28,7 +28,7 @@ scope, not the accounting journal.
 | **Journal** (book of original entry) | **Transfer log**, `TransferStore` of `TransferRecord`s | Append-only, ordered source of truth for committed transfers. |
 | **Journal entry** (one balanced event) | Committed **`Transfer`** (intent) → **`Envelope`** (resolved) | One atomic accounting event. |
 | **Compound journal entry** | `Transfer` with multiple `Movement`s | One event touching many accounts/assets. |
-| **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment. A `Movement` is two-sided intent `{from, to, asset, amount}` that resolves into consumed/created postings, not a 1:1 debit/credit line. |
+| **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment. A `Movement` is two-sided intent, an amount moving `from` one account `to` another, that resolves into consumed/created postings rather than a 1:1 debit/credit line. |
 | **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | Enforced in `validate_and_plan`; `ConservationViolation` otherwise. |
 | **Ledger** (accounts + running balances) | **Accounts + live postings** | Balances are projections over the live (unspent) postings, never stored. |
 | **Posting a transaction** (the verb) | **resolve + commit** (`Transfer` → `Envelope` → apply) | Confusing collision: in Kuatia a *posting* is a noun (a value fragment), not the act of recording. |
@@ -62,9 +62,9 @@ committed atomically:
 ```rust
 let transfer = TransferBuilder::new()
     .book(sales_book)
-    .pay(customer, revenue, usd, Cent::from(100))
-    .pay(customer, tax_payable, usd, Cent::from(15))
-    .build();
+    .pay(customer, revenue, ("100.00", &usd))
+    .pay(customer, tax_payable, ("15.00", &usd))
+    .build()?;
 // One Transfer → one Envelope → one TransferRecord in the transfer log.
 ```
 

@@ -19,6 +19,18 @@ use kuatia_storage::store_tests::{seed_live, state_of};
 use kuatia_types::*;
 use std::collections::BTreeMap;
 
+/// An amount of `asset` in minor units. These tests assert on ids and values,
+/// and an amount compares by asset id, so the metadata here is filler.
+fn money<V>(asset: u32, value: V) -> Amount
+where
+    Amount: From<(V, std::sync::Arc<Asset>)>,
+{
+    Amount::from((
+        value,
+        std::sync::Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
+    ))
+}
+
 fn account(id: i64) -> Account {
     Account {
         id: AccountId::new(id),
@@ -40,8 +52,7 @@ fn funded() -> Posting {
             index: 0,
         },
         AccountId::new(1),
-        AssetId::new(1),
-        Cent::from(100),
+        money(1, 100),
     )
 }
 
@@ -70,8 +81,7 @@ async fn concurrent_commits_spend_a_posting_once() {
                     index: 0,
                 },
                 AccountId::new(2),
-                AssetId::new(1),
-                Cent::from(100),
+                money(1, 100),
             )];
             let involved = [AccountId::new(1), AccountId::new(2)];
             store
@@ -137,8 +147,7 @@ async fn concurrent_commit_and_transition_do_not_deadlock() {
                     index: 0,
                 },
                 AccountId::new(2),
-                AssetId::new(1),
-                Cent::from(100),
+                money(1, 100),
             )];
             let involved = [AccountId::new(1), AccountId::new(2)];
             store

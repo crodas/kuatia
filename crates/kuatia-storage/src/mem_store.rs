@@ -4,11 +4,14 @@
 
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use kuatia_types::autoid::AutoId;
+use kuatia_types::internals;
+use kuatia_types::internals::Cent;
 use kuatia_types::{
-    Account, AccountId, AssetId, Book, BookId, Cent, Posting, PostingFilter, PostingId,
+    Account, AccountId, Amount, Asset, AssetId, Book, BookId, Posting, PostingFilter, PostingId,
     PostingState, TransferId,
 };
 
@@ -16,7 +19,7 @@ use crate::error::StoreError;
 use crate::events::{EventStore, LedgerEvent, event_dedup_key};
 use crate::query::{filter_transfers, paginate};
 use crate::store::{
-    AccountStore, BalanceProjection, BalanceProjectionStore, BookStore, CommitOutcome,
+    AccountStore, AssetStore, BalanceProjection, BalanceProjectionStore, BookStore, CommitOutcome,
     CommitRejection, CommitRequest, CommitStore, Page, PostingStore, TransferQuery, TransferRecord,
     TransferStore, TransitionOutcome, TransitionRejection,
 };
@@ -42,6 +45,7 @@ pub struct InMemoryStore {
     /// resolve `get_transfers_for_account` from the same instruction.
     transfer_accounts: RwLock<HashMap<TransferId, Vec<AccountId>>>,
     events: RwLock<Vec<LedgerEvent>>,
+    assets: RwLock<HashMap<AssetId, Asset>>,
     books: RwLock<HashMap<BookId, Book>>,
     /// Append-only balance cache points keyed by `(account, asset)` (ADR-0019).
     projections: RwLock<HashMap<(AccountId, AssetId), Vec<BalanceProjection>>>,
@@ -63,6 +67,7 @@ impl InMemoryStore {
             transfers: RwLock::new(HashMap::new()),
             transfer_accounts: RwLock::new(HashMap::new()),
             events: RwLock::new(Vec::new()),
+            assets: RwLock::new(HashMap::new()),
             books: RwLock::new(HashMap::new()),
             projections: RwLock::new(HashMap::new()),
             autoid: AutoId::new(),
@@ -79,22 +84,18 @@ impl BalanceProjectionStore for InMemoryStore {
     async fn append_balance_projection(
         &self,
         account: &AccountId,
-        asset: &AssetId,
-        balance: Cent,
+        balance: Amount,
         watermark: i64,
     ) -> Result<(), StoreError> {
         let id = self.autoid.next();
+        let key = (*account, balance.asset_id());
         let mut projections = self.projections.write().await;
-        projections
-            .entry((*account, *asset))
-            .or_default()
-            .push(BalanceProjection {
-                id,
-                account: *account,
-                asset: *asset,
-                balance,
-                watermark,
-            });
+        projections.entry(key).or_default().push(BalanceProjection {
+            id,
+            account: *account,
+            balance,
+            watermark,
+        });
         Ok(())
     }
 
@@ -201,7 +202,7 @@ impl PostingStore for InMemoryStore {
         let matches = |p: &&Posting| {
             p.owner.id == id
                 && sub.is_none_or(|s| p.owner.sub == s)
-                && asset.is_none_or(|a| p.asset == *a)
+                && asset.is_none_or(|a| p.asset() == *a)
         };
         // Read the requested set directly, with no merge back to the immutable
         // record.
@@ -220,7 +221,11 @@ impl PostingStore for InMemoryStore {
         Ok(result)
     }
 
-    async fn live_balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, StoreError> {
+    async fn live_balance(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<Amount, StoreError> {
         let live = self
             .get_postings_by_account(
                 account.id,
@@ -229,8 +234,16 @@ impl PostingStore for InMemoryStore {
                 PostingFilter::Live,
             )
             .await?;
-        Cent::checked_sum(live.iter().map(|p| p.value))
-            .map_err(|e| StoreError::Internal(e.to_string()))
+        let sum = Cent::checked_sum(live.iter().map(|p| internals::cent(&p.amount)))
+            .map_err(|_| StoreError::Internal("balance overflow".into()))?;
+        // The asset comes from the registry rather than from a posting, so a
+        // zero balance answers in the same asset as a non-zero one.
+        let assets = self.assets.read().await;
+        let row = assets
+            .get(asset)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(format!("asset {asset:?}")))?;
+        Ok(internals::amount(Arc::new(row), sum))
     }
 
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
@@ -391,11 +404,11 @@ impl CommitStore for InMemoryStore {
             }
             let mut assets: HashSet<AssetId> = HashSet::new();
             for p in req.create.iter().filter(|p| p.owner == *aid) {
-                assets.insert(p.asset);
+                assets.insert(p.asset());
             }
             for id in req.consume {
                 if let Some(p) = postings.live.get(id).filter(|p| p.owner == *aid) {
-                    assets.insert(p.asset);
+                    assets.insert(p.asset());
                 }
             }
             for asset in assets {
@@ -404,16 +417,16 @@ impl CommitStore for InMemoryStore {
                         .live
                         .values()
                         .filter(|p| {
-                            p.owner == *aid && p.asset == asset && !consumed_set.contains(&p.id)
+                            p.owner == *aid && p.asset() == asset && !consumed_set.contains(&p.id)
                         })
-                        .map(|p| p.value),
+                        .map(|p| internals::cent(&p.amount)),
                 )
                 .map_err(|_| overflow())?;
                 let created_sum = Cent::checked_sum(
                     req.create
                         .iter()
-                        .filter(|p| p.owner == *aid && p.asset == asset)
-                        .map(|p| p.value),
+                        .filter(|p| p.owner == *aid && p.asset() == asset)
+                        .map(|p| internals::cent(&p.amount)),
                 )
                 .map_err(|_| overflow())?;
                 let projected = live_sum.checked_add(created_sum).map_err(|_| overflow())?;
@@ -530,6 +543,36 @@ impl EventStore for InMemoryStore {
             .take(limit as usize)
             .cloned()
             .collect())
+    }
+}
+
+#[async_trait]
+impl AssetStore for InMemoryStore {
+    async fn create_asset(&self, asset: Asset) -> Result<u64, StoreError> {
+        let mut assets = self.assets.write().await;
+        if assets.contains_key(&asset.id) {
+            return Ok(0);
+        }
+        assets.insert(asset.id, asset);
+        Ok(1)
+    }
+
+    async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError> {
+        let assets = self.assets.read().await;
+        assets
+            .get(id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(format!("asset {id:?}")))
+    }
+
+    async fn get_asset_by_code(&self, code: &str) -> Result<Option<Asset>, StoreError> {
+        let assets = self.assets.read().await;
+        Ok(assets.values().find(|a| a.code == code).cloned())
+    }
+
+    async fn list_assets(&self) -> Result<Vec<Asset>, StoreError> {
+        let assets = self.assets.read().await;
+        Ok(assets.values().cloned().collect())
     }
 }
 

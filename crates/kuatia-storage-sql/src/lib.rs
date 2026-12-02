@@ -28,6 +28,7 @@ use kuatia_types::autoid::AutoId;
 use crate::dialect::Dialect;
 
 mod account;
+mod asset;
 mod book;
 mod commit;
 mod dialect;

@@ -6,10 +6,11 @@ manages cash and bank accounts.
 **Setup:**
 
 ```rust
-// Assets
-let gs = AssetId::new(1);            // Guaranies (currency)
-let product_a = AssetId::new(100);   // Product: rice 1kg
-let product_b = AssetId::new(101);   // Product: cooking oil 1L
+// Assets, named by code. A product's `decimals` is what lets a quantity be
+// written as "50.000" rather than counted in thousandths at the call site.
+let gs = ledger.asset("GS", "\u{20b2}", 0).await?;          // Guaranies, no minor unit
+let product_a = ledger.asset("RICE", "kg", 3).await?;    // rice 1kg, to the gram
+let product_b = ledger.asset("OIL", "L", 3).await?;      // cooking oil 1L
 
 // Account flags
 const WAREHOUSE: AccountFlags = AccountFlags::USER_0;
@@ -19,21 +20,21 @@ const BANK: AccountFlags = AccountFlags::USER_3;
 
 // Books
 let sales_book = BookBuilder::new("sales")
-    .allow_asset(gs)
-    .allow_asset(product_a)
-    .allow_asset(product_b)
+    .allow_asset(&gs)
+    .allow_asset(&product_a)
+    .allow_asset(&product_b)
     .allow_flags(WAREHOUSE | CUSTOMER | REVENUE)
     .build();
 
 let inventory_book = BookBuilder::new("inventory")
-    .allow_asset(product_a)
-    .allow_asset(product_b)
+    .allow_asset(&product_a)
+    .allow_asset(&product_b)
     .allow_flags(WAREHOUSE)
     .allow_account(world) // issuance source
     .build();
 
 let banking_book = BookBuilder::new("banking")
-    .allow_asset(gs)
+    .allow_asset(&gs)
     .allow_flags(WAREHOUSE | BANK)
     .build();
 
@@ -62,8 +63,8 @@ bank.flags |= BANK;
 ```rust
 let receipt = TransferBuilder::new()
     .book(inventory_book.id)
-    .pay(world, warehouse.id, product_a, Cent::from(50_000)) // 50.000 units (precision 3)
-    .build();
+    .pay(world, warehouse.id, ("50.000", &product_a))
+    .build()?;
 ledger.commit(receipt).await?;
 // Warehouse: +50.000 rice
 // World: -50.000 rice (offset: issued into the ledger)
@@ -75,14 +76,14 @@ ledger.commit(receipt).await?;
 let sale = TransferBuilder::new()
     .book(sales_book.id)
     // Move product from warehouse to customer (consumed by sale)
-    .pay(warehouse.id, customer.id, product_a, Cent::from(2_000))
+    .pay(warehouse.id, customer.id, ("2.000", &product_a))
     // Customer pays cash
-    .pay(customer.id, cash_register.id, gs, Cent::from(30_000))
+    .pay(customer.id, cash_register.id, ("30000", &gs))
     // Record revenue
-    .pay(world, revenue.id, gs, Cent::from(30_000))
+    .pay(world, revenue.id, ("30000", &gs))
     // Record COGS (cost was 10,000 Gs per unit)
-    .pay(world, cogs.id, gs, Cent::from(20_000))
-    .build();
+    .pay(world, cogs.id, ("20000", &gs))
+    .build()?;
 ledger.commit(sale).await?;
 ```
 
@@ -91,8 +92,8 @@ ledger.commit(sale).await?;
 ```rust
 let deposit = TransferBuilder::new()
     .book(banking_book.id)
-    .pay(cash_register.id, bank.id, gs, Cent::from(30_000))
-    .build();
+    .pay(cash_register.id, bank.id, ("30000", &gs))
+    .build()?;
 ledger.commit(deposit).await?;
 ```
 

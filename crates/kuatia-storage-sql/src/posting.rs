@@ -12,8 +12,11 @@ use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
+use std::sync::Arc;
+
 use kuatia_storage::error::StoreError;
 use kuatia_storage::store::*;
+use kuatia_types::internals;
 use kuatia_types::*;
 
 use crate::SqlStore;
@@ -39,6 +42,18 @@ fn filter_source(filter: PostingFilter) -> &'static str {
         PostingFilter::Live => "live_postings",
         PostingFilter::All => "postings",
     }
+}
+
+/// A posting table joined to the asset registry, because a posting carries an
+/// amount and an amount carries its asset.
+///
+/// Left-joined deliberately. An inner join would silently drop a posting whose
+/// asset is missing from the registry, which is the one outcome worse than an
+/// error; this way the decode fails loudly and says what is wrong. Writing such
+/// a posting is already refused a layer up, where a commit resolves every asset
+/// it names.
+pub(crate) fn joined(table: &str) -> String {
+    format!("{table} LEFT JOIN assets ON assets.id = {table}.asset")
 }
 
 /// Maximum posting ids matched by a single statement. `id_predicate` expands to
@@ -82,8 +97,9 @@ impl PostingStore for SqlStore {
         let mut found: HashMap<(String, i16), Posting> = HashMap::with_capacity(ids.len());
         for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
             let sql = format!(
-                "SELECT {} FROM postings WHERE {}",
+                "SELECT {} FROM {} WHERE {}",
                 self.dialect.posting_columns(),
+                joined("postings"),
                 id_predicate(chunk.len(), 1)
             );
             let mut q = sqlx::query(&sql);
@@ -133,8 +149,9 @@ impl PostingStore for SqlStore {
         // for equality, never as a magnitude.
         let source = filter_source(filter);
         let mut sql = format!(
-            "SELECT {} FROM {source} WHERE owner = $1",
-            self.dialect.posting_columns()
+            "SELECT {} FROM {} WHERE owner = $1",
+            self.dialect.posting_columns(),
+            joined(source)
         );
         let mut placeholder = 2u32;
         if sub.is_some() {
@@ -166,7 +183,11 @@ impl PostingStore for SqlStore {
             .collect()
     }
 
-    async fn live_balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, StoreError> {
+    async fn live_balance(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<Amount, StoreError> {
         let row = sqlx::query(&live_balance_sql(self.dialect))
             .bind(account.id)
             .bind(account.sub)
@@ -174,7 +195,12 @@ impl PostingStore for SqlStore {
             .fetch_one(&self.pool)
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        row_to_cent(self.dialect, &row, "total")
+        let total = row_to_cent(self.dialect, &row, "total")?;
+        // Read separately rather than joined: the aggregate collapses the rows,
+        // so there is no asset column left to project, and a zero balance has no
+        // row to take one from. The registry is a primary-key read.
+        let definition = self.get_asset(asset).await?;
+        Ok(internals::amount(Arc::new(definition), total))
     }
 
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
@@ -277,8 +303,9 @@ impl PostingStore for SqlStore {
             ));
             (
                 format!(
-                    "SELECT {} FROM {source} {w}",
-                    self.dialect.posting_columns()
+                    "SELECT {} FROM {} {w}",
+                    self.dialect.posting_columns(),
+                    joined(source)
                 ),
                 c,
             )

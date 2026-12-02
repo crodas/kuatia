@@ -72,9 +72,12 @@ impl Dialect {
     /// Spelled out rather than `*` because the amount column needs
     /// [`money_read`](Self::money_read); the six columns are shared by
     /// `postings` and `live_postings`.
+    /// The explicit column list for a posting read, including the asset
+    /// definition joined from the registry: a posting carries an amount, and an
+    /// amount carries its asset. Pair it with [`joined`](crate::posting::joined).
     pub(crate) fn posting_columns(self) -> String {
         format!(
-            "transfer_id, idx, owner, subaccount, asset, {}",
+            "transfer_id, idx, owner, subaccount, asset, assets.data AS asset_def, {}",
             self.money_read("value")
         )
     }

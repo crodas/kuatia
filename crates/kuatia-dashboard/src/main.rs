@@ -11,7 +11,6 @@
 //! ```
 
 mod api;
-mod assets;
 mod data;
 mod seed;
 mod ui;
@@ -85,9 +84,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // The registry is the authority on what the demo holds, so read it rather
+    // than keeping a second list beside it.
+    let assets = Arc::new(ledger.list_assets().await?);
     let state = AppState {
         ledger,
-        assets: Arc::new(assets::registry()),
+        assets,
         tera: Arc::new(ui::build_tera()?),
     };
 

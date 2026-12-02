@@ -268,7 +268,9 @@ enforcing total ordering. This was removed because:
 ## Posting Selection
 
 The intent layer hides UTXO complexity from callers. Every operation is
-expressed as one or more `Movement { from, to, asset, amount }` values. The
+expressed as one or more movements, each an [`Amount`](glossary.md#amount)
+moving from one account to another, which the builder splits into the
+`Movement { from, to, asset, amount }` the resolve step reads. The
 resolve step aggregates net debits per (account, asset) across all movements,
 then for each pair with a positive net debit, the `select_postings` function
 uses a **greedy largest-first** algorithm:
@@ -320,8 +322,8 @@ use kuatia::workflow::run_transfers;
 
 let ledger: Ledger = /* ... */;
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, usd, amount, bank)?.build(),
-    TransferBuilder::new().pay(alice, bob, usd, amount).build(),
+    TransferBuilder::new().deposit(alice, ("100.00", &usd), bank).build()?,
+    TransferBuilder::new().pay(alice, bob, ("40.00", &usd)).build()?,
 ])
 .await?;
 ```

@@ -167,6 +167,12 @@ balance(account, asset) = sum(p.value for p in postings
 There is no stored balance field. This eliminates drift between the balance
 and the underlying postings.
 
+A read returns an [`Amount`](glossary.md#amount): the asset rides along, so two
+balances of different assets cannot be added by the caller that holds them. The
+money type underneath is not public, so what a caller gets is the amount's own
+`Display`, its checked arithmetic, or `minor_units()` (ADR-0029). The asset must
+be registered, since an unregistered one has no precision to report at.
+
 `balance_as_of(account, asset, as_of)` answers the same question at a past instant, by folding only the transfers committed up to `as_of` onto the newest cache point at or before it (ADR-0019). `as_of` is a commit instant in unix milliseconds, not a value date: the cache points a read folds against are watermarked by the commit clock, so an entry backdated with a [value date](transfers.md#booking-date-and-value-date) still lands at the instant it was committed. A past balance cannot come from the postings themselves, because a posting carries no timestamp.
 
 ## Account Types in Practice

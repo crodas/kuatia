@@ -59,8 +59,8 @@ impl BookBuilder {
     }
 
     /// Add an allowed asset.
-    pub fn allow_asset(mut self, asset: AssetId) -> Self {
-        self.book.policy.allowed_assets.push(asset);
+    pub fn allow_asset(mut self, asset: impl Into<AssetId>) -> Self {
+        self.book.policy.allowed_assets.push(asset.into());
         self
     }
 

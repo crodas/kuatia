@@ -64,18 +64,18 @@ use kuatia::prelude::*;
 
 // Authorize the trade. Funds leave A and B and park in the holds.
 let trade = TransferBuilder::new()
-    .pay(a, b, eur, Cent::from(100))
-    .pay(b, a, btc, Cent::from(10))
-    .pay(a, fee, btc, Cent::from(1))
-    .pay(b, fee, eur, Cent::from(1))
-    .build();
+    .pay(a, b, ("100.00", &eur))
+    .pay(b, a, ("10.00000000", &btc))
+    .pay(a, fee, ("1.00000000", &btc))
+    .pay(b, fee, ("1.00", &eur))
+    .build()?;
 let auth = ledger.authorize(trade).await?;
 
 // Confirm one or more legs, built with the same .pay() interface as a transfer
 // (from = funder, to = destination). Deliver 40 EUR of B's hold to B now:
 let some = TransferBuilder::new()
-    .pay(a, b, eur, Cent::from(40))
-    .build();
+    .pay(a, b, ("40.00", &eur))
+    .build()?;
 ledger.confirm(&auth.inflight, some).await?;
 
 // Confirm everything else and close the holds.

@@ -3,7 +3,7 @@
 Reference for the tables `kuatia-storage-sql` creates. This is the composed
 end-state after replaying every migration in
 `crates/kuatia-storage-sql/src/migrations/` (`001_init` through
-`013_value_date`) plus the `_migrations` bookkeeping table created in
+`014_assets`) plus the `_migrations` bookkeeping table created in
 `crates/kuatia-storage-sql/src/migrate.rs`. It is a living reference: update it
 when a migration lands. For *why* the schema looks this way, see the ADRs it
 links to, not this file.
@@ -91,6 +91,11 @@ erDiagram
     books {
         BIGINT id PK
         TEXT name
+        TEXT data
+    }
+    assets {
+        INTEGER id PK
+        TEXT code
         TEXT data
     }
     balance_projection {
@@ -293,6 +298,28 @@ Book definitions (asset/account/flag policy) as JSON. Owned by `book.rs`
 | `data` | `TEXT` | | The `Book` (with its `BookPolicy`) as JSON. |
 
 - **Primary key**: `id`.
+
+### `assets`
+
+The asset registry: what each `AssetId` means and the decimal places its
+amounts are written at. Owned by `asset.rs` (`AssetStore`). A row is inserted
+once and never updated, which is what lets the ledger cache one for the life of
+the process. See [ADR-0028 (an amount carries its asset)](adr/0028-amount-carries-its-asset.md).
+
+| Column | Type | Key | Purpose |
+|---|---|---|---|
+| `id` | `INTEGER` | PK | Asset id, a `u32` supplied by the caller. |
+| `code` | `TEXT` | | Short code (`USD`), duplicated out of `data` to stay readable in a query. |
+| `data` | `TEXT` | | The `Asset` as JSON. |
+
+- **Primary key**: `id`.
+
+A posting read left-joins this table to rebuild the amount it returns, since a
+posting carries an amount and an amount carries its asset. Left-joined
+deliberately and with no foreign key: an inner join would silently drop a
+posting whose asset is absent, where a left join fails the decode and says so.
+The invariant lives at the commit, which resolves every asset a transfer moves
+value in (ADR-0029).
 
 ### `balance_projection`
 

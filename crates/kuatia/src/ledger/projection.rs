@@ -39,7 +39,7 @@ impl<'a> Projection<'a> {
             0,
             0,
             account,
-            asset,
+            self.ledger.asset_by_id(asset).await?,
         )
         .await
     }

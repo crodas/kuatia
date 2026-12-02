@@ -22,3 +22,6 @@ i128 = ["kuatia-money/i128"]
 kuatia-money.workspace = true
 serde.workspace = true
 bitflags.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

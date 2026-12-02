@@ -11,6 +11,7 @@
 //! cargo run -p kuatia --example inflight_hold
 //! ```
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use kuatia::prelude::*;
@@ -25,8 +26,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let merchant = AccountId::new(2);
     let fee = AccountId::new(3);
     let external = AccountId::new(99);
-    let usd = AssetId::new(1);
-    let money = Amount::new(2); // two-decimal money
+
+    let usd = ledger.asset("USD", "$", 2).await?;
 
     ledger
         .create_account(Account::debit_must_not_exceed_credit(customer))
@@ -42,24 +43,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(customer, usd, money.parse("100.00")?, external)?
-                .build(),
+                .deposit(customer, ("100.00", &usd), external)
+                .build()?,
         )
         .await?;
     println!("funded:");
-    print_balances(&ledger, &money, customer, merchant, fee, usd).await?;
+    print_balances(&ledger, customer, merchant, fee, &usd).await?;
 
     // Authorize a $100 order: $90 destined for the merchant, $10 for the fee.
     // The funds leave the customer and park in one holding account per
     // destination. Nothing has reached the merchant or fee account yet.
     let order = TransferBuilder::new()
-        .pay(customer, merchant, usd, money.parse("90.00")?)
-        .pay(customer, fee, usd, money.parse("10.00")?)
-        .build();
+        .pay(customer, merchant, ("90.00", &usd))
+        .pay(customer, fee, ("10.00", &usd))
+        .build()?;
     let auth = ledger.authorize(order).await?;
     println!("\nauthorized (funds now held):");
-    print_balances(&ledger, &money, customer, merchant, fee, usd).await?;
-    print_status(&ledger, &money, &auth.inflight).await?;
+    print_balances(&ledger, customer, merchant, fee, &usd).await?;
+    print_status(&ledger, &auth.inflight).await?;
 
     // Time passes before the first shipment.
     sleep(Duration::from_millis(300)).await;
@@ -70,10 +71,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .confirm(
             &auth.inflight,
-            confirm_one(customer, merchant, usd, money.parse("40.00")?),
+            confirm_one(customer, merchant, ("40.00", &usd))?,
         )
         .await?;
-    print_status(&ledger, &money, &auth.inflight).await?;
+    print_status(&ledger, &auth.inflight).await?;
 
     // More time passes before the second shipment.
     sleep(Duration::from_millis(300)).await;
@@ -86,12 +87,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .confirm(
             &auth.inflight,
             TransferBuilder::new()
-                .pay(customer, merchant, usd, money.parse("20.00")?)
-                .pay(customer, fee, usd, money.parse("10.00")?)
-                .build(),
+                .pay(customer, merchant, ("20.00", &usd))
+                .pay(customer, fee, ("10.00", &usd))
+                .build()?,
         )
         .await?;
-    print_status(&ledger, &money, &auth.inflight).await?;
+    print_status(&ledger, &auth.inflight).await?;
 
     // The order is finalized before everything was captured.
     sleep(Duration::from_millis(300)).await;
@@ -100,41 +101,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // customer. Already-captured amounts are untouched.
     println!("\nvoid: release the uncaptured remainder back to the customer");
     ledger.void(&auth.inflight).await?;
-    print_status(&ledger, &money, &auth.inflight).await?;
+    print_status(&ledger, &auth.inflight).await?;
 
     // Final tally: merchant captured $60, fee $10, customer got the $30 back.
     println!("\nfinal balances:");
-    print_balances(&ledger, &money, customer, merchant, fee, usd).await?;
+    print_balances(&ledger, customer, merchant, fee, &usd).await?;
 
     Ok(())
 }
 
 /// A one-leg confirm set, built with the same `.pay()` shape as a transfer:
 /// `from` is the leg's funder, `to` its destination.
-fn confirm_one(from: AccountId, to: AccountId, asset: AssetId, amount: Cent) -> Transfer {
-    TransferBuilder::new().pay(from, to, asset, amount).build()
+fn confirm_one(
+    from: AccountId,
+    to: AccountId,
+    amount: (&str, &Arc<Asset>),
+) -> Result<Transfer, AmountError> {
+    TransferBuilder::new().pay(from, to, amount).build()
 }
 
 async fn print_balances(
     ledger: &Ledger,
-    money: &Amount,
     customer: AccountId,
     merchant: AccountId,
     fee: AccountId,
-    usd: AssetId,
+    usd: &Asset,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  customer: {}   merchant: {}   fee: {}",
-        money.format(ledger.balance(&customer, &usd).await?),
-        money.format(ledger.balance(&merchant, &usd).await?),
-        money.format(ledger.balance(&fee, &usd).await?),
+        ledger.balance(&customer, usd).await?,
+        ledger.balance(&merchant, usd).await?,
+        ledger.balance(&fee, usd).await?,
     );
     Ok(())
 }
 
 async fn print_status(
     ledger: &Ledger,
-    money: &Amount,
     inflight: &TransferId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let status = ledger.inflight_status(inflight).await?;
@@ -142,11 +145,7 @@ async fn print_status(
     for leg in &status.legs {
         println!(
             "    -> {:?}: authorized {}, confirmed {}, voided {}, held {}",
-            leg.destination,
-            money.format(leg.authorized),
-            money.format(leg.confirmed),
-            money.format(leg.voided),
-            money.format(leg.held),
+            leg.destination, leg.authorized, leg.confirmed, leg.voided, leg.held,
         );
     }
     Ok(())

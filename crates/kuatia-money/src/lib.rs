@@ -240,6 +240,13 @@ impl Cent {
         Ok(sum)
     }
 
+    /// The value as a plain integer in minor units. The widest backing is 128
+    /// bits, so this is lossless whichever one is compiled in, and it is how a
+    /// caller that may not name [`Cent`] still reads the number.
+    pub fn minor_units(self) -> i128 {
+        self.0.to_i128()
+    }
+
     /// The canonical 16-byte big-endian encoding (sign-extended), used for
     /// content-addressed hashing. The width is fixed regardless of the backing,
     /// so the same amount hashes identically under any backing.
@@ -311,6 +318,17 @@ impl From<i8> for Cent {
     }
 }
 
+/// Fallible because the default `i64` backing holds only part of the `i128`
+/// range, and a value that does not fit is a different amount rather than a
+/// roundable one.
+impl TryFrom<i128> for Cent {
+    type Error = OverflowError;
+
+    fn try_from(v: i128) -> Result<Self, Self::Error> {
+        Backing::try_from_i128(v).map(Cent).ok_or(OverflowError)
+    }
+}
+
 impl fmt::Debug for Cent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Cent({})", self.0)
@@ -351,19 +369,20 @@ impl<'de> Deserialize<'de> for Cent {
 }
 
 // ---------------------------------------------------------------------------
-// Amount — human-friendly parser/formatter (not stored)
+// Scale: human-friendly parser/formatter (not stored)
 // ---------------------------------------------------------------------------
 
-/// Parses and formats human-readable amounts with a fixed number of decimal
-/// places. NOT stored anywhere — used only to convert between strings and
-/// [`Cent`] values.
-pub struct Amount {
+/// A fixed number of decimal places, for converting between a decimal string a
+/// person would write and the [`Cent`] the ledger stores. Never persisted:
+/// scale is a presentation concern and lives neither on the value nor on the
+/// asset (ADR-0009).
+pub struct Scale {
     decimals: u8,
 }
 
 /// Error returned when parsing an amount string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseAmountError {
+pub enum ParseDecimalError {
     /// The input string is not a valid number.
     InvalidFormat(String),
     /// Too many decimal places for the configured precision.
@@ -375,7 +394,7 @@ pub enum ParseAmountError {
     },
 }
 
-impl fmt::Display for ParseAmountError {
+impl fmt::Display for ParseDecimalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidFormat(s) => write!(f, "invalid amount format: {s}"),
@@ -386,22 +405,28 @@ impl fmt::Display for ParseAmountError {
     }
 }
 
-impl Error for ParseAmountError {}
+impl Error for ParseDecimalError {}
 
-impl Amount {
-    /// Create an `Amount` formatter with the given number of decimal places.
+impl Scale {
+    /// Create a scale with the given number of decimal places.
     pub fn new(decimals: u8) -> Self {
         Self { decimals }
     }
 
     /// Parses a decimal string into a [`Cent`] value.
-    pub fn parse(&self, s: &str) -> Result<Cent, ParseAmountError> {
+    pub fn parse(&self, s: &str) -> Result<Cent, ParseDecimalError> {
         let s = s.trim();
         let (negative, s) = if let Some(rest) = s.strip_prefix('-') {
             (true, rest)
         } else {
-            (false, s)
+            (false, s.strip_prefix('+').unwrap_or(s))
         };
+        // One sign only. The integer parser below accepts a sign of its own, so
+        // without this `--5` would strip one, parse `-5`, then negate it back to
+        // a positive five: a malformed amount entering as a real one.
+        if !s.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+            return Err(ParseDecimalError::InvalidFormat(s.to_string()));
+        }
 
         let (whole_str, frac_str) = if let Some((w, f)) = s.split_once('.') {
             (w, f)
@@ -410,25 +435,25 @@ impl Amount {
         };
 
         if whole_str.is_empty() && frac_str.is_empty() {
-            return Err(ParseAmountError::InvalidFormat(s.to_string()));
+            return Err(ParseDecimalError::InvalidFormat(s.to_string()));
         }
 
         let whole: Backing = if whole_str.is_empty() {
             Backing::ZERO
         } else {
             Backing::parse_str(whole_str)
-                .ok_or_else(|| ParseAmountError::InvalidFormat(s.to_string()))?
+                .ok_or_else(|| ParseDecimalError::InvalidFormat(s.to_string()))?
         };
 
         if frac_str.len() > self.decimals as usize {
-            return Err(ParseAmountError::TooManyDecimals {
+            return Err(ParseDecimalError::TooManyDecimals {
                 max: self.decimals,
                 found: frac_str.len(),
             });
         }
 
         if !frac_str.is_empty() && !frac_str.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ParseAmountError::InvalidFormat(s.to_string()));
+            return Err(ParseDecimalError::InvalidFormat(s.to_string()));
         }
 
         let frac: Backing = if frac_str.is_empty() {
@@ -436,20 +461,20 @@ impl Amount {
         } else {
             let padded = format!("{:0<width$}", frac_str, width = self.decimals as usize);
             Backing::parse_str(&padded)
-                .ok_or_else(|| ParseAmountError::InvalidFormat(s.to_string()))?
+                .ok_or_else(|| ParseDecimalError::InvalidFormat(s.to_string()))?
         };
 
         let multiplier = Backing::ten_pow(self.decimals as u32)
-            .ok_or_else(|| ParseAmountError::InvalidFormat(s.to_string()))?;
+            .ok_or_else(|| ParseDecimalError::InvalidFormat(s.to_string()))?;
         let value = whole
             .checked_mul(multiplier)
             .and_then(|v| v.checked_add(frac))
-            .ok_or_else(|| ParseAmountError::InvalidFormat(s.to_string()))?;
+            .ok_or_else(|| ParseDecimalError::InvalidFormat(s.to_string()))?;
 
         let value = if negative {
             value
                 .checked_neg()
-                .ok_or_else(|| ParseAmountError::InvalidFormat(s.to_string()))?
+                .ok_or_else(|| ParseDecimalError::InvalidFormat(s.to_string()))?
         } else {
             value
         };
@@ -488,6 +513,15 @@ mod tests {
         let min = Cent::from_str(&Backing::MIN.to_string()).unwrap();
         assert_eq!(min.checked_neg(), Err(OverflowError));
         assert_eq!(Cent::from(2).checked_sub(Cent::from(5)), Ok(Cent::from(-3)));
+    }
+
+    #[test]
+    fn try_from_i128_is_range_checked() {
+        assert_eq!(Cent::try_from(650i128), Ok(Cent::from(650)));
+        assert_eq!(Cent::try_from(-650i128), Ok(Cent::from(-650)));
+        if let Some(beyond) = Backing::MAX.to_i128().checked_add(1) {
+            assert_eq!(Cent::try_from(beyond), Err(OverflowError));
+        }
     }
 
     #[test]
@@ -534,14 +568,29 @@ mod tests {
         }
     }
 
+    /// A second sign is a malformed amount, not a double negative. Before this
+    /// was checked, `--5` parsed as a positive five.
     #[test]
-    fn amount_parse_format_round_trip() {
-        let amt = Amount::new(2);
+    fn a_second_sign_is_refused() {
+        let scale = Scale::new(2);
+        for input in ["--5", "-+5", "--5.00", "+-5", "- 5"] {
+            assert!(
+                scale.parse(input).is_err(),
+                "{input:?} should not parse as an amount"
+            );
+        }
+        assert_eq!(scale.parse("-5"), Ok(Cent::from(-500)));
+        assert_eq!(scale.parse("+5"), Ok(Cent::from(500)));
+    }
+
+    #[test]
+    fn scale_parse_format_round_trip() {
+        let amt = Scale::new(2);
         assert_eq!(amt.parse("12.34").unwrap(), Cent::from(1234));
         assert_eq!(amt.parse("-0.05").unwrap(), Cent::from(-5));
         assert_eq!(amt.format(Cent::from(1234)), "12.34");
         assert_eq!(amt.format(Cent::from(-5)), "-0.05");
-        assert_eq!(Amount::new(0).format(Cent::from(700)), "700");
+        assert_eq!(Scale::new(0).format(Cent::from(700)), "700");
     }
 
     #[test]

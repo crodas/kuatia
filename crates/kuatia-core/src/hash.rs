@@ -72,11 +72,24 @@ mod tests {
         EnvelopeBuilder::new()
             .creates(vec![NewPosting {
                 owner: AccountId::new(1),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: Amount::from((
+                    100,
+                    std::sync::Arc::new(Asset::new(AssetId::new(1), "USD", "$", 2)),
+                )),
                 payer: None,
             }])
             .build()
+    }
+
+    /// A frozen vector, so a change to how an envelope is built or stored shows
+    /// up here rather than silently re-identifying every transfer in a database.
+    /// Only a deliberate `CANONICAL_VERSION` bump may move it.
+    #[test]
+    fn content_hash_matches_its_golden_vector() {
+        assert_eq!(
+            format!("{:?}", envelope_id(&sample_envelope())),
+            "TransferId(b0f1199b6039ce9d114ee5e9335508a85b16f60d51a3a9f0567e0d978b0655df)"
+        );
     }
 
     #[test]
@@ -91,7 +104,8 @@ mod tests {
     fn different_envelopes_different_hashes() {
         let t1 = sample_envelope();
         let mut t2 = sample_envelope();
-        t2.creates[0].value = Cent::from(200);
+        t2.creates[0].amount =
+            Amount::from((200, std::sync::Arc::clone(t2.creates[0].amount.asset())));
         assert_ne!(envelope_id(&t1), envelope_id(&t2));
     }
 

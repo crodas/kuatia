@@ -1,7 +1,8 @@
 //! Shared data layer. Reads the ledger and builds the DTOs consumed by both the
 //! JSON API ([`crate::api`]) and the server-rendered HTML views ([`crate::ui`]).
-//! Everything here is read-only. Monetary values stay as raw [`Cent`] (minor
-//! units); presentation formats them.
+//! Everything here is read-only. A monetary value stays an [`Amount`], which
+//! carries the asset it is in, so the presentation layer formats it at that
+//! asset's own scale rather than pairing it with a lookup of its own.
 
 use std::cmp::Reverse;
 use std::fmt;
@@ -14,32 +15,25 @@ use axum::{
 };
 use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
-use kuatia_core::{Account, AccountId, AssetId, Cent, PostingId, PostingState};
+use kuatia_core::{Account, AccountId, Amount, Asset, PostingId, PostingState};
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{TransferQuery, TransferRecord};
 use serde::Serialize;
 use tera::Tera;
 
-use crate::assets::AssetMeta;
 use crate::seed::{EXTERNAL, account_label};
 
 /// Shared handler state.
 #[derive(Clone)]
 pub struct AppState {
     pub ledger: Arc<Ledger>,
-    pub assets: Arc<Vec<AssetMeta>>,
+    pub assets: Arc<Vec<Asset>>,
     pub tera: Arc<Tera>,
 }
 
 // ---------------------------------------------------------------------------
 // DTOs
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-pub struct BalanceDto {
-    pub asset: AssetId,
-    pub value: Cent,
-}
 
 #[derive(Serialize)]
 pub struct AccountDto {
@@ -55,15 +49,14 @@ pub struct AccountDto {
     pub debit_must_not_exceed_credit: bool,
     pub frozen: bool,
     pub closed: bool,
-    pub balances: Vec<BalanceDto>,
+    pub balances: Vec<Amount>,
 }
 
 #[derive(Serialize)]
 pub struct PostingDto {
     pub id: String,
     pub owner: AccountId,
-    pub asset: AssetId,
-    pub value: Cent,
+    pub amount: Amount,
     pub status: String,
 }
 
@@ -71,8 +64,7 @@ pub struct PostingDto {
 pub struct TransferLegDto {
     pub owner: AccountId,
     pub label: Option<&'static str>,
-    pub asset: AssetId,
-    pub value: Cent,
+    pub amount: Amount,
     pub payer: Option<AccountId>,
     pub payer_label: Option<&'static str>,
 }
@@ -95,17 +87,11 @@ pub struct EventDto {
 }
 
 #[derive(Serialize)]
-pub struct IssuedDto {
-    pub asset: AssetId,
-    pub issued: Cent,
-}
-
-#[derive(Serialize)]
 pub struct OverviewDto {
     pub accounts: usize,
     pub transfers: u64,
     pub assets: usize,
-    pub issued: Vec<IssuedDto>,
+    pub issued: Vec<Amount>,
 }
 
 #[derive(Serialize)]
@@ -134,13 +120,10 @@ fn posting_id(id: &PostingId) -> String {
 async fn account_dto(state: &AppState, account: &Account) -> Result<AccountDto, ApiError> {
     let mut balances = Vec::new();
     for asset in state.assets.iter() {
-        let value = state.ledger.balance(&account.id, &asset.id).await?;
-        // Emit only non-zero balances; a zero renders as the string "0".
-        if value.to_string() != "0" {
-            balances.push(BalanceDto {
-                asset: asset.id,
-                value,
-            });
+        let balance = state.ledger.balance(&account.id, asset.id).await?;
+        // Emit only the assets this account actually holds.
+        if !balance.is_zero() {
+            balances.push(balance);
         }
     }
     Ok(AccountDto {
@@ -164,8 +147,7 @@ fn transfer_dto(record: &TransferRecord) -> TransferDto {
         .map(|p| TransferLegDto {
             owner: p.owner,
             label: account_label(p.owner),
-            asset: p.asset,
-            value: p.value,
+            amount: p.amount.clone(),
             payer: p.payer,
             payer_label: p.payer.and_then(account_label),
         })
@@ -222,15 +204,12 @@ pub async fn overview(state: &AppState) -> Result<OverviewDto, ApiError> {
     // mirrors everything in circulation.
     let mut issued = Vec::new();
     for asset in state.assets.iter() {
-        let external = state.ledger.balance(&EXTERNAL, &asset.id).await?;
+        let external = state.ledger.balance(&EXTERNAL, asset).await?;
         let issued_value = external
             .checked_neg()
             .map_err(|_| ApiError::internal("overflow"))?;
-        if issued_value.to_string() != "0" {
-            issued.push(IssuedDto {
-                asset: asset.id,
-                issued: issued_value,
-            });
+        if !issued_value.is_zero() {
+            issued.push(issued_value);
         }
     }
 
@@ -275,12 +254,11 @@ pub async fn account_detail(state: &AppState, id: AccountId) -> Result<AccountDe
         .map(|(p, state)| PostingDto {
             id: posting_id(&p.id),
             owner: p.owner,
-            asset: p.asset,
-            value: p.value,
+            amount: p.amount.clone(),
             status: posting_state_label(state).to_string(),
         })
         .collect();
-    postings.sort_by_key(|p| Reverse(p.value));
+    postings.sort_by_key(|p| Reverse(p.amount.minor_units()));
 
     let transfers = state
         .ledger

@@ -36,8 +36,8 @@ accounting grain is identical: one committed transfer is one journal entry.
 
 ## A journal entry: one balanced event
 
-A `Transfer` is a `Vec<Movement>` committed atomically. Each `Movement` is
-`{ from, to, asset, amount }`. On commit, `resolve()` turns the movements into
+A `Transfer` is a `Vec<Movement>` committed atomically. Each `Movement` carries
+an amount from one account to another. On commit, `resolve()` turns the movements into
 an `Envelope` of concrete postings to consume and create, and validation
 enforces per-asset conservation before anything is written. The whole entry
 commits or none of it does.
@@ -46,8 +46,8 @@ A minimal two-account entry:
 
 ```rust
 let transfer = TransferBuilder::new()
-    .pay(alice, bob, usd, Cent::from(50))
-    .build();
+    .pay(alice, bob, ("50.00", &usd))
+    .build()?;
 ```
 
 This is one journal entry: 50 USD leaves Alice, 50 USD arrives at Bob, and the
@@ -73,9 +73,9 @@ The equivalent business effects as one Kuatia transfer:
 ```rust
 let transfer = TransferBuilder::new()
     .book(sales_book)
-    .pay(customer, revenue, usd, Cent::from(100))
-    .pay(customer, tax_payable, usd, Cent::from(15))
-    .build();
+    .pay(customer, revenue, ("100.00", &usd))
+    .pay(customer, tax_payable, ("15.00", &usd))
+    .build()?;
 // One Transfer -> one Envelope -> one TransferRecord in the transfer log.
 ```
 

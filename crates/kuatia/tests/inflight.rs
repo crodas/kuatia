@@ -18,6 +18,16 @@ use std::sync::Arc;
 
 use kuatia::prelude::*;
 
+/// An amount of `asset` in minor units. An amount compares by asset id, and the
+/// tests register these same ids, so building the row here is equivalent to
+/// reading it back from the registry.
+fn money<V>(asset: AssetId, value: V) -> Amount
+where
+    Amount: From<(V, Arc<Asset>)>,
+{
+    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+}
+
 fn eur() -> AssetId {
     AssetId::new(1)
 }
@@ -49,9 +59,9 @@ fn make_account(id: i64, flags: AccountFlags) -> Account {
 
 async fn deposit(ledger: &Arc<Ledger>, to: AccountId, asset: AssetId, amount: i64) {
     let t = TransferBuilder::new()
-        .deposit(to, asset, Cent::from(amount), ext())
-        .unwrap()
-        .build();
+        .deposit(to, money(asset, amount), ext())
+        .build()
+        .unwrap();
     ledger.commit(t).await.unwrap();
 }
 
@@ -71,6 +81,12 @@ async fn setup() -> Arc<Ledger> {
         .create_account(make_account(99, AccountFlags::empty()))
         .await
         .unwrap();
+    for asset in [
+        Asset::new(eur(), "EUR", "\u{20ac}", 2),
+        Asset::new(btc(), "BTC", "\u{20bf}", 8),
+    ] {
+        ledger.create_asset(asset).await.unwrap();
+    }
     deposit(&ledger, a(), eur(), 100).await;
     deposit(&ledger, a(), btc(), 1).await;
     deposit(&ledger, b(), btc(), 10).await;
@@ -80,23 +96,29 @@ async fn setup() -> Arc<Ledger> {
 
 fn trade() -> Transfer {
     TransferBuilder::new()
-        .pay(a(), b(), eur(), Cent::from(100))
-        .pay(b(), a(), btc(), Cent::from(10))
-        .pay(a(), fee(), btc(), Cent::from(1))
-        .pay(b(), fee(), eur(), Cent::from(1))
+        .pay(a(), b(), money(eur(), 100))
+        .pay(b(), a(), money(btc(), 10))
+        .pay(a(), fee(), money(btc(), 1))
+        .pay(b(), fee(), money(eur(), 1))
         .build()
+        .unwrap()
 }
 
-async fn bal(ledger: &Arc<Ledger>, account: AccountId, asset: AssetId) -> Cent {
-    ledger.balance(&account, &asset).await.unwrap()
+async fn bal(ledger: &Arc<Ledger>, account: AccountId, asset: AssetId) -> i128 {
+    ledger
+        .balance(&account, &asset)
+        .await
+        .unwrap()
+        .minor_units()
 }
 
 /// A one-movement confirm set, built with the same `.pay()` interface as a
 /// transfer: `from` is the leg's funder, `to` its destination.
 fn confirm_one(from: AccountId, to: AccountId, asset: AssetId, amount: i64) -> Transfer {
     TransferBuilder::new()
-        .pay(from, to, asset, Cent::from(amount))
+        .pay(from, to, money(asset, amount))
         .build()
+        .unwrap()
 }
 
 /// After authorize, funds leave the payers and sit in the holds; the payers'
@@ -107,21 +129,29 @@ async fn authorize_parks_funds_in_holds() {
     let auth = ledger.authorize(trade()).await.unwrap();
 
     // Payers emptied.
-    assert_eq!(bal(&ledger, a(), eur()).await, Cent::ZERO);
-    assert_eq!(bal(&ledger, a(), btc()).await, Cent::ZERO);
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::ZERO);
-    assert_eq!(bal(&ledger, b(), btc()).await, Cent::ZERO);
+    assert_eq!(bal(&ledger, a(), eur()).await, 0);
+    assert_eq!(bal(&ledger, a(), btc()).await, 0);
+    assert_eq!(bal(&ledger, b(), eur()).await, 0);
+    assert_eq!(bal(&ledger, b(), btc()).await, 0);
 
     // Destinations untouched.
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::ZERO);
-    assert_eq!(bal(&ledger, fee(), eur()).await, Cent::ZERO);
+    assert_eq!(bal(&ledger, b(), eur()).await, 0);
+    assert_eq!(bal(&ledger, fee(), eur()).await, 0);
 
     // Three holds are open, and status reports everything Held.
     assert_eq!(ledger.list_open_inflights().await.unwrap().len(), 3);
     let status = ledger.inflight_status(&auth.inflight).await.unwrap();
     assert_eq!(status.state, InflightState::Held);
-    let total_held: Cent = Cent::checked_sum(status.legs.iter().map(|l| l.held)).unwrap();
-    let total_auth: Cent = Cent::checked_sum(status.legs.iter().map(|l| l.authorized)).unwrap();
+    let total_held = status
+        .legs
+        .iter()
+        .map(|l| l.held.minor_units())
+        .sum::<i128>();
+    let total_auth = status
+        .legs
+        .iter()
+        .map(|l| l.authorized.minor_units())
+        .sum::<i128>();
     assert_eq!(total_held, total_auth);
 }
 
@@ -134,10 +164,10 @@ async fn confirm_all_settles_to_destinations() {
 
     ledger.confirm_all(&auth.inflight).await.unwrap();
 
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(100));
-    assert_eq!(bal(&ledger, a(), btc()).await, Cent::from(10));
-    assert_eq!(bal(&ledger, fee(), eur()).await, Cent::from(1));
-    assert_eq!(bal(&ledger, fee(), btc()).await, Cent::from(1));
+    assert_eq!(bal(&ledger, b(), eur()).await, 100);
+    assert_eq!(bal(&ledger, a(), btc()).await, 10);
+    assert_eq!(bal(&ledger, fee(), eur()).await, 1);
+    assert_eq!(bal(&ledger, fee(), btc()).await, 1);
 
     // Holds drained and closed.
     assert!(ledger.list_open_inflights().await.unwrap().is_empty());
@@ -155,12 +185,12 @@ async fn void_returns_funds_to_funders() {
     ledger.void(&auth.inflight).await.unwrap();
 
     // Everyone is back where they started.
-    assert_eq!(bal(&ledger, a(), eur()).await, Cent::from(100));
-    assert_eq!(bal(&ledger, a(), btc()).await, Cent::from(1));
-    assert_eq!(bal(&ledger, b(), btc()).await, Cent::from(10));
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(1));
-    assert_eq!(bal(&ledger, fee(), eur()).await, Cent::ZERO);
-    assert_eq!(bal(&ledger, fee(), btc()).await, Cent::ZERO);
+    assert_eq!(bal(&ledger, a(), eur()).await, 100);
+    assert_eq!(bal(&ledger, a(), btc()).await, 1);
+    assert_eq!(bal(&ledger, b(), btc()).await, 10);
+    assert_eq!(bal(&ledger, b(), eur()).await, 1);
+    assert_eq!(bal(&ledger, fee(), eur()).await, 0);
+    assert_eq!(bal(&ledger, fee(), btc()).await, 0);
 
     assert!(ledger.list_open_inflights().await.unwrap().is_empty());
     let status = ledger.inflight_status(&auth.inflight).await.unwrap();
@@ -178,18 +208,18 @@ async fn partial_confirm_then_confirm_remainder() {
         .confirm(&auth.inflight, confirm_one(a(), b(), eur(), 40))
         .await
         .unwrap();
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(40));
+    assert_eq!(bal(&ledger, b(), eur()).await, 40);
 
     // The B/EUR leg is partially confirmed.
     let status = ledger.inflight_status(&auth.inflight).await.unwrap();
     let leg = status
         .legs
         .iter()
-        .find(|l| l.destination.id == b().id && l.asset == eur())
+        .find(|l| l.destination.id == b().id && l.held.asset_id() == eur())
         .unwrap();
-    assert_eq!(leg.authorized, Cent::from(100));
-    assert_eq!(leg.confirmed, Cent::from(40));
-    assert_eq!(leg.held, Cent::from(60));
+    assert_eq!(leg.authorized.minor_units(), 100);
+    assert_eq!(leg.confirmed.minor_units(), 40);
+    assert_eq!(leg.held.minor_units(), 60);
     assert_eq!(status.state, InflightState::PartiallyConfirmed);
 
     // Confirm the rest.
@@ -197,7 +227,7 @@ async fn partial_confirm_then_confirm_remainder() {
         .confirm(&auth.inflight, confirm_one(a(), b(), eur(), 60))
         .await
         .unwrap();
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(100));
+    assert_eq!(bal(&ledger, b(), eur()).await, 100);
     // The B hold is now closed (its only asset drained).
     assert!(
         !ledger
@@ -224,18 +254,18 @@ async fn partial_confirm_then_void_remainder() {
     // B kept the confirmed 40 EUR from its own hold, and got its 1 EUR fee
     // contribution back from the (now voided) fee hold: 41 total. A got the
     // remaining 60 EUR of B's hold back.
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(41));
-    assert_eq!(bal(&ledger, a(), eur()).await, Cent::from(60));
+    assert_eq!(bal(&ledger, b(), eur()).await, 41);
+    assert_eq!(bal(&ledger, a(), eur()).await, 60);
 
     let status = ledger.inflight_status(&auth.inflight).await.unwrap();
     let leg = status
         .legs
         .iter()
-        .find(|l| l.destination.id == b().id && l.asset == eur())
+        .find(|l| l.destination.id == b().id && l.held.asset_id() == eur())
         .unwrap();
-    assert_eq!(leg.confirmed, Cent::from(40));
-    assert_eq!(leg.voided, Cent::from(60));
-    assert_eq!(leg.held, Cent::ZERO);
+    assert_eq!(leg.confirmed.minor_units(), 40);
+    assert_eq!(leg.voided.minor_units(), 60);
+    assert_eq!(leg.held.minor_units(), 0);
     assert_eq!(status.state, InflightState::Mixed);
 }
 
@@ -252,7 +282,7 @@ async fn over_confirm_is_rejected() {
         .unwrap_err();
     assert!(matches!(err, LedgerError::Selection(_)));
     // Nothing moved.
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::ZERO);
+    assert_eq!(bal(&ledger, b(), eur()).await, 0);
 }
 
 /// A single confirm call settles several legs at once, built with the same
@@ -264,17 +294,18 @@ async fn batch_confirm_multiple_legs() {
 
     // Confirm B's EUR leg and A's BTC leg in one call.
     let confirms = TransferBuilder::new()
-        .pay(a(), b(), eur(), Cent::from(100))
-        .pay(b(), a(), btc(), Cent::from(10))
-        .build();
+        .pay(a(), b(), money(eur(), 100))
+        .pay(b(), a(), money(btc(), 10))
+        .build()
+        .unwrap();
     let receipts = ledger.confirm(&auth.inflight, confirms).await.unwrap();
     assert_eq!(receipts.len(), 2);
 
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(100));
-    assert_eq!(bal(&ledger, a(), btc()).await, Cent::from(10));
+    assert_eq!(bal(&ledger, b(), eur()).await, 100);
+    assert_eq!(bal(&ledger, a(), btc()).await, 10);
     // The fee hold is untouched, so it is still open.
-    assert_eq!(bal(&ledger, fee(), eur()).await, Cent::ZERO);
-    assert_eq!(bal(&ledger, fee(), btc()).await, Cent::ZERO);
+    assert_eq!(bal(&ledger, fee(), eur()).await, 0);
+    assert_eq!(bal(&ledger, fee(), btc()).await, 0);
     assert_eq!(ledger.list_open_inflights().await.unwrap().len(), 1);
 
     let status = ledger.inflight_status(&auth.inflight).await.unwrap();
@@ -311,8 +342,9 @@ async fn concurrent_inflights_per_account() {
     // inflight under a different subaccount.
     deposit(&ledger, a(), eur(), 10).await;
     let other = TransferBuilder::new()
-        .pay(a(), b(), eur(), Cent::from(10))
-        .build();
+        .pay(a(), b(), money(eur(), 10))
+        .build()
+        .unwrap();
     let auth2 = ledger.authorize(other).await.unwrap();
     assert_ne!(auth.inflight, auth2.inflight);
 
@@ -337,12 +369,13 @@ async fn reauthorize_after_settlement() {
 
     // B now holds 100 EUR; authorize a new hold of 30 of it to fee.
     let again = TransferBuilder::new()
-        .pay(b(), fee(), eur(), Cent::from(30))
-        .build();
+        .pay(b(), fee(), money(eur(), 30))
+        .build()
+        .unwrap();
     let auth2 = ledger.authorize(again).await.unwrap();
-    assert_eq!(bal(&ledger, b(), eur()).await, Cent::from(70));
+    assert_eq!(bal(&ledger, b(), eur()).await, 70);
     ledger.confirm_all(&auth2.inflight).await.unwrap();
-    assert_eq!(bal(&ledger, fee(), eur()).await, Cent::from(31));
+    assert_eq!(bal(&ledger, fee(), eur()).await, 31);
 }
 
 /// Operating on a non-inflight or unknown transfer id is a clean error.
@@ -366,9 +399,9 @@ async fn balances_are_segregated_by_subaccount() {
     // B's EUR across subaccounts: the main (0, now empty) and its inflight hold.
     let all = ledger.balances(&b(), &eur(), None).await.unwrap();
     let main = all.iter().find(|e| e.account.sub == 0).unwrap();
-    assert_eq!(main.value, Cent::ZERO); // B's own 1 EUR went into the fee hold
+    assert_eq!(main.amount.minor_units(), 0); // B's own 1 EUR went into the fee hold
     let hold = all.iter().find(|e| e.account.sub != 0).unwrap();
-    assert_eq!(hold.value, Cent::from(100)); // A's 100 EUR parked for B
+    assert_eq!(hold.amount.minor_units(), 100); // A's 100 EUR parked for B
     assert_eq!(all.len(), 2);
 
     // Filtering to the main subaccount returns only it (still segregated form).

@@ -25,6 +25,18 @@ use sqlx::{Any, Pool, Row};
 
 static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// An amount of `asset` in minor units. These tests assert on ids and values,
+/// and an amount compares by asset id, so the metadata here is filler.
+fn money<V>(asset: AssetId, value: V) -> Amount
+where
+    Amount: From<(V, std::sync::Arc<Asset>)>,
+{
+    Amount::from((
+        value,
+        std::sync::Arc::new(Asset::new(asset, "TEST", "$", 2)),
+    ))
+}
+
 async fn new_store() -> SqlStore {
     new_store_with_pool().await.0
 }
@@ -74,19 +86,19 @@ async fn amount_columns_are_numeric() {
             index: 0,
         },
         AccountId::new(1),
-        AssetId::new(1),
-        Cent::from(-4321),
+        money(AssetId::new(1), -4321),
     );
     seed_live(&store, 0x3f, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
-    assert_eq!(got[0].value, Cent::from(-4321));
+    assert_eq!(got[0].amount.minor_units(), -4321);
     assert_eq!(
         store
             .live_balance(&AccountId::new(1), &AssetId::new(1))
             .await
-            .unwrap(),
-        Cent::from(-4321)
+            .unwrap()
+            .minor_units(),
+        -4321
     );
 
     for (table, column) in [

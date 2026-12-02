@@ -11,6 +11,8 @@ use std::error::Error;
 use std::fmt;
 
 use crate::hash::{account_hash, envelope_id};
+use kuatia_types::internals;
+use kuatia_types::internals::{Cent, OverflowError};
 use kuatia_types::*;
 
 // ---------------------------------------------------------------------------
@@ -81,16 +83,42 @@ struct PostingKeys {
     balances: Vec<(AccountId, AssetId)>,
 }
 
+/// Add `amount` to its asset's bucket, starting the bucket at zero of that
+/// asset. The add refuses a mismatch, so the bucket cannot end up holding a
+/// sum of two assets even if the key were wrong.
+fn fold_by_asset(
+    buckets: &mut HashMap<AssetId, Amount>,
+    amount: &Amount,
+) -> Result<(), AmountError> {
+    let asset = amount.asset_id();
+    let running = match buckets.remove(&asset) {
+        Some(sum) => sum.checked_add(amount)?,
+        None => amount.clone(),
+    };
+    buckets.insert(asset, running);
+    Ok(())
+}
+
+/// The bucket's sum, or nothing of that asset when the side is empty. Compared
+/// by value, since the two sides are the same asset by construction and a
+/// missing side has no asset handle to build a zero from.
+fn sum_of(buckets: &HashMap<AssetId, Amount>, asset: &AssetId) -> Cent {
+    buckets
+        .get(asset)
+        .map(internals::cent)
+        .unwrap_or(Cent::ZERO)
+}
+
 fn posting_keys(envelope: &Envelope, consumed_postings: &[Posting]) -> PostingKeys {
     let mut owners: Vec<AccountId> = Vec::new();
     let mut balances: Vec<(AccountId, AssetId)> = Vec::new();
     for np in envelope.creates() {
         owners.push(np.owner);
-        balances.push((np.owner, np.asset));
+        balances.push((np.owner, np.asset()));
     }
     for p in consumed_postings {
         owners.push(p.owner);
-        balances.push((p.owner, p.asset));
+        balances.push((p.owner, p.asset()));
     }
     owners.sort();
     owners.dedup();
@@ -210,6 +238,9 @@ pub enum ValidationError {
     },
     /// An arithmetic operation overflowed.
     Overflow,
+    /// Two amounts of different assets were combined while folding a side of
+    /// the conservation check, which means a bucket key lost its asset.
+    Amount(AmountError),
 }
 
 impl fmt::Display for ValidationError {
@@ -278,6 +309,7 @@ impl fmt::Display for ValidationError {
                 write!(f, "account {account:?} not allowed by book {book:?}")
             }
             Self::Overflow => write!(f, "monetary amount overflow"),
+            Self::Amount(e) => write!(f, "amount: {e}"),
         }
     }
 }
@@ -287,6 +319,15 @@ impl Error for ValidationError {}
 impl From<OverflowError> for ValidationError {
     fn from(_: OverflowError) -> Self {
         Self::Overflow
+    }
+}
+
+impl From<AmountError> for ValidationError {
+    fn from(e: AmountError) -> Self {
+        match e {
+            AmountError::Overflow => Self::Overflow,
+            other => Self::Amount(other),
+        }
     }
 }
 
@@ -377,10 +418,10 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
         if !policy.allowed_assets.is_empty() {
             let mut referenced_assets: HashSet<AssetId> = HashSet::new();
             for pid in envelope.consumes() {
-                referenced_assets.insert(consumed_by_id[pid].asset);
+                referenced_assets.insert(consumed_by_id[pid].asset());
             }
             for np in envelope.creates() {
-                referenced_assets.insert(np.asset);
+                referenced_assets.insert(np.asset());
             }
             for asset in &referenced_assets {
                 if !policy.allowed_assets.contains(asset) {
@@ -413,17 +454,19 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     }
 
     // 6. Per-asset conservation: Σ consumed == Σ created
-    let mut consumed_by_asset: HashMap<AssetId, Cent> = HashMap::new();
+    // Summed as amounts, not values: an amount refuses to add across assets, so
+    // the bucket key is now a second line of defence rather than the only one.
+    // A key that lost its asset leg would fail here instead of quietly netting
+    // one asset against another.
+    let mut consumed_by_asset: HashMap<AssetId, Amount> = HashMap::new();
     for pid in envelope.consumes() {
         let posting = consumed_by_id[pid];
-        let entry = consumed_by_asset.entry(posting.asset).or_insert(Cent::ZERO);
-        *entry = entry.checked_add(posting.value)?;
+        fold_by_asset(&mut consumed_by_asset, &posting.amount)?;
     }
 
-    let mut created_by_asset: HashMap<AssetId, Cent> = HashMap::new();
+    let mut created_by_asset: HashMap<AssetId, Amount> = HashMap::new();
     for np in envelope.creates() {
-        let entry = created_by_asset.entry(np.asset).or_insert(Cent::ZERO);
-        *entry = entry.checked_add(np.value)?;
+        fold_by_asset(&mut created_by_asset, &np.amount)?;
     }
 
     // All assets must appear in both sides (or have sum 0 on the missing side)
@@ -432,8 +475,8 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     all_assets.extend(created_by_asset.keys());
 
     for asset in &all_assets {
-        let consumed_sum = consumed_by_asset.get(asset).copied().unwrap_or(Cent::ZERO);
-        let created_sum = created_by_asset.get(asset).copied().unwrap_or(Cent::ZERO);
+        let consumed_sum = sum_of(&consumed_by_asset, asset);
+        let created_sum = sum_of(&created_by_asset, asset);
         if consumed_sum != created_sum {
             return Err(ValidationError::ConservationViolation {
                 asset: *asset,
@@ -446,7 +489,7 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     // 7. A negative posting (offset position) is only allowed on an account
     //    that permits overdraft. Only DEBIT_MUST_NOT_EXCEED_CREDIT forbids it.
     for np in envelope.creates() {
-        if np.value.is_negative() {
+        if internals::cent(&np.amount).is_negative() {
             let account = input
                 .accounts
                 .get(&np.owner)
@@ -454,8 +497,8 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
             if account.forbids_overdraft() {
                 return Err(ValidationError::NegativePostingOnNonSystemAccount {
                     account: np.owner,
-                    asset: np.asset,
-                    value: np.value,
+                    asset: np.asset(),
+                    value: internals::cent(&np.amount),
                 });
             }
         }
@@ -467,13 +510,13 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     for pid in envelope.consumes() {
         let posting = consumed_by_id[pid];
         let entry = deltas
-            .entry((posting.owner, posting.asset))
+            .entry((posting.owner, posting.asset()))
             .or_insert(Cent::ZERO);
-        *entry = entry.checked_sub(posting.value)?;
+        *entry = entry.checked_sub(internals::cent(&posting.amount))?;
     }
     for np in envelope.creates() {
-        let entry = deltas.entry((np.owner, np.asset)).or_insert(Cent::ZERO);
-        *entry = entry.checked_add(np.value)?;
+        let entry = deltas.entry((np.owner, np.asset())).or_insert(Cent::ZERO);
+        *entry = entry.checked_add(internals::cent(&np.amount))?;
     }
 
     for ((account_id, asset_id), delta) in &deltas {
@@ -512,8 +555,7 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
                     index: i as u16,
                 },
                 np.owner,
-                np.asset,
-                np.value,
+                np.amount.clone(),
             )
         })
         .collect();
@@ -529,6 +571,16 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// An amount of `asset` in minor units. These tests assert on ids and
+    /// values, and an amount compares by asset id, so the metadata is filler.
+    fn money<V>(asset: AssetId, value: V) -> Amount
+    where
+        Amount: From<(V, Arc<Asset>)>,
+    {
+        Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    }
 
     fn make_account(id: i64, flags: AccountFlags) -> Account {
         Account {
@@ -552,14 +604,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(1),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(99),
-                    asset: AssetId::new(1),
-                    value: Cent::from(-100),
+                    amount: money(AssetId::new(1), Cent::from(-100)),
                     payer: None,
                 },
             ],
@@ -623,8 +673,7 @@ mod tests {
             consumes: vec![],
             creates: vec![NewPosting {
                 owner: AccountId::new(1),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(AssetId::new(1), Cent::from(100)),
                 payer: None,
             }],
             book: BookId(0),
@@ -732,8 +781,7 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(50),
+            amount: money(AssetId::new(1), Cent::from(50)),
         };
         // Try to send 50 but create 100 for recipient (conservation will fail first,
         // but let's test overdraft with a valid conservation)
@@ -741,8 +789,7 @@ mod tests {
             consumes: vec![pid],
             creates: vec![NewPosting {
                 owner: AccountId::new(2),
-                asset: AssetId::new(1),
-                value: Cent::from(50),
+                amount: money(AssetId::new(1), Cent::from(50)),
                 payer: None,
             }],
             book: BookId(0),
@@ -784,15 +831,13 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(100),
+            amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
             consumes: vec![pid],
             creates: vec![NewPosting {
                 owner: AccountId::new(2),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(AssetId::new(1), Cent::from(100)),
                 payer: None,
             }],
             book: BookId(0),
@@ -831,15 +876,13 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(100),
+            amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
             consumes: vec![pid],
             creates: vec![NewPosting {
                 owner: AccountId::new(2),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(AssetId::new(1), Cent::from(100)),
                 payer: None,
             }],
             book: BookId(0),
@@ -880,15 +923,13 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(100),
+            amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
             consumes: vec![pid],
             creates: vec![NewPosting {
                 owner: AccountId::new(2),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(AssetId::new(1), Cent::from(100)),
                 payer: None,
             }],
             book: BookId(0),
@@ -957,22 +998,19 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(100),
+            amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
             consumes: vec![pid],
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    asset: AssetId::new(1),
-                    value: Cent::from(60),
+                    amount: money(AssetId::new(1), Cent::from(60)),
                     payer: Some(AccountId::new(1)),
                 },
                 NewPosting {
                     owner: AccountId::new(1),
-                    asset: AssetId::new(1),
-                    value: Cent::from(40),
+                    amount: money(AssetId::new(1), Cent::from(40)),
                     payer: None,
                 },
             ],
@@ -1024,14 +1062,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: Some(sub),
                 },
                 NewPosting {
                     owner: sub,
-                    asset: AssetId::new(1),
-                    value: Cent::from(-100),
+                    amount: money(AssetId::new(1), Cent::from(-100)),
                     payer: None,
                 },
             ],
@@ -1069,14 +1105,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: Some(sub),
                 },
                 NewPosting {
                     owner: sub,
-                    asset: AssetId::new(1),
-                    value: Cent::from(-100),
+                    amount: money(AssetId::new(1), Cent::from(-100)),
                     payer: None,
                 },
             ],
@@ -1118,14 +1152,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(999),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(99),
-                    asset: AssetId::new(1),
-                    value: Cent::from(-100),
+                    amount: money(AssetId::new(1), Cent::from(-100)),
                     payer: None,
                 },
             ],
@@ -1158,14 +1190,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(1),
-                    asset: AssetId::new(1),
-                    value: Cent::from(-100),
+                    amount: money(AssetId::new(1), Cent::from(-100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(1),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
             ],
@@ -1256,22 +1286,19 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            asset: AssetId::new(1),
-            value: Cent::from(100),
+            amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
             consumes: vec![pid],
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    asset: AssetId::new(1),
-                    value: Cent::from(60),
+                    amount: money(AssetId::new(1), Cent::from(60)),
                     payer: Some(AccountId::new(1)),
                 },
                 NewPosting {
                     owner: AccountId::new(1),
-                    asset: AssetId::new(1),
-                    value: Cent::from(40),
+                    amount: money(AssetId::new(1), Cent::from(40)),
                     payer: None,
                 },
             ],
@@ -1314,14 +1341,12 @@ mod tests {
             Posting {
                 id: pid_a,
                 owner: AccountId::new(1),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(AssetId::new(1), Cent::from(100)),
             },
             Posting {
                 id: pid_b,
                 owner: AccountId::new(1),
-                asset: AssetId::new(2),
-                value: Cent::from(50),
+                amount: money(AssetId::new(2), Cent::from(50)),
             },
         ];
         let envelope = Envelope {
@@ -1329,14 +1354,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: Some(AccountId::new(1)),
                 },
                 NewPosting {
                     owner: AccountId::new(3),
-                    asset: AssetId::new(2),
-                    value: Cent::from(50),
+                    amount: money(AssetId::new(2), Cent::from(50)),
                     payer: Some(AccountId::new(1)),
                 },
             ],
@@ -1374,14 +1397,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(1),
-                    asset: AssetId::new(1),
-                    value: Cent::from(100),
+                    amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(99),
-                    asset: AssetId::new(1),
-                    value: Cent::from(-100),
+                    amount: money(AssetId::new(1), Cent::from(-100)),
                     payer: None,
                 },
             ],

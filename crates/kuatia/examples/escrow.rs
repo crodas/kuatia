@@ -31,8 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let buyer = AccountId::new(1);
     let seller = AccountId::new(2);
     let bank = AccountId::new(99);
-    let usd = AssetId::new(1);
-    let money = Amount::new(2);
+
+    let usd = ledger.asset("USD", "$", 2).await?;
 
     ledger
         .create_account(Account::debit_must_not_exceed_credit(buyer))
@@ -45,9 +45,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(buyer, usd, money.parse("500.00")?, bank)?
+                .deposit(buyer, ("500.00", &usd), bank)
                 .reference("funding-buyer")
-                .build(),
+                .build()?,
         )
         .await?;
 
@@ -67,17 +67,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(buyer, escrow_for(sale), usd, money.parse("120.00")?)
+                .pay(buyer, escrow_for(sale), ("120.00", &usd))
                 .reference("escrow-in-7001")
-                .build(),
+                .build()?,
         )
         .await?;
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(buyer, escrow_for(cancelled), usd, money.parse("80.00")?)
+                .pay(buyer, escrow_for(cancelled), ("80.00", &usd))
                 .reference("escrow-in-7002")
-                .build(),
+                .build()?,
         )
         .await?;
 
@@ -87,42 +87,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("escrow(7001)", escrow_for(sale)),
         ("escrow(7002)", escrow_for(cancelled)),
     ];
-    report(&ledger, &money, usd, &watched).await?;
+    report(&ledger, &usd, &watched).await?;
 
     // Nothing recorded that these are pending. Reading the escrow balance is
     // what tells you, and it is the same read that tells you how much.
     for agreement in [sale, cancelled] {
-        let held = ledger.balance(&escrow_for(agreement), &usd).await?;
-        println!(
-            "agreement {agreement}: {} USD in escrow",
-            money.format(held)
-        );
+        let held = ledger.balance(&escrow_for(agreement), &usd.id).await?;
+        println!("agreement {agreement}: {held} in escrow");
     }
 
     // The sale closes: release to the seller.
-    let held = ledger.balance(&escrow_for(sale), &usd).await?;
+    let held = ledger.balance(&escrow_for(sale), &usd.id).await?;
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(escrow_for(sale), seller, usd, held)
+                .pay(escrow_for(sale), seller, held)
                 .reference("escrow-release-7001")
-                .build(),
+                .build()?,
         )
         .await?;
 
     // The other falls through: refund the buyer, from the same account, by the
     // same kind of transfer. Only the destination differs.
-    let held = ledger.balance(&escrow_for(cancelled), &usd).await?;
+    let held = ledger.balance(&escrow_for(cancelled), &usd.id).await?;
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(escrow_for(cancelled), buyer, usd, held)
+                .pay(escrow_for(cancelled), buyer, held)
                 .reference("escrow-refund-7002")
-                .build(),
+                .build()?,
         )
         .await?;
 
-    report(&ledger, &money, usd, &watched).await?;
+    report(&ledger, &usd, &watched).await?;
 
     // A drained escrow account holds no live postings, so it can be closed and
     // the agreement is provably finished rather than marked finished.
@@ -142,14 +139,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn report(
     ledger: &Ledger,
-    money: &Amount,
-    asset: AssetId,
+    asset: &Asset,
     accounts: &[(&str, AccountId)],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut line = String::new();
     for (label, account) in accounts {
-        let balance = ledger.balance(account, &asset).await?;
-        line.push_str(&format!("{label} {}  ", money.format(balance)));
+        let balance = ledger.balance(account, asset.id).await?;
+        line.push_str(&format!("{label} {balance}  "));
     }
     println!("{}", line.trim_end());
     Ok(())

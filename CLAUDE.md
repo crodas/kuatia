@@ -9,9 +9,9 @@ Kuatia is an append-only, auditable, multi-asset UTXO-style ledger library in Ru
 ```
 crates/
   kuatia-money/     Cent monetary type + CentBacking trait; integer width (i64 default, i128 via feature) is hidden and swappable
-  kuatia-types/     Domain types: AccountId, Posting, Movement, AutoId, etc.; re-exports Cent/Amount from kuatia-money
+  kuatia-types/     Domain types: AccountId, Posting, Movement, AutoId, etc.; re-exports Cent/Scale from kuatia-money
   kuatia-core/      Pure, sync, no-IO logic: validation, hashing, posting selection
-  kuatia-storage/   Store trait (7 sub-traits), InMemoryStore, conformance tests
+  kuatia-storage/   Store trait (8 sub-traits), InMemoryStore, conformance tests
   kuatia-storage-sql/  SQL backend: SQLite/PostgreSQL via sqlx
   kuatia/           Async layer: Ledger resource, atomic commit engine, intent API
 doc/
@@ -26,8 +26,9 @@ doc/
 
 ## Key concepts
 
+- **Asset / Amount**: an `Asset` is a registry row (`{ id, code, symbol, decimals }`), written once and never updated, and `decimals` is the scale its written amounts parse at. A caller names one by code: `ledger.asset("EUR", "\u{20ac}", 2)` registers it on first sight and returns the handle, the id is minted in Rust like an account's, `code` is unique, and a code registered at another precision is refused (ADR-0030). `asset_by_id` is the lookup. An `Amount` is a value plus the `Arc<Asset>` it is denominated in, built only by conversion, value first (`(500, usd)` minor units, `("5.00", usd)` written form, `(500, &usd)` to borrow the handle, `usd.amount(..)` from the asset's side through the `Denominate` trait). Everything above the database columns holds one: `Movement`, `Posting`, `NewPosting`, `BalanceProjection`. An amount serializes with its asset, so a stored record decodes with no registry; the content address still hashes the asset id and the value, frozen by a golden vector in `kuatia-core`. `Cent` is in no public signature, and the other crates reach it through `kuatia_types::internals`; a caller uses `Display`, the checked arithmetic, or `minor_units() -> i128`. `AssetId` stays public as an asset's name. An unregistered asset has no amount: commits and balance reads of one fail (ADR-0028, ADR-0029).
 - **Posting**: signed amount of one asset owned by one account. State is live-index membership, so it is Live (unspent) or Spent, with nothing in between.
-- **Movement**: `{ from, to, asset, amount }` — the fundamental unit of intent. All operations (pay, deposit, withdraw) are one or more movements.
+- **Movement**: the fundamental unit of intent, an `Amount` moving from one account to another. A caller writes `.pay(from, to, ("5.00", usd))`; the stored `Movement { from, to, asset, amount }` keeps the id and the value apart, because the postings it resolves into carry an `AssetId` and because a `Movement` must stay deserializable while an `Amount` cannot be. All operations (pay, deposit, withdraw) are one or more movements.
 - **Envelope**: concrete postings to consume and create — the resolved form of movements.
 - **Conservation**: for each asset, `sum(consumed) == sum(created)`.
 - **Balance constraint**: one per-account flag, `AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`. Default (no flag): overdraft allowed, unbounded, a shortfall becomes a negative offset posting and the transfer records if it conserves value. Flag set: balance may not go negative and the account may not hold a negative posting. Construct with `Account::debit_must_not_exceed_credit(id)`; query with `Account::forbids_overdraft()`. There is no bounded floor and no system/external policy label; a boundary/deposit account is just a default overdraft-permitting account.

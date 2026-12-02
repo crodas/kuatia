@@ -20,6 +20,16 @@ use kuatia::ledger::Ledger;
 use kuatia::mem_store::InMemoryStore;
 use kuatia_core::*;
 
+/// An amount of `asset` in minor units. An amount compares by asset id, and the
+/// tests register these same ids, so building the row here is equivalent to
+/// reading it back from the registry.
+fn money<V>(asset: AssetId, value: V) -> Amount
+where
+    Amount: From<(V, Arc<Asset>)>,
+{
+    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+}
+
 fn usd() -> AssetId {
     AssetId::new(1)
 }
@@ -42,6 +52,15 @@ fn make_account(id: i64, flags: AccountFlags) -> Account {
     }
 }
 
+/// Register the assets these tests read. A balance read hydrates its asset from
+/// the registry, so an unregistered one has no amount to report.
+async fn register_assets(ledger: &Arc<Ledger>) {
+    ledger
+        .create_asset(Asset::new(usd(), "USD", "$", 2))
+        .await
+        .unwrap();
+}
+
 /// A ledger with overdraft-forbidding accounts `1..=n` plus an external account.
 async fn ledger_with_accounts(n: i64) -> Arc<Ledger> {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -57,14 +76,15 @@ async fn ledger_with_accounts(n: i64) -> Arc<Ledger> {
         .create_account(make_account(99, AccountFlags::empty()))
         .await
         .unwrap();
+    register_assets(&ledger).await;
     ledger
 }
 
-async fn deposit(ledger: &Arc<Ledger>, to: AccountId, amount: Cent) {
+async fn deposit(ledger: &Arc<Ledger>, to: AccountId, amount: i64) {
     let transfer = TransferBuilder::new()
-        .deposit(to, usd(), amount, external())
-        .unwrap()
-        .build();
+        .deposit(to, money(usd(), amount), external())
+        .build()
+        .unwrap();
     ledger.commit(transfer).await.unwrap();
 }
 
@@ -84,7 +104,7 @@ async fn concurrent_double_spend_has_one_winner() {
     let ledger = ledger_with_accounts(1 + RECIPIENTS).await;
 
     // Account 1 holds a single Active posting of 100.
-    deposit(&ledger, account(1), Cent::from(100)).await;
+    deposit(&ledger, account(1), 100).await;
 
     // Fire one full-balance payment per recipient, all at once.
     let mut handles = Vec::new();
@@ -92,8 +112,9 @@ async fn concurrent_double_spend_has_one_winner() {
         let ledger = Arc::clone(&ledger);
         handles.push(tokio::spawn(async move {
             let transfer = TransferBuilder::new()
-                .pay(account(1), account(recipient), usd(), Cent::from(100))
-                .build();
+                .pay(account(1), account(recipient), money(usd(), 100))
+                .build()
+                .unwrap();
             ledger.commit(transfer).await
         }));
     }
@@ -108,21 +129,29 @@ async fn concurrent_double_spend_has_one_winner() {
 
     // Conservation: payer drained, exactly one recipient credited, total = 100.
     assert_eq!(
-        ledger.balance(&account(1), &usd()).await.unwrap(),
-        Cent::ZERO
+        ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        0
     );
     let mut credited = 0;
-    let mut total = Cent::ZERO;
+    let mut total: i128 = 0;
     for recipient in 2..=(1 + RECIPIENTS) {
-        let bal = ledger.balance(&account(recipient), &usd()).await.unwrap();
-        if bal != Cent::ZERO {
+        let bal = ledger
+            .balance(&account(recipient), &usd())
+            .await
+            .unwrap()
+            .minor_units();
+        if bal != 0 {
             credited += 1;
-            assert_eq!(bal, Cent::from(100));
+            assert_eq!(bal, 100);
         }
         total = total.checked_add(bal).unwrap();
     }
     assert_eq!(credited, 1, "exactly one recipient is credited");
-    assert_eq!(total, Cent::from(100), "value is conserved");
+    assert_eq!(total, 100, "value is conserved");
 }
 
 // ---------------------------------------------------------------------------
@@ -135,11 +164,12 @@ async fn concurrent_double_spend_has_one_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recommit_same_envelope_is_idempotent() {
     let ledger = ledger_with_accounts(2).await;
-    deposit(&ledger, account(1), Cent::from(100)).await;
+    deposit(&ledger, account(1), 100).await;
 
     let transfer = TransferBuilder::new()
-        .pay(account(1), account(2), usd(), Cent::from(50))
-        .build();
+        .pay(account(1), account(2), money(usd(), 50))
+        .build()
+        .unwrap();
     let envelope = ledger.resolve(&transfer).await.unwrap();
 
     let first = ledger.commit_envelope(envelope.clone()).await.unwrap();
@@ -147,12 +177,20 @@ async fn recommit_same_envelope_is_idempotent() {
 
     assert_eq!(first, second, "replay returns the original receipt");
     assert_eq!(
-        ledger.balance(&account(1), &usd()).await.unwrap(),
-        Cent::from(50)
+        ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        50
     );
     assert_eq!(
-        ledger.balance(&account(2), &usd()).await.unwrap(),
-        Cent::from(50)
+        ledger
+            .balance(&account(2), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        50
     );
 }
 
@@ -165,11 +203,12 @@ async fn recommit_same_envelope_is_idempotent() {
 async fn concurrent_identical_commits_move_value_once() {
     const TASKS: usize = 8;
     let ledger = ledger_with_accounts(2).await;
-    deposit(&ledger, account(1), Cent::from(100)).await;
+    deposit(&ledger, account(1), 100).await;
 
     let transfer = TransferBuilder::new()
-        .pay(account(1), account(2), usd(), Cent::from(50))
-        .build();
+        .pay(account(1), account(2), money(usd(), 50))
+        .build()
+        .unwrap();
     let envelope = ledger.resolve(&transfer).await.unwrap();
 
     let mut handles = Vec::new();
@@ -197,12 +236,20 @@ async fn concurrent_identical_commits_move_value_once() {
 
     // Value moved exactly once, and exactly one transfer is stored.
     assert_eq!(
-        ledger.balance(&account(1), &usd()).await.unwrap(),
-        Cent::from(50)
+        ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        50
     );
     assert_eq!(
-        ledger.balance(&account(2), &usd()).await.unwrap(),
-        Cent::from(50)
+        ledger
+            .balance(&account(2), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        50
     );
     assert!(
         ledger
@@ -232,7 +279,7 @@ async fn freeze_during_commit_stays_consistent() {
     // Race is timing-dependent; run several fresh rounds to sample interleavings.
     for _ in 0..24 {
         let ledger = ledger_with_accounts(2).await;
-        deposit(&ledger, account(1), Cent::from(100)).await;
+        deposit(&ledger, account(1), 100).await;
 
         let freezer = {
             let ledger = Arc::clone(&ledger);
@@ -242,36 +289,46 @@ async fn freeze_during_commit_stays_consistent() {
             let ledger = Arc::clone(&ledger);
             tokio::spawn(async move {
                 let transfer = TransferBuilder::new()
-                    .pay(account(1), account(2), usd(), Cent::from(50))
-                    .build();
+                    .pay(account(1), account(2), money(usd(), 50))
+                    .build()
+                    .unwrap();
                 ledger.commit(transfer).await
             })
         };
         freezer.await.unwrap().expect("freeze always succeeds");
         let paid = payer.await.unwrap().is_ok();
 
-        let b1 = ledger.balance(&account(1), &usd()).await.unwrap();
-        let b2 = ledger.balance(&account(2), &usd()).await.unwrap();
+        let b1 = ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units();
+        let b2 = ledger
+            .balance(&account(2), &usd())
+            .await
+            .unwrap()
+            .minor_units();
 
         // Conservation and all-or-nothing, keyed on whether the pay committed.
         assert_eq!(
             b1.checked_add(b2).unwrap(),
-            Cent::from(100),
+            100,
             "value is conserved regardless of who won"
         );
         if paid {
-            assert_eq!(b1, Cent::from(50));
-            assert_eq!(b2, Cent::from(50));
+            assert_eq!(b1, 50);
+            assert_eq!(b2, 50);
         } else {
-            assert_eq!(b1, Cent::from(100));
-            assert_eq!(b2, Cent::ZERO);
+            assert_eq!(b1, 100);
+            assert_eq!(b2, 0);
         }
 
         // The account is frozen either way; no further payment may leave it.
         assert!(ledger.get_account(&account(1)).await.unwrap().is_frozen());
         let after = TransferBuilder::new()
-            .pay(account(1), account(2), usd(), Cent::from(10))
-            .build();
+            .pay(account(1), account(2), money(usd(), 10))
+            .build()
+            .unwrap();
         assert!(
             ledger.commit(after).await.is_err(),
             "a frozen account cannot pay"
@@ -293,7 +350,7 @@ async fn disjoint_transfers_all_commit_and_conserve() {
     // Accounts 1..=2*PAIRS: odd = payer (funded), even = payee.
     let ledger = ledger_with_accounts(2 * PAIRS).await;
     for k in 0..PAIRS {
-        deposit(&ledger, account(2 * k + 1), Cent::from(100)).await;
+        deposit(&ledger, account(2 * k + 1), 100).await;
     }
 
     let mut handles = Vec::new();
@@ -301,13 +358,9 @@ async fn disjoint_transfers_all_commit_and_conserve() {
         let ledger = Arc::clone(&ledger);
         handles.push(tokio::spawn(async move {
             let transfer = TransferBuilder::new()
-                .pay(
-                    account(2 * k + 1),
-                    account(2 * k + 2),
-                    usd(),
-                    Cent::from(100),
-                )
-                .build();
+                .pay(account(2 * k + 1), account(2 * k + 2), money(usd(), 100))
+                .build()
+                .unwrap();
             ledger.commit(transfer).await
         }));
     }
@@ -315,18 +368,18 @@ async fn disjoint_transfers_all_commit_and_conserve() {
         h.await.unwrap().expect("disjoint transfers never contend");
     }
 
-    let mut total = Cent::ZERO;
+    let mut total: i128 = 0;
     for id in 1..=(2 * PAIRS) {
-        let bal = ledger.balance(&account(id), &usd()).await.unwrap();
-        let expected = if id % 2 == 0 {
-            Cent::from(100)
-        } else {
-            Cent::ZERO
-        };
+        let bal = ledger
+            .balance(&account(id), &usd())
+            .await
+            .unwrap()
+            .minor_units();
+        let expected = if id % 2 == 0 { 100 } else { 0 };
         assert_eq!(bal, expected, "account {id} settled");
         total = total.checked_add(bal).unwrap();
     }
-    assert_eq!(total, Cent::from(100 * PAIRS), "value is conserved");
+    assert_eq!(total, i128::from(100 * PAIRS), "value is conserved");
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +395,7 @@ async fn concurrent_overdraft_conserves_value() {
     const PAYEES: i64 = 8;
     for _ in 0..64 {
         let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+        register_assets(&ledger).await;
         // Account 1 permits overdraft (the default); payees forbid it.
         ledger
             .store()
@@ -368,8 +422,9 @@ async fn concurrent_overdraft_conserves_value() {
             let ledger = Arc::clone(&ledger);
             handles.push(tokio::spawn(async move {
                 let transfer = TransferBuilder::new()
-                    .pay(account(1), account(payee), usd(), Cent::from(60))
-                    .build();
+                    .pay(account(1), account(payee), money(usd(), 60))
+                    .build()
+                    .unwrap();
                 ledger.commit(transfer).await
             }));
         }
@@ -377,16 +432,22 @@ async fn concurrent_overdraft_conserves_value() {
             let _ = h.await.unwrap();
         }
 
-        let mut total = ledger.balance(&account(1), &usd()).await.unwrap();
+        let mut total = ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units();
         for payee in 2..=(1 + PAYEES) {
             total = total
-                .checked_add(ledger.balance(&account(payee), &usd()).await.unwrap())
+                .checked_add(
+                    ledger
+                        .balance(&account(payee), &usd())
+                        .await
+                        .unwrap()
+                        .minor_units(),
+                )
                 .unwrap();
         }
-        assert_eq!(
-            total,
-            Cent::ZERO,
-            "value is conserved under concurrent overdraft"
-        );
+        assert_eq!(total, 0, "value is conserved under concurrent overdraft");
     }
 }

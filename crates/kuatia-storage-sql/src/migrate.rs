@@ -117,6 +117,14 @@ impl SqlStore {
                 "013_value_date",
                 Migration::Shared(include_str!("migrations/013_value_date.sql")),
             ),
+            (
+                "014_assets",
+                Migration::Shared(include_str!("migrations/014_assets.sql")),
+            ),
+            (
+                "015_asset_code_unique",
+                Migration::Shared(include_str!("migrations/015_asset_code_unique.sql")),
+            ),
         ];
 
         for (name, migration) in migrations {

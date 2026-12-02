@@ -9,13 +9,15 @@
 //! - [`TransferStore`]: committed transfer reads
 //! - [`CommitStore`]: the atomic commit boundary (ADR-0023)
 //! - [`EventStore`]: the ledger event log
+//! - [`AssetStore`]: the asset registry
 //! - [`BookStore`]: book persistence
 //! - [`BalanceProjectionStore`]: the cached balance projection (ADR-0019)
 
 use async_trait::async_trait;
+use kuatia_types::internals::Cent;
 use kuatia_types::{
-    Account, AccountId, AssetId, Book, BookId, Cent, Envelope, Posting, PostingFilter, PostingId,
-    PostingState, Receipt, TransferId, ValueDate,
+    Account, AccountId, Amount, Asset, AssetId, Book, BookId, Envelope, Posting, PostingFilter,
+    PostingId, PostingState, Receipt, TransferId, ValueDate,
 };
 
 use crate::error::StoreError;
@@ -146,7 +148,11 @@ pub trait PostingStore: Send + Sync {
     /// because it can do so exactly (ADR-0024): the SQL store folds native
     /// amount columns inside the database rather than shipping one row per
     /// posting to the caller. An overflow is an error, never a wrap.
-    async fn live_balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, StoreError>;
+    async fn live_balance(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<Amount, StoreError>;
 
     /// Query postings with filtering and pagination.
     async fn query_postings(&self, query: &PostingQuery) -> Result<Page<Posting>, StoreError> {
@@ -188,6 +194,26 @@ pub trait TransferStore: Send + Sync {
     ) -> Result<Page<TransferRecord>, StoreError>;
 }
 
+/// The asset registry: what each [`AssetId`] in a posting means.
+///
+/// A row is written once and never updated, so a reader can cache one for the
+/// life of the process without going stale.
+#[async_trait]
+pub trait AssetStore: Send + Sync {
+    /// Register an asset. A dumb instruction: insert it if absent and return
+    /// the **number of assets created**, 1 if newly created and 0 if this id
+    /// was already registered. The caller decides what 0 means.
+    async fn create_asset(&self, asset: Asset) -> Result<u64, StoreError>;
+    /// Fetch one asset by id.
+    async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError>;
+    /// Fetch one asset by its code, which is unique. `None` rather than
+    /// `NotFound`, because the caller asking by code is usually deciding
+    /// whether to register it.
+    async fn get_asset_by_code(&self, code: &str) -> Result<Option<Asset>, StoreError>;
+    /// List every registered asset.
+    async fn list_assets(&self) -> Result<Vec<Asset>, StoreError>;
+}
+
 /// Book persistence.
 #[async_trait]
 pub trait BookStore: Send + Sync {
@@ -211,11 +237,10 @@ pub struct BalanceProjection {
     pub id: i64,
     /// Account (base id plus subaccount) this cache point is for.
     pub account: AccountId,
-    /// Asset this cache point is for.
-    pub asset: AssetId,
-    /// Cached balance: the sum of every committed transfer's delta for this
-    /// `(account, asset)` with commit time at or before `watermark`.
-    pub balance: Cent,
+    /// Cached balance, carrying the asset it is in: the sum of every committed
+    /// transfer's delta for this `(account, asset)` with commit time at or
+    /// before `watermark`.
+    pub balance: Amount,
     /// Commit-time cutoff (unix millis) the snapshot covers. A read folds in
     /// committed transfers with a commit time strictly greater than this.
     pub watermark: i64,
@@ -234,8 +259,7 @@ pub trait BalanceProjectionStore: Send + Sync {
     async fn append_balance_projection(
         &self,
         account: &AccountId,
-        asset: &AssetId,
-        balance: Cent,
+        balance: Amount,
         watermark: i64,
     ) -> Result<(), StoreError>;
 
@@ -376,6 +400,7 @@ pub trait Store:
     + TransferStore
     + CommitStore
     + EventStore
+    + AssetStore
     + BookStore
     + BalanceProjectionStore
 {
@@ -387,6 +412,7 @@ impl<
         + TransferStore
         + CommitStore
         + EventStore
+        + AssetStore
         + BookStore
         + BalanceProjectionStore,
 > Store for T

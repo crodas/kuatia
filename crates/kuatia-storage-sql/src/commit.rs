@@ -19,6 +19,8 @@ use kuatia_storage::store::{
     CommitOutcome, CommitRejection, CommitRequest, CommitStore, TransitionOutcome,
     TransitionRejection,
 };
+use kuatia_types::internals;
+use kuatia_types::internals::Cent;
 use kuatia_types::*;
 
 use crate::SqlStore;
@@ -233,8 +235,8 @@ impl CommitStore for SqlStore {
                 .bind(p.id.index as i16)
                 .bind(p.owner.id)
                 .bind(p.owner.sub)
-                .bind(p.asset.0 as i32);
-            bind_money(q, self.dialect, p.value)
+                .bind(p.asset().0 as i32);
+            bind_money(q, self.dialect, internals::cent(&p.amount))
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;
@@ -247,12 +249,12 @@ impl CommitStore for SqlStore {
                 .bind(p.id.index as i16)
                 .bind(p.owner.id)
                 .bind(p.owner.sub)
-                .bind(p.asset.0 as i32);
-            bind_money(q, self.dialect, p.value)
+                .bind(p.asset().0 as i32);
+            bind_money(q, self.dialect, internals::cent(&p.amount))
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;
-            touched.insert((p.owner, p.asset));
+            touched.insert((p.owner, p.asset()));
         }
 
         // Overdraft floor: with consumed rows deleted and created rows inserted,

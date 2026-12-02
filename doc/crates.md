@@ -23,11 +23,15 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `TransferId([u8; 32])` | Content-addressed double-SHA-256 of transfer bytes |
 | `PostingId { transfer, index }` | Identifies a posting by its creating transfer + position |
 | `AccountSnapshotId { account, snapshot_id }` | Account state hash for version pinning |
-| `Cent` | Smallest monetary unit (private field, backing integer hidden). Backing is `i64` by default, `i128` under the `i128` feature. Checked arithmetic via `checked_add`, `checked_sub`, `checked_neg`, `checked_sum` returning `Result<Cent, OverflowError>` |
-| `OverflowError` | Returned when a `Cent` operation would overflow or underflow |
+| `internals` | The seam the other crates reach the money representation through: `cent`, `amount`, `scale`, and the `kuatia-money` re-exports. Not public API (ADR-0029) |
+| `OverflowError` | Returned when a monetary operation would overflow or underflow |
 | `PostingState` | Derived posting state (from live-index membership, not stored): `Live`, `Spent`, `Missing` |
 | `PostingFilter` | Read filter over derived posting state: `Live`, `All` |
-| `Amount` | Parser/formatter for decimal strings. Not stored; use at API boundaries only |
+| `Scale` | Decimal places, for parsing and formatting a decimal string. Not stored and not public; an amount formats itself |
+| `Asset` | Registry row: `{ id, code, symbol, decimals }`. Written once, never updated (ADR-0028) |
+| `Amount` | A value with the `Arc<Asset>` it is denominated in, and the only money type on the public surface. Built by conversion, value first: `(500, usd)` is minor units, `("5.00", usd)` the written form, and each also takes `&usd`. Gives up `Display` at the asset's scale, checked arithmetic that refuses two assets, and `minor_units() -> i128` |
+| `Denominate` | `usd.amount("100.00")?` on an `Asset` or an `Arc<Asset>`: the same conversions from the asset's side. A trait, so it must be in scope; the prelude brings it. See [transfers.md](transfers.md#operations) |
+| `AmountError` | `AssetMismatch`, `Overflow`, or `Parse`: why an amount could not be built or combined |
 | `Posting` | Immutable signed amount of one asset owned by one account. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
 | `NewPosting` | Posting to be created (no id yet, assigned during validation) |
 | `Transfer` | Atomic unit: consumes postings + creates postings + metadata |
@@ -92,7 +96,7 @@ Async resource layer. Depends on `kuatia-core`, `tokio`, `async-trait`,
 | Module | Purpose |
 |--------|---------|
 | `kuatia` | `Ledger`: primary API (non-generic, uses `Arc<dyn Store>`), atomic commit engine, intent layer |
-| `store` | `Store` composite trait + sub-traits (`AccountStore`, `PostingStore`, `TransferStore`, `CommitStore`, `EventStore`, `BookStore`, `BalanceProjectionStore`) |
+| `store` | `Store` composite trait + sub-traits (`AccountStore`, `PostingStore`, `TransferStore`, `CommitStore`, `EventStore`, `AssetStore`, `BookStore`, `BalanceProjectionStore`) |
 | `error` | `StoreError`, `LedgerError`: unified error hierarchy |
 | `mem_store` | `InMemoryStore`: in-memory `Store` implementation for tests |
 | `workflow` | `run_transfers`: multi-transfer LIFO composition over `commit`/`reverse` |
@@ -130,10 +134,11 @@ Transfers are built via `TransferBuilder` and committed with
 
 | Builder method | Description |
 |---------------|-------------|
-| `.pay(from, to, asset, amount)` | Single movement between accounts |
-| `.deposit(to, asset, amount, external)` | Two movements: offset on external + credit on target |
-| `.withdraw(from, asset, amount, external)` | Single movement from account to external |
-| `.movement(from, to, asset, amount)` | Raw movement for custom operations |
+| `.pay(from, to, amount)` | Single movement between accounts. `amount` is anything convertible into an [`Amount`](#amount) |
+| `.deposit(to, amount, external)` | Two movements: offset on external + credit on target |
+| `.withdraw(from, amount, external)` | Single movement from account to external |
+| `.movement(from, to, amount)` | Raw movement for custom operations |
+| `.build()` | `Result<Transfer, AmountError>`: the first amount that failed to convert, or the transfer |
 
 #### Account Lifecycle
 
@@ -148,7 +153,9 @@ Transfers are built via `TransferBuilder` and committed with
 
 | Method | Description |
 |--------|-------------|
-| `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark |
+| `asset(code, symbol, decimals)` | The asset with this code, registered on first sight. Returns the handle; a code registered at another precision is refused (ADR-0030) |
+| `asset_by_id(id)` | The registered asset with this id, cached for the life of the process |
+| `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark. Returns an `Amount`, hydrated from the registry. `asset` is anything that names one: the handle, the row, or the id |
 | `balance_as_of(account, asset, as_of)` | The balance at a past commit instant (unix ms), bounded above by `as_of`; commit time, never the value date |
 | `balance_exact(account, asset)` | The authoritative sum of the live (unspent) postings, uncached. What the commit path reads |
 | `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0012) |
@@ -175,6 +182,7 @@ graph TB
     Store --> TransferStore
     Store --> CommitStore
     Store --> EventStore
+    Store --> AssetStore
     Store --> BookStore
 ```
 
@@ -183,7 +191,7 @@ graph TB
   `CommitStore::commit_transition`
 - **`PostingStore`**: `get_postings`, `get_posting_states`,
   `get_postings_by_account(account, sub?, asset?, filter)`, `query_postings(query)`,
-  `live_balance(account, asset) -> Cent` (the one read a backend may compute
+  `live_balance(account, asset) -> Amount` (the one read a backend may compute
   itself, because it can do so exactly, ADR-0024). All reads: a posting is
   written only by `CommitStore`
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
@@ -193,6 +201,7 @@ graph TB
   boundary (ADR-0023)
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`
+- **`AssetStore`**: `create_asset`, `get_asset`, `get_asset_by_code`, `list_assets`
 - **`BookStore`**: `create_book`, `get_book`, `list_books`
 
 A commit is one `commit_envelope` transaction, not a sequence of primitives, so
@@ -264,8 +273,8 @@ is a plain runner, not a saga VM.
 use kuatia::workflow::run_transfers;
 
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, usd, amount, bank)?.build(),
-    TransferBuilder::new().pay(alice, bob, usd, amount).build(),
+    TransferBuilder::new().deposit(alice, ("50.00", usd), bank).build()?,
+    TransferBuilder::new().pay(alice, bob, (amount, usd)).build()?,
 ])
 .await?;
 ```

@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Amounts are what the ledger stores and what it hands back. `Movement`,
+  `Posting`, `NewPosting` and `BalanceProjection` each hold one `Amount`
+  instead of an `AssetId` beside a value, and an amount serializes with its
+  asset's definition, so a stored record decodes with no registry to consult.
+  The content address is unchanged: it still hashes the asset's id and the
+  value, and a golden vector in `kuatia-core` asserts it. The amount columns
+  are unchanged too, so ADR-0024's exact sums and indexes still work; a posting
+  read left-joins the registry to rebuild the amount, and fails loudly rather
+  than dropping a row if an asset is missing. `Cent` no longer appears in any
+  public signature: an `Amount` gives up `Display`, checked arithmetic that
+  refuses two assets, and `minor_units() -> i128`, and the other crates reach
+  the integer through `kuatia_types::internals`. `AssetId` stays public as the
+  name of an asset. *(breaking throughout)* (ADR-0029)
+
+  Two notes for an upgrade. Register every asset already in use first, or
+  reads of postings in unregistered assets fail. And an inflight
+  authorization opened before this cannot be confirmed after it: the leg table
+  is CBOR inside a transfer's metadata and its shape moved.
+- An asset registry, and an `Amount` that carries its asset. `Asset { id, code,
+  symbol, decimals }` is a row written once and never updated; `AssetStore`
+  adds `create_asset`/`get_asset`/`list_assets` and migration `014_assets`.
+  `Amount` pairs a `Cent` with the `Arc<Asset>` it is denominated in, built
+  only by conversion: an integer is minor units, a string is the written form
+  parsed at the asset's own scale, so `(500, usd)` and `("5.00", usd)` are the
+  same amount and `("5.001", usd)` is refused. `balance`, `balance_exact`,
+  `balance_as_of` and `SubAccountBalance` now hand back an `Amount`, so two
+  balances in different assets cannot be added by the caller holding them, and
+  `InsufficientFunds` names the asset that fell short. A commit refuses an
+  unregistered asset, and a balance read of one fails: an unregistered asset
+  has no precision to report at. Each conversion also takes a reference to the
+  asset (`("100.00", &usd)`), and `Denominate` gives the same conversions from
+  the asset's side (`usd.amount("100.00")?`), so one handle serves several
+  movements without cloning. `Arc<Asset>` stops at the public API, so
+  nothing stored moves and `CANONICAL_VERSION` stays at 6. *(breaking: every
+  balance read, and any caller matching on `InsufficientFunds`)* (ADR-0028)
+- `Cent: TryFrom<i128>`, the range-checked conversion that previously existed
+  only inside the canonical and storage byte decoders.
 - `Ledger::balance_as_of(account, asset, as_of)`, the balance as it stood at a
   past commit instant: the newest cache point at or before `as_of` plus the
   transfers committed up to it. `as_of` is commit time in unix milliseconds and
@@ -37,6 +74,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Ledger::asset(code, symbol, decimals)` registers an asset on first sight and
+  returns its handle, so naming money takes one line and no invented id:
+  `ledger.asset("EUR", "\u{20ac}", 2)`. Idempotent, so setup code calls it
+  unconditionally; a code already registered at another precision is
+  `AssetRedefined` rather than either definition quietly winning. The id is
+  minted in Rust as an account's or a book's is, `code` is unique (migration
+  `015_asset_code_unique`), and `AssetStore` gains `get_asset_by_code`. The
+  by-id lookup is now `asset_by_id`, and `create_asset` stays for a caller that
+  wants to choose the id. *(breaking: `Ledger::asset` has a new meaning)*
+  (ADR-0030)
+- Anything that names an asset takes `impl Into<AssetId>`: `BookBuilder::allow_asset`
+  and the `Ledger` reads (`asset`, `balance`, `balance_exact`, `balance_as_of`,
+  `balances`). An `Asset`, an `Arc<Asset>`, a reference to either, or the id
+  itself all work, so a caller holding a handle stops writing `.id` to get four
+  bytes back out of it. The `Store` trait keeps `&AssetId`, since it is used
+  behind `Arc<dyn Store>` and a generic method would cost object safety.
+- An amount conversion takes the value first: `(500, usd)`, `("5.00", usd)`,
+  `(500, &usd)`. The asset-first spelling is gone, because one order is enough
+  and this one reads the way the money does.
+- `Denominate` covers `Asset` as well as `Arc<Asset>`, so `asset.amount(500)?`
+  works on a row from `list_assets` and not only on a handle from `asset`. It
+  is a trait, so it has to be in scope; the prelude brings it.
+- `Asset::scale` is no longer public. It returned a `Scale`, which this cycle
+  took off the public surface, so a caller could call it and not name what came
+  back. An amount formats and parses itself.
+- A decimal amount refuses a second sign. `"--5"` used to strip one sign, parse
+  the rest with another, and come back as a positive five. One sign is allowed,
+  of either kind, and a digit or a point has to follow it.
+- `Ledger::asset` reports `AssetNotFound` only for an absent row. A store
+  failure used to arrive as the same error, so a dropped connection told a
+  caller to register an asset it had registered already.
+- `TransferBuilder`'s verbs take one amount in place of an asset beside a
+  value: `.pay(from, to, amount)`, `.deposit(to, amount, external)`,
+  `.withdraw(from, amount, external)`, `.movement(from, to, amount)`, where
+  `amount` is anything convertible into an `Amount`. A failed conversion is
+  held until `build`, which now returns `Result<Transfer, AmountError>`. That
+  retires `deposit`'s mid-chain `Result`, which was the one verb that broke the
+  fluent chain. *(breaking for every builder call site)* (ADR-0028)
+- `kuatia_money::Amount` is `Scale` and `ParseAmountError` is
+  `ParseDecimalError`. The old name described a decimal-place count that parsed
+  and formatted and was never stored, and it is the name the asset-carrying
+  value wants. An asset's scale is reachable as `asset.scale()`. *(breaking)*
+  (ADR-0028)
+- `SubAccountBalance::value` is `amount`, and carries an `Amount`. *(breaking)*
+- The dashboard's hardcoded asset table is gone: it registers its assets in the
+  ledger and reads precision back from there. Its `/api/overview` issued
+  figures serialize under `value` rather than `issued`.
 - The ledger no longer has to be held in an `Arc`. `commit`, `commit_envelope`,
   `reverse`, the inflight entry points and `workflow::run_transfers` take
   `&self`, so `Ledger::new(store)` is usable directly; an `Arc<Ledger>` still

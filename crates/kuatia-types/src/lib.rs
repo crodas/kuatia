@@ -9,10 +9,13 @@ pub mod autoid;
 
 mod account;
 mod account_code;
+mod amount;
+mod asset;
 mod book;
 mod canonical;
 mod envelope;
 mod ids;
+pub mod internals;
 mod posting;
 mod transfer;
 mod value_date;
@@ -28,12 +31,11 @@ pub use canonical::{
     CANONICAL_VERSION, ToBytes, write_i64, write_u16, write_u32, write_u64, write_u128,
 };
 
-// Cent — re-exported from kuatia-money (swappable integer backing).
-pub use kuatia_money::{
-    Amount, Cent, OverflowError, ParseAmountError, decode_storage_i128, encode_storage_i128,
-};
+pub use kuatia_money::OverflowError;
 
 pub use account::{Account, AccountFlags};
+pub use amount::{Amount, AmountError, Denominate};
+pub use asset::Asset;
 pub use book::{Book, BookBuilder, BookPolicy};
 pub use envelope::{Envelope, EnvelopeBuilder, Metadata};
 pub use ids::{AccountId, AccountSnapshotId, AssetId, BookId, DEFAULT_BOOK, PostingId, TransferId};

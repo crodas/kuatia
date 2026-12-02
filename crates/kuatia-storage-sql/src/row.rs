@@ -8,6 +8,10 @@
 //! depends on the backend, and every amount crosses this module through
 //! [`bind_money`] and [`row_to_cent`] rather than through `Display`/`FromStr`.
 
+use std::sync::Arc;
+
+use kuatia_types::internals;
+use kuatia_types::internals::Cent;
 use std::str::FromStr;
 
 use sqlx::Row;
@@ -141,6 +145,19 @@ pub(crate) fn row_to_account(row: &AnyRow) -> Result<Account, StoreError> {
     })
 }
 
+/// Decode the asset definition a posting read joins in. The registry row is
+/// the same JSON `AssetStore` writes, so a posting comes back whole without a
+/// second query and without a lookup that could fail.
+pub(crate) fn row_to_asset(row: &AnyRow) -> Result<Arc<Asset>, StoreError> {
+    let data: Option<String> = row
+        .try_get("asset_def")
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let data = data.ok_or_else(|| {
+        StoreError::Internal("stored amount names an asset that is not in the registry".to_string())
+    })?;
+    Ok(Arc::new(deserialize_json(&data)?))
+}
+
 pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, StoreError> {
     let transfer_id: String = row
         .try_get("transfer_id")
@@ -154,10 +171,7 @@ pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, 
     let subaccount: i64 = row
         .try_get("subaccount")
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let asset: i32 = row
-        .try_get("asset")
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let value = row_to_cent(dialect, row, "value")?;
+    let amount = internals::amount(row_to_asset(row)?, row_to_cent(dialect, row, "value")?);
 
     Ok(Posting {
         id: PostingId {
@@ -165,7 +179,6 @@ pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, 
             index: idx as u16,
         },
         owner: AccountId::with_sub(owner, subaccount),
-        asset: AssetId::new(asset as u32),
-        value,
+        amount,
     })
 }

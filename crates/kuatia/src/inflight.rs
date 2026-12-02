@@ -13,8 +13,8 @@
 //! See `doc/adr/0014-inflight-holds-via-holding-accounts.md`.
 
 use kuatia_core::{
-    Account, AccountFlags, AccountId, AssetId, BookId, Cent, InsufficientFunds, Receipt, SUB_BITS,
-    Transfer, TransferBuilder, TransferId, hash::double_sha256,
+    Account, AccountFlags, AccountId, Amount, AssetId, BookId, InsufficientFunds, Receipt,
+    SUB_BITS, Transfer, TransferBuilder, TransferId, hash::double_sha256,
 };
 use kuatia_storage::store::TransferRecord;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ use projection::{
 
 /// One leg of an inflight transaction: an amount of an asset funded by `funder`,
 /// parked in `hold`, destined for `destination`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InflightLeg {
     /// Account the funds settle to on confirm.
     pub destination: AccountId,
@@ -39,10 +39,8 @@ pub struct InflightLeg {
     pub hold: AccountId,
     /// Account that funded this leg (the funds return here on void).
     pub funder: AccountId,
-    /// Asset being held.
-    pub asset: AssetId,
-    /// Amount authorized for this leg.
-    pub amount: Cent,
+    /// What this leg holds, carrying the asset it is in.
+    pub amount: Amount,
 }
 
 /// Result of [`Ledger::authorize`].
@@ -80,22 +78,20 @@ pub enum InflightState {
 }
 
 /// Per-(destination, asset) status line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InflightLegStatus {
     /// Destination account.
     pub destination: AccountId,
     /// Holding account.
     pub hold: AccountId,
-    /// Asset.
-    pub asset: AssetId,
-    /// Amount originally authorized.
-    pub authorized: Cent,
-    /// Amount confirmed to the destination so far.
-    pub confirmed: Cent,
-    /// Amount returned to funders so far.
-    pub voided: Cent,
-    /// Amount still held (`= authorized - confirmed - voided`).
-    pub held: Cent,
+    /// Originally authorized.
+    pub authorized: Amount,
+    /// Confirmed to the destination so far.
+    pub confirmed: Amount,
+    /// Returned to funders so far.
+    pub voided: Amount,
+    /// Still held (`= authorized - confirmed - voided`).
+    pub held: Amount,
 }
 
 /// Derived status of an inflight transaction.
@@ -177,17 +173,16 @@ impl Ledger {
                 destination: m.to,
                 hold,
                 funder: m.from,
-                asset: m.asset,
-                amount: m.amount,
+                amount: m.amount.clone(),
             });
-            builder = builder.movement(m.from, hold, m.asset, m.amount);
+            builder = builder.movement(m.from, hold, m.amount.clone());
         }
         let mut md = transfer.metadata.clone();
         md.insert(
             K_INFLIGHT.to_string(),
             encode_meta(&InflightMeta::Authorize { legs: legs.clone() })?,
         );
-        let rewritten = builder.metadata(md).build();
+        let rewritten = builder.metadata(md).build()?;
 
         let receipt = self.commit(rewritten).await?;
         Ok(Authorization {
@@ -217,7 +212,6 @@ impl Ledger {
                             group.hold,
                             group.destination,
                             group.destination,
-                            asset,
                             bal,
                             SettleRole::Confirm,
                         )
@@ -255,16 +249,20 @@ impl Ledger {
         for m in &confirms.movements {
             let leg = legs
                 .iter()
-                .find(|l| l.funder == m.from && l.destination == m.to && l.asset == m.asset)
+                .find(|l| {
+                    l.funder == m.from
+                        && l.destination == m.to
+                        && l.amount.asset_id() == m.amount.asset_id()
+                })
                 .ok_or(LedgerError::InflightLegNotFound {
                     destination: m.to,
-                    asset: m.asset,
+                    asset: m.amount.asset_id(),
                 })?;
-            let held = self.balance(&leg.hold, &m.asset).await?;
-            if m.amount > held {
+            let held = self.balance(&leg.hold, &m.amount.asset_id()).await?;
+            if m.amount.minor_units() > held.minor_units() {
                 return Err(LedgerError::Selection(InsufficientFunds {
                     available: held,
-                    requested: m.amount,
+                    requested: m.amount.clone(),
                 }));
             }
             receipts.push(
@@ -274,8 +272,7 @@ impl Ledger {
                     leg.hold,
                     m.to,
                     m.to,
-                    m.asset,
-                    m.amount,
+                    m.amount.clone(),
                     SettleRole::Confirm,
                 )
                 .await?,
@@ -304,7 +301,7 @@ impl Ledger {
                 // split owns the leg-order and rounding-leftover rules.
                 let remaining = self.balance(&group.hold, asset).await?;
                 for FunderPayout { funder, give } in
-                    distribute_to_funders(&legs, group.hold, *asset, remaining)?
+                    distribute_to_funders(&legs, group.hold, &remaining)?
                 {
                     receipts.push(
                         self.settle(
@@ -313,7 +310,6 @@ impl Ledger {
                             group.hold,
                             funder,
                             group.destination,
-                            *asset,
                             give,
                             SettleRole::Void,
                         )
@@ -343,7 +339,7 @@ impl Ledger {
         // its live per-asset balance. `group_holds` names the holds to fetch;
         // `derive_status` re-derives its own grouping to fold the status.
         let mut hold_history: Vec<(AccountId, Vec<TransferRecord>)> = Vec::new();
-        let mut held: BTreeMap<(AccountId, AssetId), Cent> = BTreeMap::new();
+        let mut held: BTreeMap<(AccountId, AssetId), Amount> = BTreeMap::new();
         for group in group_holds(&legs, *inflight)? {
             hold_history.push((group.hold, self.history(&group.hold).await?));
             for asset in &group.assets {
@@ -404,8 +400,7 @@ impl Ledger {
         hold: AccountId,
         target: AccountId,
         destination: AccountId,
-        asset: AssetId,
-        amount: Cent,
+        amount: Amount,
         role: SettleRole,
     ) -> Result<Receipt, LedgerError> {
         let meta = match role {
@@ -420,9 +415,9 @@ impl Ledger {
         };
         let tx = TransferBuilder::new()
             .book(book)
-            .pay(hold, target, asset, amount)
+            .pay(hold, target, amount)
             .metadata(meta_map(&meta)?)
-            .build();
+            .build()?;
         self.commit(tx).await
     }
 
@@ -460,17 +455,27 @@ fn inflight_subaccount(transfer: &Transfer) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kuatia_core::AccountId;
+    use kuatia_core::{AccountId, Amount, Asset};
+    use std::sync::Arc;
+
+    /// An amount of `asset` in minor units. An amount compares by asset id, so
+    /// building the row here is equivalent to reading it back from the registry.
+    fn money<V>(asset: AssetId, value: V) -> Amount
+    where
+        Amount: From<(V, Arc<Asset>)>,
+    {
+        Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    }
 
     fn pay_trade(amount: i64) -> Transfer {
         TransferBuilder::new()
             .pay(
                 AccountId::new(1),
                 AccountId::new(2),
-                AssetId::new(1),
-                Cent::from(amount),
+                money(AssetId::new(1), amount),
             )
             .build()
+            .unwrap()
     }
 
     #[test]

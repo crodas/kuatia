@@ -9,7 +9,10 @@
 
 use std::collections::BTreeMap;
 
+use kuatia_types::internals;
+use kuatia_types::internals::Cent;
 use kuatia_types::*;
+use std::sync::Arc;
 
 use crate::error::StoreError;
 use crate::events::{LedgerEvent, LedgerEventKind};
@@ -29,6 +32,18 @@ fn make_account(id: i64, flags: AccountFlags) -> Account {
     }
 }
 
+/// An amount of `asset` in minor units. These tests assert on ids and values,
+/// and an amount compares by asset id, so the metadata here is filler.
+fn money<V>(asset: u32, value: V) -> Amount
+where
+    Amount: From<(V, Arc<Asset>)>,
+{
+    Amount::from((
+        value,
+        Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
+    ))
+}
+
 fn make_posting(
     transfer_hash: [u8; 32],
     index: u16,
@@ -42,8 +57,7 @@ fn make_posting(
             index,
         },
         AccountId::new(owner),
-        AssetId::new(asset),
-        Cent::from(value),
+        money(asset, value),
     )
 }
 
@@ -61,8 +75,7 @@ fn make_posting_sub(
             index,
         },
         AccountId::with_sub(owner, sub),
-        AssetId::new(asset),
-        Cent::from(value),
+        money(asset, value),
     )
 }
 
@@ -71,14 +84,12 @@ fn make_envelope_with_book(book: BookId) -> (Envelope, TransferId) {
         .creates(vec![
             NewPosting {
                 owner: AccountId::new(1),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(1, Cent::from(100)),
                 payer: None,
             },
             NewPosting {
                 owner: AccountId::new(99),
-                asset: AssetId::new(1),
-                value: Cent::from(-100),
+                amount: money(1, Cent::from(-100)),
                 payer: None,
             },
         ])
@@ -96,14 +107,12 @@ fn make_envelope() -> (Envelope, TransferId) {
         .creates(vec![
             NewPosting {
                 owner: AccountId::new(1),
-                asset: AssetId::new(1),
-                value: Cent::from(100),
+                amount: money(1, Cent::from(100)),
                 payer: None,
             },
             NewPosting {
                 owner: AccountId::new(99),
-                asset: AssetId::new(1),
-                value: Cent::from(-100),
+                amount: money(1, Cent::from(-100)),
                 payer: None,
             },
         ])
@@ -152,6 +161,16 @@ async fn commit_as(
         store.create_account(seed_account(*owner)).await.unwrap();
     }
 
+    // Register every asset the postings name. A posting read resolves its
+    // asset definition from the registry, so a backend that stores the id in a
+    // column has somewhere to resolve it from.
+    let mut assets: Vec<u32> = create.iter().map(|p| p.asset().0).collect();
+    assets.sort();
+    assets.dedup();
+    for asset in assets {
+        store.create_asset(seed_asset(asset)).await.unwrap();
+    }
+
     let envelope = EnvelopeBuilder::new()
         .consumes(consume.to_vec())
         .creates(
@@ -159,8 +178,7 @@ async fn commit_as(
                 .iter()
                 .map(|p| NewPosting {
                     owner: p.owner,
-                    asset: p.asset,
-                    value: p.value,
+                    amount: money(p.asset().0, internals::cent(&p.amount)),
                     payer: None,
                 })
                 .collect(),
@@ -236,8 +254,7 @@ async fn commit_record(
                     index: i as u16,
                 },
                 np.owner,
-                np.asset,
-                np.value,
+                np.amount.clone(),
             )
         })
         .collect();
@@ -343,7 +360,7 @@ pub async fn commit_creates_postings(store: &(impl Store + 'static)) {
 
     let got = store.get_postings(&[p.id]).await.unwrap();
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].value, Cent::from(100));
+    assert_eq!(got[0].amount.minor_units(), 100);
 }
 
 /// Get non-existent posting returns NotFound.
@@ -374,7 +391,7 @@ pub async fn get_postings_by_account_filters(store: &(impl Store + 'static)) {
         .await
         .unwrap();
     assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].value, Cent::from(100));
+    assert_eq!(filtered[0].amount.minor_units(), 100);
 
     let active = store
         .get_postings_by_account(1, None, None, PostingFilter::Live)
@@ -406,7 +423,7 @@ pub async fn get_postings_by_subaccount(store: &(impl Store + 'static)) {
         .await
         .unwrap();
     assert_eq!(main_only.len(), 1);
-    assert_eq!(main_only[0].value, Cent::from(100));
+    assert_eq!(main_only[0].amount.minor_units(), 100);
     assert_eq!(main_only[0].owner, AccountId::new(1));
 
     // sub = Some(7) is that subaccount only; its two postings are never folded
@@ -567,7 +584,7 @@ pub async fn spent_posting_remains_in_immutable_table(store: &(impl Store + 'sta
 
     let got = store.get_postings(&[p.id]).await.unwrap();
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].value, Cent::from(100));
+    assert_eq!(got[0].amount.minor_units(), 100);
     assert_eq!(state_of(store, p.id).await, PostingState::Spent);
 }
 
@@ -596,10 +613,15 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
 pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
     let account = AccountId::new(70);
     let asset = AssetId::new(1);
+    // A balance answers in an asset, so the asset has to be registered: that is
+    // what lets a zero balance name the same asset a non-zero one does.
+    for id in [1, 2] {
+        store.create_asset(seed_asset(id)).await.unwrap();
+    }
 
     assert_eq!(
         store.live_balance(&account, &asset).await.unwrap(),
-        Cent::ZERO
+        money(1, 0)
     );
 
     let active = make_posting([0xC7; 32], 0, 70, 1, 900);
@@ -635,17 +657,17 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
             )
             .await
             .unwrap();
-        let expected = Cent::checked_sum(live.iter().map(|p| p.value)).unwrap();
+        let expected = Cent::checked_sum(live.iter().map(|p| internals::cent(&p.amount))).unwrap();
         assert_eq!(
             store.live_balance(&account, &asset).await.unwrap(),
-            expected,
+            money(asset.0, expected),
             "live_balance disagreed for {account:?} / {asset:?}"
         );
     }
 
     assert_eq!(
         store.live_balance(&account, &asset).await.unwrap(),
-        Cent::from(650)
+        money(1, 650)
     );
 }
 
@@ -665,8 +687,7 @@ pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
         .consumes(vec![consumed])
         .creates(vec![NewPosting {
             owner: AccountId::new(8),
-            asset: AssetId::new(1),
-            value: Cent::from(100),
+            amount: money(1, Cent::from(100)),
             payer: None,
         }])
         .build();
@@ -1394,6 +1415,85 @@ pub async fn events_sequence_ordering(store: &(impl Store + 'static)) {
 }
 
 // ---------------------------------------------------------------------------
+// AssetStore
+// ---------------------------------------------------------------------------
+
+fn make_asset(id: u32, code: &str, decimals: u8) -> Asset {
+    Asset::new(AssetId::new(id), code, "$", decimals)
+}
+
+/// An asset for a test that only needs one to exist. The code is derived from
+/// the id because a code is unique (ADR-0030), so a fixed one would collide the
+/// moment a test seeds two assets.
+fn seed_asset(id: u32) -> Asset {
+    make_asset(id, &format!("T{id}"), 2)
+}
+
+/// Register an asset and read it back, precision included.
+pub async fn create_and_get_asset(store: &(impl Store + 'static)) {
+    let asset = make_asset(1, "USD", 2);
+    store.create_asset(asset.clone()).await.unwrap();
+    let got = store.get_asset(&AssetId::new(1)).await.unwrap();
+    assert_eq!(got, asset);
+}
+
+/// Registering a known id lands nothing and reports 0, so a caller can tell a
+/// fresh registration from a repeat without reading first.
+pub async fn create_duplicate_asset_reports_zero(store: &(impl Store + 'static)) {
+    let asset = make_asset(1, "USD", 2);
+    assert_eq!(store.create_asset(asset.clone()).await.unwrap(), 1);
+    assert_eq!(
+        store
+            .create_asset(make_asset(1, "NOT-USD", 8))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.get_asset(&AssetId::new(1)).await.unwrap(), asset);
+}
+
+/// An unregistered asset is NotFound, which is what makes an amount of it
+/// impossible to build rather than silently zero-scaled.
+pub async fn get_missing_asset_fails(store: &(impl Store + 'static)) {
+    let err = store.get_asset(&AssetId::new(999)).await.unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)));
+}
+
+/// A code is unique, so a by-code read finds the one row or none. It returns
+/// an Option rather than NotFound because the caller is usually deciding
+/// whether to register it.
+pub async fn get_asset_by_code(store: &(impl Store + 'static)) {
+    assert!(store.get_asset_by_code("USD").await.unwrap().is_none());
+    let usd = make_asset(1, "USD", 2);
+    store.create_asset(usd.clone()).await.unwrap();
+    store.create_asset(make_asset(3, "BTC", 8)).await.unwrap();
+
+    assert_eq!(store.get_asset_by_code("USD").await.unwrap(), Some(usd));
+    assert_eq!(
+        store
+            .get_asset_by_code("BTC")
+            .await
+            .unwrap()
+            .map(|a| a.decimals),
+        Some(8)
+    );
+    assert!(store.get_asset_by_code("usd").await.unwrap().is_none());
+}
+
+/// List every registered asset.
+pub async fn list_assets(store: &(impl Store + 'static)) {
+    store.create_asset(make_asset(1, "USD", 2)).await.unwrap();
+    store.create_asset(make_asset(3, "BTC", 8)).await.unwrap();
+    let mut assets = store.list_assets().await.unwrap();
+    assets.sort_by_key(|a| a.id.0);
+    assert_eq!(assets.len(), 2);
+    assert_eq!(assets[0].code, "USD");
+    assert_eq!(assets[0].decimals, 2);
+    assert_eq!(assets[1].code, "BTC");
+    assert_eq!(assets[1].decimals, 8);
+}
+
+// ---------------------------------------------------------------------------
 // BookStore
 // ---------------------------------------------------------------------------
 
@@ -1452,8 +1552,9 @@ pub async fn balance_projection_absent_is_none(store: &(impl Store + 'static)) {
 /// An appended cache point round-trips: value and watermark come back intact and
 /// carry a store-minted id.
 pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'static)) {
+    store.create_asset(seed_asset(1)).await.unwrap();
     store
-        .append_balance_projection(&AccountId::new(1), &AssetId::new(1), Cent::from(1234), 500)
+        .append_balance_projection(&AccountId::new(1), money(1, 1234), 500)
         .await
         .unwrap();
     let got = store
@@ -1462,8 +1563,8 @@ pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'st
         .unwrap()
         .unwrap();
     assert_eq!(got.account, AccountId::new(1));
-    assert_eq!(got.asset, AssetId::new(1));
-    assert_eq!(got.balance, Cent::from(1234));
+    assert_eq!(got.balance.asset_id(), AssetId::new(1));
+    assert_eq!(got.balance, money(1, 1234));
     assert_eq!(got.watermark, 500);
 }
 
@@ -1473,8 +1574,9 @@ pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'st
 pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store + 'static)) {
     let acc = AccountId::new(1);
     let asset = AssetId::new(1);
+    store.create_asset(seed_asset(1)).await.unwrap();
     store
-        .append_balance_projection(&acc, &asset, Cent::from(100), 200)
+        .append_balance_projection(&acc, money(1, 100), 200)
         .await
         .unwrap();
     let first = store
@@ -1484,7 +1586,7 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         .unwrap();
 
     store
-        .append_balance_projection(&acc, &asset, Cent::from(300), 400)
+        .append_balance_projection(&acc, money(1, 300), 400)
         .await
         .unwrap();
 
@@ -1498,7 +1600,7 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         latest.id > first.id,
         "cache-point id must increase on append"
     );
-    assert_eq!(latest.balance, Cent::from(300));
+    assert_eq!(latest.balance, money(1, 300));
     assert_eq!(latest.watermark, 400);
 
     // As of a time between them, the watermark-400 point is excluded (it would
@@ -1508,7 +1610,7 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(earlier.balance, Cent::from(100));
+    assert_eq!(earlier.balance, money(1, 100));
     assert_eq!(earlier.watermark, 200);
 
     // As of before any cache point, none is returned.
@@ -1581,6 +1683,12 @@ macro_rules! store_tests {
             // EventStore
             append_and_query_events,
             events_sequence_ordering,
+            // AssetStore
+            create_and_get_asset,
+            get_asset_by_code,
+            create_duplicate_asset_reports_zero,
+            get_missing_asset_fails,
+            list_assets,
             // BookStore
             create_and_get_book,
             create_duplicate_book_reports_zero,

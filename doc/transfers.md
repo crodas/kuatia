@@ -7,23 +7,37 @@ existing postings and creates new ones, preserving per-asset conservation.
 
 There are two layers:
 
-- **Intent layer**: callers express movements (from, to, asset, amount). The
-  ledger resolves these into concrete postings.
+- **Intent layer**: callers express movements, each one an amount moving from
+  one account to another. The ledger resolves these into concrete postings.
 - **Envelope layer**: concrete postings to consume and create. Used internally
   after resolution and available for direct callers.
 
 ## Movements
 
-A movement is the fundamental building block:
+A movement is the fundamental building block. A caller states one as an
+[`Amount`](glossary.md#amount), which carries the asset with the value:
+
+```rust
+TransferBuilder::new()
+    .pay(from, to, ("50.00", usd))
+    .build()?
+```
+
+The stored movement holds the same thing:
 
 ```rust
 struct Movement {
     from: AccountId,  // account being debited
     to: AccountId,    // account being credited
-    asset: AssetId,   // asset to transfer
-    amount: Cent,     // amount (may be negative for offset postings)
+    amount: Amount,   // negative for the offset leg of a deposit
 }
 ```
+
+An amount serializes with its asset's definition alongside the value, so a
+stored movement reads back whole without consulting the registry (ADR-0029).
+The content address is the exception: it hashes the asset's id and the value
+alone, so writing a code or a symbol differently cannot re-identify a
+transfer.
 
 Every operation (pay, deposit, withdraw) is expressed as one or more
 movements. The resolve step aggregates net debits per (account, asset) and
@@ -31,14 +45,33 @@ selects postings only for accounts with a positive net debit.
 
 ## Operations
 
+Every verb takes one `amount`, which is anything that converts into an
+[`Amount`](glossary.md#amount):
+
+| Written | Means |
+|---|---|
+| `(500, usd)` | 500 minor units |
+| `("5.00", usd)` | the written form, parsed at the asset's own scale |
+| `(500, &usd)` | the same, without cloning the handle |
+| `usd.amount(500)?` | the same conversion from the asset's side |
+
+The value comes first, the way the money reads aloud. `usd` is an `Arc<Asset>`
+from `ledger.asset(&id)`, or an `Asset` from `ledger.list_assets()`, so an
+unregistered asset cannot be named.
+
+`amount` is a method of the `Denominate` trait, which has to be in scope;
+`kuatia::prelude::*` and `kuatia_core::*` both bring it. The tuple forms need
+no import, and a conversion that fails is held until `build`, which is why
+that is where the `?` sits.
+
 ### Pay
 
 Transfer value between two accounts.
 
 ```rust
 TransferBuilder::new()
-    .pay(from, to, asset, amount)
-    .build()
+    .pay(from, to, amount)
+    .build()?
 ```
 
 Produces one movement:
@@ -59,8 +92,8 @@ and a credit on the target.
 
 ```rust
 TransferBuilder::new()
-    .deposit(to, asset, amount, external)
-    .build()
+    .deposit(to, amount, external)
+    .build()?
 ```
 
 Produces two movements:
@@ -85,8 +118,8 @@ Move value from an account to an external destination.
 
 ```rust
 TransferBuilder::new()
-    .withdraw(from, asset, amount, external)
-    .build()
+    .withdraw(from, amount, external)
+    .build()?
 ```
 
 Produces one movement:
@@ -104,8 +137,8 @@ For operations that don't fit the convenience methods:
 
 ```rust
 TransferBuilder::new()
-    .movement(from, to, asset, amount)
-    .build()
+    .movement(from, to, amount)
+    .build()?
 ```
 
 ## Resolve Algorithm
@@ -183,9 +216,9 @@ Set `reference` on anything that may legitimately repeat:
 
 ```rust
 let top_up = TransferBuilder::new()
-    .deposit(alice, usd, Cent::from(5_000), bank)?
+    .deposit(alice, ("50.00", usd), bank)
     .reference("top-up-8f21c4")   // this payment, not the last identical one
-    .build();
+    .build()?;
 ```
 
 Read the other way, this is retry safety: repeat the same reference and a
@@ -212,9 +245,9 @@ booked on, which is a correction, a late settlement or a future-dated order:
 
 ```rust
 let correction = TransferBuilder::new()
-    .pay(alice, bob, usd, amount)
+    .pay(alice, bob, (amount, usd))
     .value_date(ValueDate::new(2026, 11, 20)?)
-    .build();
+    .build()?;
 ```
 
 `ValueDate` is a calendar day, not an instant, so no timezone can shift it.
@@ -239,11 +272,11 @@ The `TransferBuilder` provides a fluent API for constructing transfers:
 
 ```rust
 let transfer = TransferBuilder::new()
-    .deposit(alice, usd, Cent::from(1000), bank)
-    .pay(alice, bob, usd, Cent::from(200))
+    .deposit(alice, (1000, usd), bank)
+    .pay(alice, bob, (200, usd))
     .book(sales_book)
     .metadata(metadata)
-    .build();
+    .build()?;
 ```
 
 A single transfer can contain multiple movements of different types. All

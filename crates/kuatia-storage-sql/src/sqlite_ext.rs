@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use libsqlite3_sys as ffi;
 
 use kuatia_storage::error::StoreError;
-use kuatia_types::{decode_storage_i128, encode_storage_i128};
+use kuatia_types::internals::{decode_storage_i128, encode_storage_i128};
 
 /// Width of a stored amount, in bytes.
 const WIDTH: usize = 16;

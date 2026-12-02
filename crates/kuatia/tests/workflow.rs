@@ -9,6 +9,16 @@ use kuatia::mem_store::InMemoryStore;
 use kuatia::workflow::run_transfers;
 use kuatia_core::*;
 
+/// An amount of `asset` in minor units. An amount compares by asset id, and the
+/// tests register these same ids, so building the row here is equivalent to
+/// reading it back from the registry.
+fn money<V>(asset: AssetId, value: V) -> Amount
+where
+    Amount: From<(V, Arc<Asset>)>,
+{
+    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+}
+
 fn usd() -> AssetId {
     AssetId::new(1)
 }
@@ -47,19 +57,26 @@ async fn setup_ledger() -> Arc<Ledger> {
             .await
             .unwrap();
     }
+    ledger
+        .create_asset(Asset::new(usd(), "USD", "$", 2))
+        .await
+        .unwrap();
 
     ledger
 }
 
-fn deposit(to: AccountId, amount: Cent) -> Transfer {
+fn deposit(to: AccountId, amount: i64) -> Transfer {
     TransferBuilder::new()
-        .deposit(to, usd(), amount, external())
-        .unwrap()
+        .deposit(to, money(usd(), amount), external())
         .build()
+        .unwrap()
 }
 
-fn pay(from: AccountId, to: AccountId, amount: Cent) -> Transfer {
-    TransferBuilder::new().pay(from, to, usd(), amount).build()
+fn pay(from: AccountId, to: AccountId, amount: i64) -> Transfer {
+    TransferBuilder::new()
+        .pay(from, to, money(usd(), amount))
+        .build()
+        .unwrap()
 }
 
 /// A two-movement workflow (deposit then pay) commits both legs in order.
@@ -69,26 +86,35 @@ async fn workflow_happy_path() {
 
     let receipts = run_transfers(
         &ledger,
-        &[
-            deposit(account(1), Cent::from(100)),
-            pay(account(1), account(2), Cent::from(60)),
-        ],
+        &[deposit(account(1), 100), pay(account(1), account(2), 60)],
     )
     .await
     .unwrap();
     assert_eq!(receipts.len(), 2);
 
     assert_eq!(
-        ledger.balance(&account(1), &usd()).await.unwrap(),
-        Cent::from(40)
+        ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        40
     );
     assert_eq!(
-        ledger.balance(&account(2), &usd()).await.unwrap(),
-        Cent::from(60)
+        ledger
+            .balance(&account(2), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        60
     );
     assert_eq!(
-        ledger.balance(&external(), &usd()).await.unwrap(),
-        Cent::from(-100)
+        ledger
+            .balance(&external(), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        -100
     );
 }
 
@@ -101,10 +127,7 @@ async fn workflow_compensation_on_failure() {
 
     let err = run_transfers(
         &ledger,
-        &[
-            deposit(account(1), Cent::from(50)),
-            pay(account(1), account(2), Cent::from(100)),
-        ],
+        &[deposit(account(1), 50), pay(account(1), account(2), 100)],
     )
     .await
     .unwrap_err();
@@ -115,12 +138,20 @@ async fn workflow_compensation_on_failure() {
     );
     // The deposit was compensated (reversed); the net effect is zero.
     assert_eq!(
-        ledger.balance(&account(1), &usd()).await.unwrap(),
-        Cent::ZERO
+        ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        0
     );
     assert_eq!(
-        ledger.balance(&external(), &usd()).await.unwrap(),
-        Cent::ZERO
+        ledger
+            .balance(&external(), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        0
     );
 }
 
@@ -132,9 +163,9 @@ async fn workflow_three_steps_happy() {
     let receipts = run_transfers(
         &ledger,
         &[
-            deposit(account(1), Cent::from(100)),
-            pay(account(1), account(2), Cent::from(60)),
-            pay(account(2), account(3), Cent::from(30)),
+            deposit(account(1), 100),
+            pay(account(1), account(2), 60),
+            pay(account(2), account(3), 30),
         ],
     )
     .await
@@ -142,15 +173,27 @@ async fn workflow_three_steps_happy() {
     assert_eq!(receipts.len(), 3);
 
     assert_eq!(
-        ledger.balance(&account(1), &usd()).await.unwrap(),
-        Cent::from(40)
+        ledger
+            .balance(&account(1), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        40
     );
     assert_eq!(
-        ledger.balance(&account(2), &usd()).await.unwrap(),
-        Cent::from(30)
+        ledger
+            .balance(&account(2), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        30
     );
     assert_eq!(
-        ledger.balance(&account(3), &usd()).await.unwrap(),
-        Cent::from(30)
+        ledger
+            .balance(&account(3), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        30
     );
 }

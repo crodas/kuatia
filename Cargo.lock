@@ -1104,6 +1104,7 @@ dependencies = [
  "bitflags",
  "kuatia-money",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

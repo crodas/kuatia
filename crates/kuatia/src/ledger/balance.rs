@@ -27,20 +27,22 @@ use std::sync::Arc;
 
 use tracing::instrument;
 
-use kuatia_core::{AccountId, AssetId, Cent, PostingId};
+use kuatia_core::internals;
+use kuatia_core::internals::Cent;
+use kuatia_core::{AccountId, Amount, Asset, AssetId, PostingId};
 use kuatia_storage::store::{Store, TransferQuery, TransferRecord};
 
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
 
-/// A single subaccount's balance for one asset. Balances are always reported
-/// per subaccount and never summed across them (ADR-0012).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A single subaccount's balance. Balances are always reported per subaccount
+/// and never summed across them (ADR-0012).
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SubAccountBalance {
     /// The subaccount this balance belongs to.
     pub account: AccountId,
-    /// The balance of `account` for the queried asset.
-    pub value: Cent,
+    /// What that subaccount holds, carrying the asset it is denominated in.
+    pub amount: Amount,
 }
 
 // ---------------------------------------------------------------------------
@@ -66,8 +68,8 @@ async fn fold_account_delta(
     // Created side (credits): the envelope carries owner/asset/value directly.
     for record in records {
         for np in record.envelope.creates() {
-            if np.owner == *account && np.asset == *asset {
-                delta = delta.checked_add(np.value)?;
+            if np.owner == *account && np.asset() == *asset {
+                delta = delta.checked_add(internals::cent(&np.amount))?;
                 count += 1;
             }
         }
@@ -86,8 +88,8 @@ async fn fold_account_delta(
     }
     if !consumed_ids.is_empty() {
         for posting in store.get_postings(&consumed_ids).await? {
-            if posting.owner == *account && posting.asset == *asset {
-                delta = delta.checked_sub(posting.value)?;
+            if posting.owner == *account && posting.asset() == *asset {
+                delta = delta.checked_sub(internals::cent(&posting.amount))?;
                 count += 1;
             }
         }
@@ -139,11 +141,11 @@ pub(super) async fn append_cache_point(
     min_new: u64,
     debounce_ms: i64,
     account: &AccountId,
-    asset: &AssetId,
+    asset: Arc<Asset>,
 ) -> Result<(), LedgerError> {
     let new_watermark = now_millis()?.saturating_sub(grace_ms);
     let closest = store
-        .get_closest_balance_projection(account, asset, new_watermark)
+        .get_closest_balance_projection(account, &asset.id, new_watermark)
         .await?;
     let (snapshot, from_ts) = match closest {
         // Storage-based debounce: a cache point within `debounce_ms` below the
@@ -153,13 +155,16 @@ pub(super) async fn append_cache_point(
         // A cache point already covers this watermark: nothing to add. (Also the
         // debounce == 0 stop, so an exact-or-newer watermark is never duplicated.)
         Some(p) if p.watermark >= new_watermark => return Ok(()),
-        Some(p) => (p.balance, Some(p.watermark.saturating_add(1))),
+        Some(p) => (
+            internals::cent(&p.balance),
+            Some(p.watermark.saturating_add(1)),
+        ),
         None => (Cent::ZERO, None),
     };
     let (fold, count) = fold_tail(
         store,
         account,
-        asset,
+        &asset.id,
         from_ts,
         Some(new_watermark.saturating_add(1)),
     )
@@ -168,9 +173,9 @@ pub(super) async fn append_cache_point(
     if count < min_new {
         return Ok(());
     }
-    let balance = snapshot.checked_add(fold)?;
+    let balance = internals::amount(asset, snapshot.checked_add(fold)?);
     store
-        .append_balance_projection(account, asset, balance, new_watermark)
+        .append_balance_projection(account, balance, new_watermark)
         .await?;
     Ok(())
 }
@@ -183,12 +188,20 @@ impl Ledger {
     /// checks against. Still `O(live postings)`, but the SQL store adds them up
     /// inside the database rather than shipping every row here; prefer
     /// [`balance`](Ledger::balance) for the everyday read.
-    #[instrument(skip(self), name = "ledger.balance_exact")]
     pub async fn balance_exact(
         &self,
         account: &AccountId,
+        asset: impl Into<AssetId>,
+    ) -> Result<Amount, LedgerError> {
+        self.balance_exact_of(account, &asset.into()).await
+    }
+
+    #[instrument(skip(self), name = "ledger.balance_exact")]
+    async fn balance_exact_of(
+        &self,
+        account: &AccountId,
         asset: &AssetId,
-    ) -> Result<Cent, LedgerError> {
+    ) -> Result<Amount, LedgerError> {
         Ok(self.store.live_balance(account, asset).await?)
     }
 
@@ -201,14 +214,27 @@ impl Ledger {
     /// history) and bootstraps a cache point in the background. Once enough
     /// credits/debits have accrued since the closest cache point, it also appends
     /// a new one in the background for later reads.
+    pub async fn balance(
+        &self,
+        account: &AccountId,
+        asset: impl Into<AssetId>,
+    ) -> Result<Amount, LedgerError> {
+        self.balance_of(account, &asset.into()).await
+    }
+
     #[instrument(skip(self), name = "ledger.balance")]
-    pub async fn balance(&self, account: &AccountId, asset: &AssetId) -> Result<Cent, LedgerError> {
+    async fn balance_of(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<Amount, LedgerError> {
         let now = now_millis()?;
+        let row = self.asset_by_id(asset).await?;
         let closest = self
             .store
             .get_closest_balance_projection(account, asset, now)
             .await?;
-        match closest {
+        let value = match closest {
             Some(p) => {
                 let (tail, count) = fold_tail(
                     self.store(),
@@ -219,20 +245,21 @@ impl Ledger {
                 )
                 .await?;
                 if count >= self.projection.snapshot_interval {
-                    self.spawn_append(*account, *asset);
+                    self.spawn_append(*account, Arc::clone(&row));
                 }
-                Ok(p.balance.checked_add(tail)?)
+                internals::cent(&p.balance).checked_add(tail)?
             }
             // No cache point: the authoritative live sum is O(live postings),
             // cheaper than folding the whole history. Bootstrap a cache point in
             // the background (the append itself gates on `snapshot_interval`, so a
             // small account never actually appends) so later reads use the tail.
             None => {
-                let balance = self.balance_exact(account, asset).await?;
-                self.spawn_append(*account, *asset);
-                Ok(balance)
+                let live = internals::cent(&self.store.live_balance(account, asset).await?);
+                self.spawn_append(*account, Arc::clone(&row));
+                live
             }
-        }
+        };
+        Ok(internals::amount(row, value))
     }
 
     /// The balance as it stood at `as_of`, a commit instant in unix
@@ -249,13 +276,22 @@ impl Ledger {
     /// timestamp, so that sum is always "now". It also appends no cache point,
     /// since a new one's watermark comes from the current clock and would
     /// describe a window this read never looked at.
-    #[instrument(skip(self), name = "ledger.balance_as_of")]
     pub async fn balance_as_of(
+        &self,
+        account: &AccountId,
+        asset: impl Into<AssetId>,
+        as_of: i64,
+    ) -> Result<Amount, LedgerError> {
+        self.balance_as_of_id(account, &asset.into(), as_of).await
+    }
+
+    #[instrument(skip(self), name = "ledger.balance_as_of")]
+    async fn balance_as_of_id(
         &self,
         account: &AccountId,
         asset: &AssetId,
         as_of: i64,
-    ) -> Result<Cent, LedgerError> {
+    ) -> Result<Amount, LedgerError> {
         let closest = self
             .store
             .get_closest_balance_projection(account, asset, as_of)
@@ -269,10 +305,11 @@ impl Ledger {
             Some(as_of.saturating_add(1)),
         )
         .await?;
-        match closest {
-            Some(p) => Ok(p.balance.checked_add(tail)?),
-            None => Ok(tail),
-        }
+        let value = match closest {
+            Some(p) => internals::cent(&p.balance).checked_add(tail)?,
+            None => tail,
+        };
+        Ok(internals::amount(self.asset_by_id(asset).await?, value))
     }
 
     /// Report the per-subaccount balances of a base account for one asset.
@@ -282,8 +319,17 @@ impl Ledger {
     /// `sub == None` spans every subaccount of `account`'s base id; `Some(s)`
     /// restricts to that one. Balances are never summed across subaccounts
     /// (ADR-0012).
-    #[instrument(skip(self), name = "ledger.balances")]
     pub async fn balances(
+        &self,
+        account: &AccountId,
+        asset: impl Into<AssetId>,
+        sub: Option<i64>,
+    ) -> Result<Vec<SubAccountBalance>, LedgerError> {
+        self.balances_of(account, &asset.into(), sub).await
+    }
+
+    #[instrument(skip(self), name = "ledger.balances")]
+    async fn balances_of(
         &self,
         account: &AccountId,
         asset: &AssetId,
@@ -296,10 +342,10 @@ impl Ledger {
             {
                 continue;
             }
-            let value = self.balance(&subaccount, asset).await?;
+            let amount = self.balance_of(&subaccount, asset).await?;
             result.push(SubAccountBalance {
                 account: subaccount,
-                value,
+                amount,
             });
         }
         Ok(result)
@@ -337,17 +383,18 @@ impl Ledger {
     /// point already exists, so a hot account read at high QPS does at most one
     /// fold per grace window, coordinated across every instance rather than in
     /// this process's memory.
-    fn spawn_append(&self, account: AccountId, asset: AssetId) {
+    fn spawn_append(&self, account: AccountId, asset: Arc<Asset>) {
         let store = Arc::clone(&self.store);
         let grace = self.projection.grace_ms;
         let min_new = self.projection.snapshot_interval;
         tokio::spawn(async move {
+            let id = asset.id;
             if let Err(err) =
-                append_cache_point(store.as_ref(), grace, min_new, grace, &account, &asset).await
+                append_cache_point(store.as_ref(), grace, min_new, grace, &account, asset).await
             {
                 // Best effort: a failed append only lengthens a later read's tail.
                 // Log it so a projection that silently stops advancing is visible.
-                tracing::warn!(?account, ?asset, error = %err, "balance projection append failed");
+                tracing::warn!(?account, asset = ?id, error = %err, "balance projection append failed");
             }
         });
     }

@@ -11,10 +11,9 @@ use axum::{
     extract::{Path, Query, State},
     routing::get,
 };
-use kuatia_core::AccountId;
+use kuatia_core::{AccountId, Asset};
 use serde::Deserialize;
 
-use crate::assets::AssetMeta;
 use crate::data::{
     AccountDetailDto, AccountDto, ApiError, AppState, EventDto, OverviewDto, TransferDto,
 };
@@ -31,7 +30,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn assets(State(state): State<AppState>) -> Json<Vec<AssetMeta>> {
+async fn assets(State(state): State<AppState>) -> Json<Vec<Asset>> {
     Json((*state.assets).clone())
 }
 

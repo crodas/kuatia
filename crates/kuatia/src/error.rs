@@ -6,8 +6,9 @@
 use std::error::Error;
 use std::fmt;
 
+use kuatia_core::internals::OverflowError;
 use kuatia_core::{
-    AccountId, AssetId, BookId, InsufficientFunds, OverflowError, PostingId, ResolveError,
+    AccountId, AmountError, AssetId, BookId, InsufficientFunds, PostingId, ResolveError,
     TransferId, ValidationError,
 };
 use kuatia_storage::error::StoreError;
@@ -52,6 +53,25 @@ pub enum LedgerError {
         account: AccountId,
         /// Version this attempt targeted (`current + 1` at read time).
         expected: u64,
+    },
+    /// An amount could not be built, or two assets were combined.
+    Amount(AmountError),
+    /// An amount named an asset that is not in the registry. An unregistered
+    /// asset has no precision, so there is no amount of it to build.
+    AssetNotFound(AssetId),
+    /// An asset with this id is already registered. A row is immutable, so a
+    /// second registration is rejected rather than merged.
+    AssetAlreadyExists(AssetId),
+    /// A code is registered with metadata other than the one asked for. The row
+    /// is immutable and the stored precision is what every amount recorded
+    /// against it was written at, so neither side can quietly win.
+    AssetRedefined {
+        /// The code both definitions claim.
+        code: String,
+        /// Decimal places the registry holds.
+        registered: u8,
+        /// Decimal places the caller asked for.
+        requested: u8,
     },
     /// A transfer named a book that does not exist.
     BookNotFound(BookId),
@@ -113,6 +133,17 @@ impl fmt::Display for LedgerError {
                 f,
                 "account version conflict for {account:?}: could not append version {expected}"
             ),
+            Self::Amount(e) => write!(f, "amount: {e}"),
+            Self::AssetNotFound(id) => write!(f, "asset not registered: {id:?}"),
+            Self::AssetAlreadyExists(id) => write!(f, "asset already registered: {id:?}"),
+            Self::AssetRedefined {
+                code,
+                registered,
+                requested,
+            } => write!(
+                f,
+                "asset {code} is registered with {registered} decimals, asked for {requested}"
+            ),
             Self::BookNotFound(id) => write!(f, "book not found: {id:?}"),
             Self::BookAlreadyExists(id) => write!(f, "book already exists: {id:?}"),
             Self::InflightNotFound(id) => write!(f, "inflight transaction not found: {id:?}"),
@@ -151,6 +182,7 @@ impl Error for LedgerError {
             Self::Validation(e) => Some(e),
             Self::Store(e) => Some(e),
             Self::Selection(e) => Some(e),
+            Self::Amount(e) => Some(e),
             Self::Overflow => Some(&OverflowError),
             Self::CompensationFailed { original, .. } => Some(original.as_ref()),
             _ => None,
@@ -176,6 +208,12 @@ impl From<ResolveError> for LedgerError {
             ResolveError::Selection(s) => LedgerError::Selection(s),
             ResolveError::Overflow => LedgerError::Overflow,
         }
+    }
+}
+
+impl From<AmountError> for LedgerError {
+    fn from(e: AmountError) -> Self {
+        Self::Amount(e)
     }
 }
 

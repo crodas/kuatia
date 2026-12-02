@@ -35,21 +35,22 @@ Entering escrow is an ordinary payment, final the moment it commits:
 ```rust
 ledger.commit(
     TransferBuilder::new()
-        .pay(buyer, escrow_for(agreement), usd, amount)
+        .pay(buyer, escrow_for(agreement), ("120.00", &usd))
         .reference("escrow-in-7001")
-        .build(),
+        .build()?,
 ).await?;
 ```
 
 Leaving it is the same transfer with a different destination. Release pays the seller, refund pays the buyer, and nothing distinguishes them to the ledger:
 
 ```rust
+// The balance read hands back an amount, so it pays straight out again.
 let held = ledger.balance(&escrow_for(agreement), &usd).await?;
 ledger.commit(
     TransferBuilder::new()
-        .pay(escrow_for(agreement), seller, usd, held)   // or back to buyer
+        .pay(escrow_for(agreement), seller, held)   // or back to buyer
         .reference("escrow-release-7001")
-        .build(),
+        .build()?,
 ).await?;
 ```
 

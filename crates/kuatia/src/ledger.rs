@@ -7,18 +7,24 @@
 //! - `commit`: the commit engine (resolve, validate, atomic apply, reverse).
 //!   This is what a ledger fundamentally *is*.
 //! - `lifecycle`: account create, freeze, unfreeze, close.
+//! - `asset`: the asset registry and its process-lifetime cache.
 //! - `balance`: per-subaccount balance queries.
 //! - `query`: read-only queries and book CRUD (thin `Store` pass-throughs that
 //!   relabel `StoreError` as [`LedgerError`]).
 //!
 //! The inflight-hold API is a further cluster, in [`crate::inflight`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use kuatia_types::{Asset, AssetId};
+use tokio::sync::RwLock;
 
 use kuatia_storage::store::Store;
 
 use crate::error::LedgerError;
 
+mod asset;
 mod balance;
 mod commit;
 mod lifecycle;
@@ -73,6 +79,9 @@ pub(crate) fn now_millis() -> Result<i64, LedgerError> {
 pub struct Ledger {
     store: Arc<dyn Store>,
     projection: ProjectionConfig,
+    /// Registry rows are immutable, so a hit never goes stale and the cache
+    /// needs no invalidation.
+    assets: RwLock<HashMap<AssetId, Arc<Asset>>>,
 }
 
 impl Ledger {
@@ -81,6 +90,7 @@ impl Ledger {
         Self {
             store: Arc::new(store),
             projection: ProjectionConfig::default(),
+            assets: RwLock::new(HashMap::new()),
         }
     }
 

@@ -11,7 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kuatia_core::{AccountId, AssetId, Cent, Metadata, OverflowError, TransferId};
+use std::sync::Arc;
+
+use kuatia_core::internals;
+use kuatia_core::internals::Cent;
+use kuatia_core::{AccountId, Amount, AmountError, Asset, AssetId, Metadata, TransferId};
 use kuatia_storage::error::StoreError;
 use kuatia_storage::store::TransferRecord;
 use serde::{Deserialize, Serialize};
@@ -113,8 +117,16 @@ fn holds_of(legs: &[InflightLeg]) -> BTreeSet<AccountId> {
 fn assets_of(legs: &[InflightLeg], hold: AccountId) -> BTreeSet<AssetId> {
     legs.iter()
         .filter(|l| l.hold == hold)
-        .map(|l| l.asset)
+        .map(|l| l.amount.asset_id())
         .collect()
+}
+
+/// The asset definition carried by this hold's legs in `asset`. Every leg of one
+/// hold in one asset carries the same definition, so the first is enough.
+fn leg_asset(legs: &[InflightLeg], hold: AccountId, asset: AssetId) -> Option<&Arc<Asset>> {
+    legs.iter()
+        .find(|l| l.hold == hold && l.amount.asset_id() == asset)
+        .map(|l| l.amount.asset())
 }
 
 fn destination_of(
@@ -143,7 +155,7 @@ pub(super) struct StatusInput<'a> {
     /// Settle transfers found in each hold's history, tagged with that hold.
     pub(super) hold_history: &'a [(AccountId, Vec<TransferRecord>)],
     /// Live held balance per (hold, asset).
-    pub(super) held: &'a BTreeMap<(AccountId, AssetId), Cent>,
+    pub(super) held: &'a BTreeMap<(AccountId, AssetId), Amount>,
 }
 
 /// Fold the leg table, settling transfers, and held balances into an
@@ -164,8 +176,10 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
     // Authorized per (hold, asset).
     let mut authorized: BTreeMap<(AccountId, AssetId), Cent> = BTreeMap::new();
     for l in legs {
-        let e = authorized.entry((l.hold, l.asset)).or_insert(Cent::ZERO);
-        *e = e.checked_add(l.amount)?;
+        let e = authorized
+            .entry((l.hold, l.amount.asset_id()))
+            .or_insert(Cent::ZERO);
+        *e = e.checked_add(internals::cent(&l.amount))?;
     }
 
     // Index history by hold so attribution keys on the fetched-for hold, never
@@ -190,8 +204,10 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
                 if np.owner == group.hold {
                     continue; // change returned to the hold, not settled out
                 }
-                let e = bucket.entry((group.hold, np.asset)).or_insert(Cent::ZERO);
-                *e = e.checked_add(np.value)?;
+                let e = bucket
+                    .entry((group.hold, np.amount.asset_id()))
+                    .or_insert(Cent::ZERO);
+                *e = e.checked_add(internals::cent(&np.amount))?;
             }
         }
     }
@@ -199,26 +215,19 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
     let mut lines = Vec::new();
     for group in &groups {
         for asset in &group.assets {
+            // The leg table is where the asset's definition comes from: a status
+            // line reports amounts, and every leg of this hold in this asset
+            // carries the same one.
+            let row = leg_asset(legs, group.hold, *asset).ok_or_else(|| malformed(inflight))?;
+            let key = (group.hold, *asset);
+            let at = |value: Cent| internals::amount(Arc::clone(row), value);
             lines.push(InflightLegStatus {
                 destination: group.destination,
                 hold: group.hold,
-                asset: *asset,
-                authorized: authorized
-                    .get(&(group.hold, *asset))
-                    .copied()
-                    .unwrap_or(Cent::ZERO),
-                confirmed: confirmed
-                    .get(&(group.hold, *asset))
-                    .copied()
-                    .unwrap_or(Cent::ZERO),
-                voided: voided
-                    .get(&(group.hold, *asset))
-                    .copied()
-                    .unwrap_or(Cent::ZERO),
-                held: held
-                    .get(&(group.hold, *asset))
-                    .copied()
-                    .unwrap_or(Cent::ZERO),
+                authorized: at(authorized.get(&key).copied().unwrap_or(Cent::ZERO)),
+                confirmed: at(confirmed.get(&key).copied().unwrap_or(Cent::ZERO)),
+                voided: at(voided.get(&key).copied().unwrap_or(Cent::ZERO)),
+                held: held.get(&key).cloned().unwrap_or_else(|| at(Cent::ZERO)),
             });
         }
     }
@@ -263,7 +272,7 @@ fn overall_state(lines: &[InflightLegStatus]) -> InflightState {
 /// One funder's share of a voided hold balance.
 pub(super) struct FunderPayout {
     pub(super) funder: AccountId,
-    pub(super) give: Cent,
+    pub(super) give: Amount,
 }
 
 /// Split `remaining` back to the funders of `(hold, asset)` in leg order, each
@@ -273,13 +282,14 @@ pub(super) struct FunderPayout {
 pub(super) fn distribute_to_funders(
     legs: &[InflightLeg],
     hold: AccountId,
-    asset: AssetId,
-    mut remaining: Cent,
-) -> Result<Vec<FunderPayout>, OverflowError> {
+    remaining: &Amount,
+) -> Result<Vec<FunderPayout>, AmountError> {
+    let asset = remaining.asset();
+    let mut left = internals::cent(remaining);
     let mut funders: Vec<(AccountId, Cent)> = legs
         .iter()
-        .filter(|l| l.hold == hold && l.asset == asset)
-        .map(|l| (l.funder, l.amount))
+        .filter(|l| l.hold == hold && l.amount.asset_id() == remaining.asset_id())
+        .map(|l| (l.funder, internals::cent(&l.amount)))
         .collect();
     // Ensure any co-funding rounding leftover lands on the last funder.
     if let Some(last) = funders.last_mut() {
@@ -288,13 +298,16 @@ pub(super) fn distribute_to_funders(
 
     let mut payouts = Vec::new();
     for (funder, cap) in funders {
-        if !remaining.is_positive() {
+        if !left.is_positive() {
             break;
         }
-        let give = if cap < remaining { cap } else { remaining };
+        let give = if cap < left { cap } else { left };
         if give.is_positive() {
-            payouts.push(FunderPayout { funder, give });
-            remaining = remaining.checked_sub(give)?;
+            payouts.push(FunderPayout {
+                funder,
+                give: internals::amount(Arc::clone(asset), give),
+            });
+            left = left.checked_sub(give)?;
         }
     }
     Ok(payouts)
@@ -307,15 +320,20 @@ mod tests {
 
     // -- overall_state golden vectors --------------------------------------
 
+    /// One asset for the whole fixture, since `overall_state` reads only the
+    /// four values and never compares across assets.
+    fn money(value: i64) -> Amount {
+        Amount::from((value, Arc::new(Asset::new(AssetId::new(1), "TEST", "$", 2))))
+    }
+
     fn line(authorized: i64, confirmed: i64, voided: i64, held: i64) -> InflightLegStatus {
         InflightLegStatus {
             destination: AccountId::new(2),
             hold: AccountId::with_sub(2, 7),
-            asset: AssetId::new(1),
-            authorized: Cent::from(authorized),
-            confirmed: Cent::from(confirmed),
-            voided: Cent::from(voided),
-            held: Cent::from(held),
+            authorized: money(authorized),
+            confirmed: money(confirmed),
+            voided: money(voided),
+            held: money(held),
         }
     }
 
@@ -368,51 +386,47 @@ mod tests {
 
     // -- distribute_to_funders golden vectors ------------------------------
 
+    fn money_of(asset: u32, value: i64) -> Amount {
+        Amount::from((
+            value,
+            Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
+        ))
+    }
+
     fn leg(funder: i64, hold_sub: i64, asset: u32, amount: i64) -> InflightLeg {
         InflightLeg {
             destination: AccountId::new(2),
             hold: AccountId::with_sub(2, hold_sub),
             funder: AccountId::new(funder),
-            asset: AssetId::new(asset),
-            amount: Cent::from(amount),
+            amount: money_of(asset, amount),
         }
     }
 
     #[test]
     fn distribute_single_funder_gets_whole_balance() {
         let legs = [leg(1, 7, 1, 100)];
-        let out = distribute_to_funders(
-            &legs,
-            AccountId::with_sub(2, 7),
-            AssetId::new(1),
-            Cent::from(80),
-        )
-        .unwrap();
+        let out =
+            distribute_to_funders(&legs, AccountId::with_sub(2, 7), &money_of(1, 80)).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].funder, AccountId::new(1));
         // Last (only) funder's cap is lifted, so the whole remaining is returned.
-        assert_eq!(out[0].give, Cent::from(80));
+        assert_eq!(out[0].give.minor_units(), 80);
     }
 
     #[test]
     fn distribute_co_funders_split_by_cap() {
         // Two funders of 60 and 40; a remaining 100 splits 60 / 40.
         let legs = [leg(1, 7, 1, 60), leg(3, 7, 1, 40)];
-        let out = distribute_to_funders(
-            &legs,
-            AccountId::with_sub(2, 7),
-            AssetId::new(1),
-            Cent::from(100),
-        )
-        .unwrap();
+        let out =
+            distribute_to_funders(&legs, AccountId::with_sub(2, 7), &money_of(1, 100)).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(
-            (out[0].funder, out[0].give),
-            (AccountId::new(1), Cent::from(60))
+            (out[0].funder, out[0].give.clone()),
+            (AccountId::new(1), money_of(1, 60))
         );
         assert_eq!(
-            (out[1].funder, out[1].give),
-            (AccountId::new(3), Cent::from(40))
+            (out[1].funder, out[1].give.clone()),
+            (AccountId::new(3), money_of(1, 40))
         );
     }
 
@@ -421,28 +435,18 @@ mod tests {
         // First funder capped at 60; the last funder's cap is lifted so it
         // absorbs the leftover (100 - 60 = 40, even though it funded only 30).
         let legs = [leg(1, 7, 1, 60), leg(3, 7, 1, 30)];
-        let out = distribute_to_funders(
-            &legs,
-            AccountId::with_sub(2, 7),
-            AssetId::new(1),
-            Cent::from(100),
-        )
-        .unwrap();
+        let out =
+            distribute_to_funders(&legs, AccountId::with_sub(2, 7), &money_of(1, 100)).unwrap();
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].give, Cent::from(60));
-        assert_eq!(out[1].give, Cent::from(40));
+        assert_eq!(out[0].give.minor_units(), 60);
+        assert_eq!(out[1].give.minor_units(), 40);
     }
 
     #[test]
     fn distribute_no_funders_yields_no_payouts() {
         let legs: [InflightLeg; 0] = [];
-        let out = distribute_to_funders(
-            &legs,
-            AccountId::with_sub(2, 7),
-            AssetId::new(1),
-            Cent::from(100),
-        )
-        .unwrap();
+        let out =
+            distribute_to_funders(&legs, AccountId::with_sub(2, 7), &money_of(1, 100)).unwrap();
         assert!(out.is_empty());
     }
 
@@ -468,8 +472,7 @@ mod tests {
     fn np(owner: AccountId, asset: u32, value: i64) -> NewPosting {
         NewPosting {
             owner,
-            asset: AssetId::new(asset),
-            value: Cent::from(value),
+            amount: money_of(asset, value),
             payer: None,
         }
     }
@@ -493,7 +496,7 @@ mod tests {
         );
         let hold_history = vec![(hold, vec![confirm])];
         let mut held = BTreeMap::new();
-        held.insert((hold, AssetId::new(1)), Cent::from(40));
+        held.insert((hold, AssetId::new(1)), money_of(1, 40));
 
         let status = derive_status(StatusInput {
             inflight,
@@ -504,11 +507,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(status.legs.len(), 1);
-        let l = status.legs[0];
-        assert_eq!(l.authorized, Cent::from(100));
-        assert_eq!(l.confirmed, Cent::from(60)); // change to hold excluded
-        assert_eq!(l.voided, Cent::ZERO);
-        assert_eq!(l.held, Cent::from(40));
+        let l = &status.legs[0];
+        assert_eq!(l.authorized.minor_units(), 100);
+        assert_eq!(l.confirmed.minor_units(), 60); // change to hold excluded
+        assert_eq!(l.voided.minor_units(), 0);
+        assert_eq!(l.held.minor_units(), 40);
         assert_eq!(status.state, InflightState::PartiallyConfirmed);
     }
 
@@ -538,7 +541,7 @@ mod tests {
         );
         let hold_history = vec![(hold, vec![confirm, void])];
         let mut held = BTreeMap::new();
-        held.insert((hold, AssetId::new(1)), Cent::ZERO);
+        held.insert((hold, AssetId::new(1)), money_of(1, 0));
 
         let status = derive_status(StatusInput {
             inflight,
@@ -548,10 +551,10 @@ mod tests {
         })
         .unwrap();
 
-        let l = status.legs[0];
-        assert_eq!(l.confirmed, Cent::from(70));
-        assert_eq!(l.voided, Cent::from(30));
-        assert_eq!(l.held, Cent::ZERO);
+        let l = &status.legs[0];
+        assert_eq!(l.confirmed.minor_units(), 70);
+        assert_eq!(l.voided.minor_units(), 30);
+        assert_eq!(l.held.minor_units(), 0);
         assert_eq!(status.state, InflightState::Mixed);
     }
 
@@ -562,7 +565,7 @@ mod tests {
         let legs = [leg(1, 7, 1, 100)];
         let hold_history = vec![(hold, vec![])];
         let mut held = BTreeMap::new();
-        held.insert((hold, AssetId::new(1)), Cent::from(100));
+        held.insert((hold, AssetId::new(1)), money_of(1, 100));
 
         let status = derive_status(StatusInput {
             inflight,
@@ -572,7 +575,7 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(status.legs[0].held, Cent::from(100));
+        assert_eq!(status.legs[0].held.minor_units(), 100);
         assert_eq!(status.state, InflightState::Held);
     }
 }

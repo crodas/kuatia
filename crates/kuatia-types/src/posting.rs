@@ -1,7 +1,7 @@
 //! Posting records and their derived lifecycle state.
 
+use crate::amount::Amount;
 use crate::ids::{AccountId, AssetId, PostingId};
-use kuatia_money::Cent;
 use serde::{Deserialize, Serialize};
 
 /// Which postings a read returns, by derived state.
@@ -41,21 +41,22 @@ pub struct Posting {
     pub id: PostingId,
     /// The account (subaccount) that owns this posting.
     pub owner: AccountId,
-    /// The asset this posting denominates.
-    pub asset: AssetId,
-    /// Signed: positive = value controlled by the account, negative = offset position.
-    pub value: Cent,
+    /// What the account holds here, carrying the asset it is denominated in.
+    /// Signed: positive is value the account controls, negative an offset
+    /// position.
+    pub amount: Amount,
 }
 
 impl Posting {
     /// Construct a posting record.
-    pub fn new(id: PostingId, owner: AccountId, asset: AssetId, value: Cent) -> Self {
-        Self {
-            id,
-            owner,
-            asset,
-            value,
-        }
+    pub fn new(id: PostingId, owner: AccountId, amount: Amount) -> Self {
+        Self { id, owner, amount }
+    }
+
+    /// The asset this posting denominates, which is what storage and the
+    /// content address carry.
+    pub fn asset(&self) -> AssetId {
+        self.amount.asset_id()
     }
 }
 
@@ -65,14 +66,21 @@ impl Posting {
 pub struct NewPosting {
     /// The account (subaccount) that will own the created posting.
     pub owner: AccountId,
-    /// The asset this posting denominates.
-    pub asset: AssetId,
-    /// Signed amount: positive = value controlled by the account, negative = offset position.
-    pub value: Cent,
+    /// What the posting will hold. Signed: positive is value the account
+    /// controls, negative an offset position.
+    pub amount: Amount,
     /// Provenance — who funded this posting. Descriptive only: it is excluded
     /// from the content-address preimage (see [`NewPosting`]'s `ToBytes`), so it
     /// does not affect the [`TransferId`](crate::TransferId) or the idempotency
     /// key. Persisted on the envelope record for audit, not on the stored
     /// [`Posting`].
     pub payer: Option<AccountId>,
+}
+
+impl NewPosting {
+    /// The asset this posting denominates, which is what storage and the
+    /// content address carry.
+    pub fn asset(&self) -> AssetId {
+        self.amount.asset_id()
+    }
 }

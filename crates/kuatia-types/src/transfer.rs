@@ -1,10 +1,10 @@
 //! The intent-based [`Transfer`] API: [`Movement`], [`TransferBuilder`], and
 //! the [`Receipt`] returned on commit.
 
+use crate::amount::{Amount, AmountError};
 use crate::envelope::Metadata;
-use crate::ids::{AccountId, AssetId, BookId, TransferId};
+use crate::ids::{AccountId, BookId, TransferId};
 use crate::value_date::ValueDate;
-use kuatia_money::{Cent, OverflowError};
 use serde::{Deserialize, Serialize};
 
 /// Confirmation of a committed transfer, carrying its content-addressed id.
@@ -25,10 +25,9 @@ pub struct Movement {
     pub from: AccountId,
     /// Account (subaccount) being credited.
     pub to: AccountId,
-    /// Asset to transfer.
-    pub asset: AssetId,
-    /// Amount to transfer (may be negative for offset postings).
-    pub amount: Cent,
+    /// What moves. Negative for the offset leg of a deposit, where value
+    /// enters the ledger rather than moving inside it.
+    pub amount: Amount,
 }
 
 /// A transfer intent: one or more movements to execute atomically.
@@ -55,9 +54,19 @@ pub struct Transfer {
 pub const REFERENCE_KEY: &str = "reference";
 
 /// Builder for constructing [`Transfer`] values.
+///
+/// Every verb takes one amount rather than an asset beside a number, and takes
+/// anything that converts into an [`Amount`]: `(500, usd)` for minor units,
+/// `("5.00", usd)` for the written form, `(usd, cent)` for a value already in
+/// hand. A conversion that fails is held until [`build`](Self::build), so the
+/// chain stays fluent and one bad amount cannot be mistaken for a committed
+/// transfer.
 #[derive(Default)]
 pub struct TransferBuilder {
     transfer: Transfer,
+    /// First conversion failure, surfaced by `build`. First rather than last,
+    /// because that is the one the caller wrote before the others.
+    error: Option<AmountError>,
 }
 
 impl TransferBuilder {
@@ -68,53 +77,67 @@ impl TransferBuilder {
 
     /// Add a movement. The neutral spelling, for a leg that is not a payment:
     /// each side of an exchange, for instance.
-    pub fn movement(
-        mut self,
-        from: AccountId,
-        to: AccountId,
-        asset: AssetId,
-        amount: Cent,
-    ) -> Self {
-        self.transfer.movements.push(Movement {
-            from,
-            to,
-            asset,
-            amount,
-        });
+    pub fn movement<A>(mut self, from: AccountId, to: AccountId, amount: A) -> Self
+    where
+        A: TryInto<Amount>,
+        A::Error: Into<AmountError>,
+    {
+        match amount.try_into() {
+            Ok(amount) => self.transfer.movements.push(Movement { from, to, amount }),
+            Err(e) => self.remember(e.into()),
+        }
         self
     }
 
     /// Add a payment. Both endpoints carry their own subaccount, so this spans
     /// subaccounts as readily as main accounts.
-    pub fn pay(self, from: AccountId, to: AccountId, asset: AssetId, amount: Cent) -> Self {
-        self.movement(from, to, asset, amount)
+    pub fn pay<A>(self, from: AccountId, to: AccountId, amount: A) -> Self
+    where
+        A: TryInto<Amount>,
+        A::Error: Into<AmountError>,
+    {
+        self.movement(from, to, amount)
     }
 
     /// Add a deposit: creates an offset posting on the external account and
-    /// credits the target account.  Pushes two movements whose net debit on the
+    /// credits the target account. Pushes two movements whose net debit on the
     /// external account is zero.
-    pub fn deposit(
-        self,
-        to: AccountId,
-        asset: AssetId,
-        amount: Cent,
-        external: AccountId,
-    ) -> Result<Self, OverflowError> {
-        let neg = amount.checked_neg()?;
-        Ok(self
-            .movement(external, external, asset, neg)
-            .movement(external, to, asset, amount))
+    pub fn deposit<A>(mut self, to: AccountId, amount: A, external: AccountId) -> Self
+    where
+        A: TryInto<Amount>,
+        A::Error: Into<AmountError>,
+    {
+        let amount = match amount.try_into() {
+            Ok(amount) => amount,
+            Err(e) => {
+                self.remember(e.into());
+                return self;
+            }
+        };
+        let offset = match amount.checked_neg() {
+            Ok(offset) => offset,
+            Err(e) => {
+                self.remember(e);
+                return self;
+            }
+        };
+        self.movement(external, external, offset)
+            .movement(external, to, amount)
     }
 
     /// Add a withdrawal: move value from an account to an external destination.
-    pub fn withdraw(
-        self,
-        from: AccountId,
-        asset: AssetId,
-        amount: Cent,
-        external: AccountId,
-    ) -> Self {
-        self.movement(from, external, asset, amount)
+    pub fn withdraw<A>(self, from: AccountId, amount: A, external: AccountId) -> Self
+    where
+        A: TryInto<Amount>,
+        A::Error: Into<AmountError>,
+    {
+        self.movement(from, external, amount)
+    }
+
+    fn remember(&mut self, error: AmountError) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
     }
 
     /// Set the book.
@@ -172,8 +195,12 @@ impl TransferBuilder {
         self
     }
 
-    /// Consume the builder and return the [`Transfer`].
-    pub fn build(self) -> Transfer {
-        self.transfer
+    /// Consume the builder and return the [`Transfer`], or the first amount
+    /// that could not be converted.
+    pub fn build(self) -> Result<Transfer, AmountError> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.transfer),
+        }
     }
 }

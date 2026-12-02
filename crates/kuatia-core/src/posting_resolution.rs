@@ -18,9 +18,12 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
+use kuatia_types::internals;
+use kuatia_types::internals::{Cent, OverflowError};
 use kuatia_types::{
-    Account, AccountId, AssetId, Cent, Envelope, EnvelopeBuilder, NewPosting, OverflowError,
+    Account, AccountId, Amount, AmountError, AssetId, Envelope, EnvelopeBuilder, NewPosting,
     Posting, PostingId, Transfer,
 };
 
@@ -37,10 +40,11 @@ use kuatia_types::{
 /// by [`ResolveError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsufficientFunds {
-    /// Total value of eligible postings.
-    pub available: Cent,
-    /// Amount the caller asked for.
-    pub requested: Cent,
+    /// What the eligible postings came to. Carries the asset, so the pair below
+    /// names a quantity rather than two bare numbers.
+    pub available: Amount,
+    /// What the caller asked for, in the same asset.
+    pub requested: Amount,
 }
 
 impl fmt::Display for InsufficientFunds {
@@ -98,10 +102,15 @@ impl From<OverflowError> for ResolveError {
 pub struct Debit {
     /// The account (subaccount) being debited.
     pub account: AccountId,
-    /// The asset owed.
-    pub asset: AssetId,
-    /// The positive amount owed.
-    pub amount: Cent,
+    /// The positive amount owed, carrying the asset it is owed in.
+    pub amount: Amount,
+}
+
+impl Debit {
+    /// The asset owed, which is what the available-postings map is keyed by.
+    pub fn asset(&self) -> AssetId {
+        self.amount.asset_id()
+    }
 }
 
 /// Output of resolution pass 1: postings credited straight from movements, plus
@@ -118,32 +127,33 @@ pub struct MovementDraft {
 /// accumulate the net debit on its source. Debits are returned in a
 /// deterministic (account, asset) order so golden vectors are stable regardless
 /// of `HashMap` iteration order.
-pub fn draft_movements(transfer: &Transfer) -> Result<MovementDraft, OverflowError> {
+pub fn draft_movements(transfer: &Transfer) -> Result<MovementDraft, AmountError> {
     let mut creates: Vec<NewPosting> = Vec::new();
-    let mut net_debits: HashMap<(AccountId, AssetId), Cent> = HashMap::new();
+    let mut net_debits: HashMap<(AccountId, AssetId), Amount> = HashMap::new();
 
     for m in &transfer.movements {
         let payer = if m.from != m.to { Some(m.from) } else { None };
         creates.push(NewPosting {
             owner: m.to,
-            asset: m.asset,
-            value: m.amount,
+            amount: m.amount.clone(),
             payer,
         });
-        let entry = net_debits.entry((m.from, m.asset)).or_insert(Cent::ZERO);
-        *entry = entry.checked_add(m.amount)?;
+        // Summing amounts rather than values makes the per-asset key a
+        // redundant check instead of the only one: a key that lost its asset
+        // leg would now fail here rather than net two assets together.
+        let running = match net_debits.remove(&(m.from, m.amount.asset_id())) {
+            Some(sum) => sum.checked_add(&m.amount)?,
+            None => m.amount.clone(),
+        };
+        net_debits.insert((m.from, m.amount.asset_id()), running);
     }
 
     let mut debits: Vec<Debit> = net_debits
         .into_iter()
         .filter(|(_, amount)| amount.is_positive())
-        .map(|((account, asset), amount)| Debit {
-            account,
-            asset,
-            amount,
-        })
+        .map(|((account, _), amount)| Debit { account, amount })
         .collect();
-    debits.sort_by_key(|d| (d.account, d.asset));
+    debits.sort_by_key(|d| (d.account, d.asset()));
 
     Ok(MovementDraft { creates, debits })
 }
@@ -193,40 +203,46 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
     let mut consumes: Vec<PostingId> = Vec::new();
 
     for debit in &debits {
+        // Selection works in values rather than amounts: the key already fixed
+        // one asset for this whole pass, and a greedy walk needs an ordering,
+        // which two assets have no answer for.
+        let owed = internals::cent(&debit.amount);
+        let asset = debit.amount.asset();
         let avail: &[Posting] = available
-            .get(&(debit.account, debit.asset))
+            .get(&(debit.account, debit.asset()))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let total_positive = Cent::checked_sum(
             avail
                 .iter()
-                .filter(|p| p.value.is_positive())
-                .map(|p| p.value),
+                .filter(|p| internals::cent(&p.amount).is_positive())
+                .map(|p| internals::cent(&p.amount)),
         )?;
 
-        if total_positive >= debit.amount {
+        if total_positive >= owed {
             // Enough positive postings: greedily take them largest-first to
             // minimise the number consumed (and therefore the change postings
             // created), summing as we go so we stop once the debit is covered.
-            let mut candidates: Vec<&Posting> =
-                avail.iter().filter(|p| p.value.is_positive()).collect();
-            candidates.sort_by_key(|p| std::cmp::Reverse(p.value));
+            let mut candidates: Vec<&Posting> = avail
+                .iter()
+                .filter(|p| internals::cent(&p.amount).is_positive())
+                .collect();
+            candidates.sort_by_key(|p| std::cmp::Reverse(internals::cent(&p.amount)));
 
             let mut consumed_sum = Cent::ZERO;
             for posting in candidates {
                 consumes.push(posting.id);
-                consumed_sum = consumed_sum.checked_add(posting.value)?;
-                if consumed_sum >= debit.amount {
+                consumed_sum = consumed_sum.checked_add(internals::cent(&posting.amount))?;
+                if consumed_sum >= owed {
                     break;
                 }
             }
 
-            let change = consumed_sum.checked_sub(debit.amount)?;
+            let change = consumed_sum.checked_sub(owed)?;
             if change.is_positive() {
                 creates.push(NewPosting {
                     owner: debit.account,
-                    asset: debit.asset,
-                    value: change,
+                    amount: Amount::from((change, asset)),
                     payer: None,
                 });
             }
@@ -241,21 +257,20 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
             if permits_overdraft {
                 let positives: Vec<PostingId> = avail
                     .iter()
-                    .filter(|p| p.value.is_positive())
+                    .filter(|p| internals::cent(&p.amount).is_positive())
                     .map(|p| p.id)
                     .collect();
                 consumes.extend_from_slice(&positives);
-                let shortfall = debit.amount.checked_sub(total_positive)?;
+                let shortfall = owed.checked_sub(total_positive)?;
                 creates.push(NewPosting {
                     owner: debit.account,
-                    asset: debit.asset,
-                    value: shortfall.checked_neg()?,
+                    amount: Amount::from((shortfall.checked_neg()?, asset)),
                     payer: None,
                 });
             } else {
                 return Err(ResolveError::Selection(InsufficientFunds {
-                    available: total_positive,
-                    requested: debit.amount,
+                    available: Amount::from((total_positive, Arc::clone(asset))),
+                    requested: debit.amount.clone(),
                 }));
             }
         }
@@ -276,6 +291,16 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
 mod tests {
     use super::*;
     use kuatia_types::*;
+    use std::sync::Arc;
+
+    /// An amount of `asset` in minor units. An amount compares by asset id, so
+    /// building the row here is equivalent to reading it back from a registry.
+    fn money<V>(asset: AssetId, value: V) -> Amount
+    where
+        Amount: From<(V, Arc<Asset>)>,
+    {
+        Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    }
 
     fn acct(id: i64) -> AccountId {
         AccountId::new(id)
@@ -288,15 +313,15 @@ mod tests {
                 index,
             },
             owner,
-            AssetId::new(1),
-            Cent::from(value),
+            money(AssetId::new(1), value),
         )
     }
 
     fn pay(from: AccountId, to: AccountId, amount: i64) -> Transfer {
         TransferBuilder::new()
-            .pay(from, to, AssetId::new(1), Cent::from(amount))
+            .pay(from, to, money(AssetId::new(1), Cent::from(amount)))
             .build()
+            .unwrap()
     }
 
     fn accounts(list: impl IntoIterator<Item = Account>) -> HashMap<AccountId, Account> {
@@ -313,14 +338,13 @@ mod tests {
         let draft = draft_movements(&pay(acct(1), acct(2), 100)).unwrap();
         assert_eq!(draft.creates.len(), 1);
         assert_eq!(draft.creates[0].owner, acct(2));
-        assert_eq!(draft.creates[0].value, Cent::from(100));
+        assert_eq!(draft.creates[0].amount.minor_units(), 100);
         assert_eq!(draft.creates[0].payer, Some(acct(1)));
         assert_eq!(
             draft.debits,
             vec![Debit {
                 account: acct(1),
-                asset: AssetId::new(1),
-                amount: Cent::from(100),
+                amount: money(AssetId::new(1), 100),
             }]
         );
     }
@@ -336,8 +360,7 @@ mod tests {
             draft.debits,
             vec![Debit {
                 account: acct(1),
-                asset: AssetId::new(1),
-                amount: Cent::from(100),
+                amount: money(AssetId::new(1), 100),
             }]
         );
     }
@@ -386,7 +409,7 @@ mod tests {
             .filter(|p| p.owner == acct(1))
             .collect();
         assert_eq!(change.len(), 1);
-        assert_eq!(change[0].value, Cent::from(70));
+        assert_eq!(change[0].amount.minor_units(), 70);
     }
 
     #[test]
@@ -418,7 +441,7 @@ mod tests {
             .filter(|p| p.owner == acct(1))
             .collect();
         assert_eq!(change.len(), 1);
-        assert_eq!(change[0].value, Cent::from(10));
+        assert_eq!(change[0].amount.minor_units(), 10);
     }
 
     #[test]
@@ -438,8 +461,8 @@ mod tests {
         assert_eq!(
             err,
             ResolveError::Selection(InsufficientFunds {
-                available: Cent::from(40),
-                requested: Cent::from(100),
+                available: money(AssetId::new(1), 40),
+                requested: money(AssetId::new(1), 100),
             })
         );
     }
@@ -462,8 +485,8 @@ mod tests {
         assert_eq!(
             err,
             ResolveError::Selection(InsufficientFunds {
-                available: Cent::ZERO,
-                requested: Cent::from(100),
+                available: money(AssetId::new(1), Cent::ZERO),
+                requested: money(AssetId::new(1), 100),
             })
         );
     }
@@ -491,7 +514,7 @@ mod tests {
             .filter(|p| p.owner == acct(1))
             .collect();
         assert_eq!(offset.len(), 1);
-        assert_eq!(offset[0].value, Cent::from(-70));
+        assert_eq!(offset[0].amount.minor_units(), -70);
     }
 
     #[test]
@@ -515,8 +538,9 @@ mod tests {
                 .iter()
                 .find(|p| p.owner == acct(1))
                 .unwrap()
-                .value,
-            Cent::from(-100)
+                .amount
+                .minor_units(),
+            -100
         );
     }
 }

@@ -19,8 +19,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wallet = AccountId::new(2);
     let merchant = AccountId::new(3);
     let external = AccountId::new(99);
-    let usd = AssetId::new(1);
-    let money = Amount::new(2);
+
+    let usd = ledger.asset("USD", "$", 2).await?;
 
     ledger.create_account(Account::new(treasury)).await?;
     ledger
@@ -35,8 +35,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ledger
             .commit(
                 TransferBuilder::new()
-                    .deposit(account, usd, money.parse("30.00")?, external)?
-                    .build(),
+                    .deposit(account, ("30.00", &usd), external)
+                    .build()?,
             )
             .await?;
     }
@@ -44,47 +44,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Both accounts hold 30.00 USD. Both now try to pay 70.00 USD.\n");
 
     println!("treasury permits overdraft (Account::new):");
-    print_postings(&ledger, treasury, usd).await?;
+    print_postings(&ledger, treasury, &usd).await?;
 
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(treasury, merchant, usd, money.parse("70.00")?)
-                .build(),
+                .pay(treasury, merchant, ("70.00", &usd))
+                .build()?,
         )
         .await?;
 
     println!(
-        "  commit succeeded, balance {} USD",
-        money.format(ledger.balance(&treasury, &usd).await?)
+        "  commit succeeded, balance {}",
+        ledger.balance(&treasury, &usd).await?
     );
     println!("  the 30.00 posting was consumed and a 40.00 shortfall posting created:");
-    print_postings(&ledger, treasury, usd).await?;
+    print_postings(&ledger, treasury, &usd).await?;
 
     println!("\nwallet forbids it (Account::debit_must_not_exceed_credit):");
-    print_postings(&ledger, wallet, usd).await?;
+    print_postings(&ledger, wallet, &usd).await?;
 
     let refused = ledger
         .commit(
             TransferBuilder::new()
-                .pay(wallet, merchant, usd, money.parse("70.00")?)
-                .build(),
+                .pay(wallet, merchant, ("70.00", &usd))
+                .build()?,
         )
         .await;
 
     match refused {
+        // The shortfall names its own asset, so this reports a quantity without
+        // the example having to remember which asset it asked about.
         Err(LedgerError::Selection(shortfall)) => println!(
-            "  commit refused: available {} USD, requested {} USD",
-            money.format(shortfall.available),
-            money.format(shortfall.requested),
+            "  commit refused: available {}, requested {}",
+            shortfall.available, shortfall.requested,
         ),
         Err(other) => println!("  commit refused for another reason: {other}"),
         Ok(_) => println!("  commit succeeded, which it should not have"),
     }
 
     println!(
-        "  balance unchanged at {} USD",
-        money.format(ledger.balance(&wallet, &usd).await?)
+        "  balance unchanged at {}",
+        ledger.balance(&wallet, &usd).await?
     );
 
     Ok(())
@@ -95,12 +96,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn print_postings(
     ledger: &Ledger,
     account: AccountId,
-    asset: AssetId,
+    asset: &std::sync::Arc<Asset>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let money = Amount::new(2);
     for (posting, state) in ledger.postings_with_state(&account).await? {
-        if posting.asset == asset {
-            println!("    {:>10} USD  {:?}", money.format(posting.value), state);
+        if posting.amount.asset_id() == asset.id {
+            println!("    {:>12}  {:?}", posting.amount.to_string(), state);
         }
     }
     Ok(())

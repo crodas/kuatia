@@ -15,45 +15,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let alice = AccountId::new(1);
     let external = AccountId::new(99);
-    let usd = AssetId::new(1);
-    let money = Amount::new(2);
+
+    let usd = ledger.asset("USD", "$", 2).await?;
 
     ledger
         .create_account(Account::debit_must_not_exceed_credit(alice))
         .await?;
     ledger.create_account(Account::new(external)).await?;
 
-    // Fund Alice with $100.00.
+    // Written form, parsed at the asset's own two decimals.
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(alice, usd, money.parse("100.00")?, external)?
-                .build(),
+                .deposit(alice, ("100.00", &usd), external)
+                .build()?,
         )
         .await?;
     println!(
-        "after deposit:  alice = {} USD",
-        money.format(ledger.balance(&alice, &usd).await?)
+        "after deposit:  alice = {}",
+        ledger.balance(&alice, &usd).await?
     );
 
-    // Withdraw $30.00 from Alice out to the external boundary account.
     ledger
         .commit(
             TransferBuilder::new()
-                .withdraw(alice, usd, money.parse("30.00")?, external)
-                .build(),
+                .withdraw(alice, ("30.00", &usd), external)
+                .build()?,
         )
         .await?;
     println!(
-        "after withdraw: alice = {} USD",
-        money.format(ledger.balance(&alice, &usd).await?)
+        "after withdraw: alice = {}",
+        ledger.balance(&alice, &usd).await?
     );
 
     // The external account carries the offset (negative) side: the mirror of the
     // value that currently sits inside the ledger.
     println!(
-        "external boundary: {} USD",
-        money.format(ledger.balance(&external, &usd).await?)
+        "external boundary: {}",
+        ledger.balance(&external, &usd).await?
     );
 
     Ok(())

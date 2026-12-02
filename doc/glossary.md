@@ -59,15 +59,55 @@ dashboard URLs); storage keeps the two `i64` legs. See ADR-0015.
 
 ### Asset
 
-An identifier (`AssetId(u32)`) representing a unit of value: a currency, a
-product, a token. Each asset is an independent conservation boundary: the sum
-of consumed postings must equal the sum of created postings *per asset* in
-every transfer.
+A unit of value: a currency, a product, a token. Each asset is an independent
+conservation boundary, so the sum of consumed postings must equal the sum of
+created postings *per asset* in every transfer.
+
+A caller names one by its code: `ledger.asset("EUR", "\u{20ac}", 2)` registers
+it on first sight and hands back the handle, and a code already registered at
+another precision is refused rather than quietly returned (ADR-0030).
+
+`AssetId(u32)` identifies one, minted by the ledger, and an `Asset` or an
+`Arc<Asset>` converts into its id, so anything taking an asset accepts
+whichever a caller holds.
+`Asset { id, code, symbol, decimals }` is its registry row, written once and never updated, and `decimals` is the scale a
+written amount of it parses at. An unregistered asset has no amount: a
+[transfer](transfers.md) in one is rejected and a balance read of one fails,
+because nothing could say what the number means (ADR-0028).
+
+### Amount
+
+A [`Cent`](crates.md) with the asset it is denominated in. The type exists so
+that two balances in different assets cannot be added: a `Cent` on its own
+compares and adds with any other.
+
+Built only by conversion, in whichever form the caller has. An integer is minor
+units and a string is the written form at the asset's own scale, so
+`(500, usd)` and `("5.00", usd)` are the same amount of a two-decimal asset,
+and `("5.001", usd)` is refused rather than rounded. A fraction shorter than
+the scale is padded, so `"100.0"` of a two-decimal asset is ten thousand minor
+units.
+
+The value comes first, the way the money reads aloud. Three spellings reach the
+same conversion: the handle (`(500, usd)`), a reference to it (`(500, &usd)`,
+which is what a caller with one asset and several movements writes), and the
+asset's own side (`usd.amount(500)?`, the `Denominate` trait, which works on an
+`Asset` or an `Arc<Asset>` and has to be in scope).
+
+What comes back out is the amount itself: `Display` renders it at its asset's
+scale, `checked_add` and its siblings refuse two assets, and `minor_units()`
+gives the plain integer for a caller formatting its own layout. The money type
+underneath is not public (ADR-0029).
 
 ### Movement
 
-The intent layer's building block: `{ from, to, asset, amount }`. Movements
-express *what* should happen. The ledger resolves them into concrete postings.
+The intent layer's building block: an [amount](#amount) moving from one account
+to another. Movements express *what* should happen, and the ledger resolves
+them into concrete postings.
+
+A caller states one as `(from, to, amount)`, and the stored `Movement` holds
+exactly that. So does a [`Posting`](#posting): the asset and the value do not
+travel separately anywhere above the database columns (ADR-0029).
 
 ### Transfer
 

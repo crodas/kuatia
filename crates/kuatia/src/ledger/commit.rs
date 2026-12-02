@@ -12,11 +12,13 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use tracing::instrument;
 
+use kuatia_core::internals;
+use kuatia_core::internals::Cent;
 use kuatia_core::{
-    Account, AccountId, AccountSnapshotId, AssetId, Book, Cent, DEFAULT_BOOK, Envelope,
-    EnvelopeBuilder, NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt,
-    ResolveInput, Transfer, TransferId, ValidationError, account_snapshot_id, draft_movements,
-    envelope_id, required_state, resolve_envelope, validate_and_plan,
+    Account, AccountId, AccountSnapshotId, AssetId, Book, DEFAULT_BOOK, Envelope, EnvelopeBuilder,
+    NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt, ResolveInput,
+    Transfer, TransferId, ValidationError, account_snapshot_id, draft_movements, envelope_id,
+    required_state, resolve_envelope, validate_and_plan,
 };
 
 use kuatia_storage::error::StoreError;
@@ -62,8 +64,12 @@ impl Ledger {
 
         let mut balances = HashMap::new();
         for (account_id, asset_id) in &required.balances {
-            let bal = self.balance_exact(account_id, asset_id).await?;
-            balances.insert((*account_id, *asset_id), bal);
+            // The authoritative live sum, taken from the store rather than
+            // through `balance_exact`, so validating a transfer needs no
+            // registry lookup: an amount cannot be built without a registered
+            // asset, so one that reaches here already had one.
+            let bal = self.store.live_balance(account_id, asset_id).await?;
+            balances.insert((*account_id, *asset_id), internals::cent(&bal));
         }
 
         // Load the gating book. A missing named (non-default) book is an error;
@@ -139,11 +145,11 @@ impl Ledger {
                 .get_postings_by_account(
                     debit.account.id,
                     Some(debit.account.sub),
-                    Some(&debit.asset),
+                    Some(&debit.asset()),
                     PostingFilter::Live,
                 )
                 .await?;
-            available.insert((debit.account, debit.asset), postings);
+            available.insert((debit.account, debit.asset()), postings);
             if let Entry::Vacant(e) = accounts.entry(debit.account) {
                 e.insert(self.store.get_account(&debit.account).await?);
             }
@@ -192,6 +198,8 @@ impl Ledger {
             ids.dedup();
             envelope.set_account_snapshots(self.resolve_snapshots(&ids).await?);
         }
+
+        self.require_registered_assets(&envelope).await?;
 
         // Idempotency pre-check: an already-committed transfer returns its receipt
         // without re-validating. The store also guards this atomically.
@@ -284,8 +292,7 @@ impl Ledger {
             .iter()
             .map(|p| NewPosting {
                 owner: p.owner,
-                asset: p.asset,
-                value: p.value,
+                amount: p.amount.clone(),
                 payer: None,
             })
             .collect();
@@ -348,9 +355,21 @@ fn map_rejection(reason: CommitRejection) -> LedgerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kuatia_core::{Account, AccountFlags, TransferBuilder};
+    use kuatia_core::{Account, AccountFlags, Amount, Asset, TransferBuilder};
     use kuatia_storage::mem_store::InMemoryStore;
     use std::collections::BTreeMap;
+
+    /// An amount of `asset` in minor units. An amount compares by asset id, so
+    /// building the row here is equivalent to reading it back from the registry.
+    fn money<V>(asset: AssetId, value: V) -> Amount
+    where
+        Amount: From<(V, std::sync::Arc<Asset>)>,
+    {
+        Amount::from((
+            value,
+            std::sync::Arc::new(Asset::new(asset, "TEST", "$", 2)),
+        ))
+    }
 
     fn acct(id: i64, flags: AccountFlags) -> Account {
         Account {
@@ -372,15 +391,18 @@ mod tests {
         ] {
             ledger.store().create_account(acct(id, p)).await.unwrap();
         }
+        ledger
+            .create_asset(Asset::new(AssetId::new(1), "USD", "$", 2))
+            .await
+            .unwrap();
         let deposit = TransferBuilder::new()
             .deposit(
                 AccountId::new(1),
-                AssetId::new(1),
-                Cent::from(100),
+                money(AssetId::new(1), 100),
                 AccountId::new(99),
             )
-            .unwrap()
-            .build();
+            .build()
+            .unwrap();
         ledger.commit(deposit).await.unwrap();
         ledger
     }
@@ -390,10 +412,10 @@ mod tests {
             .pay(
                 AccountId::new(1),
                 AccountId::new(2),
-                AssetId::new(1),
-                Cent::from(40),
+                money(AssetId::new(1), 40),
             )
             .build()
+            .unwrap()
     }
 
     /// A commit spends the payer's posting and credits the payee atomically.
@@ -405,15 +427,17 @@ mod tests {
             ledger
                 .balance(&AccountId::new(2), &AssetId::new(1))
                 .await
-                .unwrap(),
-            Cent::from(40)
+                .unwrap()
+                .minor_units(),
+            40
         );
         assert_eq!(
             ledger
                 .balance(&AccountId::new(1), &AssetId::new(1))
                 .await
-                .unwrap(),
-            Cent::from(60)
+                .unwrap()
+                .minor_units(),
+            60
         );
     }
 
@@ -431,8 +455,9 @@ mod tests {
             ledger
                 .balance(&AccountId::new(1), &AssetId::new(1))
                 .await
-                .unwrap(),
-            Cent::from(100)
+                .unwrap()
+                .minor_units(),
+            100
         );
     }
 

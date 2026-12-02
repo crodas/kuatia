@@ -6,10 +6,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use kuatia::ledger::Ledger;
-use kuatia_core::{Account, AccountId, Amount, AssetId, Cent, TransferBuilder};
+use kuatia_core::{Account, AccountId, Asset, TransferBuilder};
 use kuatia_storage_sql::SqlStore;
-
-use crate::assets::{BTC, EUR, USD};
 
 /// Well-known account ids used by the demo.
 pub const TREASURY: AccountId = AccountId::new(1);
@@ -83,9 +81,12 @@ pub async fn seed_if_empty(ledger: &Arc<Ledger>) -> Result<bool, Box<dyn Error>>
 
 /// Populate the ledger with demo accounts and a spread of transfers.
 pub async fn populate(ledger: &Arc<Ledger>) -> Result<(), Box<dyn Error>> {
-    // Two-decimal assets (USD, EUR) and an 8-decimal asset (BTC).
-    let fiat = Amount::new(2);
-    let btc = Amount::new(8);
+    // Register the assets first: an amount cannot be built without its asset,
+    // so nothing below could be expressed otherwise. Naming each by code both
+    // registers it and hands back the handle.
+    let usd = ledger.asset("USD", "$", 2).await?;
+    let eur = ledger.asset("EUR", "\u{20ac}", 2).await?;
+    let btc = ledger.asset("BTC", "\u{20bf}", 8).await?;
 
     // Treasury and the external boundary permit overdraft (they hold the
     // negative side of issuance/deposits); the user accounts forbid it.
@@ -98,29 +99,30 @@ pub async fn populate(ledger: &Arc<Ledger>) -> Result<(), Box<dyn Error>> {
     create(ledger, CAROL, false).await?;
     create(ledger, MERCHANT, true).await?;
 
-    // Fund accounts from the external boundary.
-    deposit(ledger, ALICE, USD, fiat.parse("1000.00")?).await?;
-    deposit(ledger, BOB, EUR, fiat.parse("500.00")?).await?;
-    deposit(ledger, ALICE, BTC, btc.parse("0.50000000")?).await?;
-    deposit(ledger, CAROL, USD, fiat.parse("200.00")?).await?;
+    // Fund accounts from the external boundary. Each string is parsed at its
+    // asset's own scale, so the 8-decimal BTC amount needs no special case.
+    deposit(ledger, ALICE, ("1000.00", &usd)).await?;
+    deposit(ledger, BOB, ("500.00", &eur)).await?;
+    deposit(ledger, ALICE, ("0.50000000", &btc)).await?;
+    deposit(ledger, CAROL, ("200.00", &usd)).await?;
 
     // Ordinary payments between held balances.
-    pay(ledger, ALICE, BOB, USD, fiat.parse("150.00")?).await?;
-    pay(ledger, BOB, MERCHANT, EUR, fiat.parse("80.00")?).await?;
-    pay(ledger, ALICE, MERCHANT, BTC, btc.parse("0.10000000")?).await?;
+    pay(ledger, ALICE, BOB, ("150.00", &usd)).await?;
+    pay(ledger, BOB, MERCHANT, ("80.00", &eur)).await?;
+    pay(ledger, ALICE, MERCHANT, ("0.10000000", &btc)).await?;
 
     // Carol spends past her balance, into overdraft.
-    pay(ledger, CAROL, MERCHANT, USD, fiat.parse("250.00")?).await?;
+    pay(ledger, CAROL, MERCHANT, ("250.00", &usd)).await?;
 
     // Alice earmarks part of her balance into her savings subaccount. The two
     // balances stay segregated under the same base id.
-    pay(ledger, ALICE, ALICE_SAVINGS, USD, fiat.parse("300.00")?).await?;
+    pay(ledger, ALICE, ALICE_SAVINGS, ("300.00", &usd)).await?;
 
     // Atomic multi-asset trade: Alice buys EUR from Bob with USD.
     let trade = TransferBuilder::new()
-        .pay(ALICE, BOB, USD, fiat.parse("100.00")?)
-        .pay(BOB, ALICE, EUR, fiat.parse("90.00")?)
-        .build();
+        .pay(ALICE, BOB, ("100.00", &usd))
+        .pay(BOB, ALICE, ("90.00", &eur))
+        .build()?;
     ledger.commit(trade).await?;
 
     Ok(())
@@ -143,12 +145,11 @@ async fn create(
 async fn deposit(
     ledger: &Arc<Ledger>,
     to: AccountId,
-    asset: AssetId,
-    amount: Cent,
+    amount: (&str, &Arc<Asset>),
 ) -> Result<(), Box<dyn Error>> {
     let transfer = TransferBuilder::new()
-        .deposit(to, asset, amount, EXTERNAL)?
-        .build();
+        .deposit(to, amount, EXTERNAL)
+        .build()?;
     ledger.commit(transfer).await?;
     Ok(())
 }
@@ -157,10 +158,9 @@ async fn pay(
     ledger: &Arc<Ledger>,
     from: AccountId,
     to: AccountId,
-    asset: AssetId,
-    amount: Cent,
+    amount: (&str, &Arc<Asset>),
 ) -> Result<(), Box<dyn Error>> {
-    let transfer = TransferBuilder::new().pay(from, to, asset, amount).build();
+    let transfer = TransferBuilder::new().pay(from, to, amount).build()?;
     ledger.commit(transfer).await?;
     Ok(())
 }

@@ -13,11 +13,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use kuatia_core::{AccountId, Amount, AssetId, Cent};
+use kuatia_core::{AccountId, Amount, Asset};
 use serde::Serialize;
 use tera::{Context, Tera};
 
-use crate::assets::AssetMeta;
 use crate::data::{
     self, AccountDto, ApiError, AppState, EventDto, OverviewDto, PostingDto, TransferDto,
 };
@@ -172,41 +171,31 @@ struct IssuedView {
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-/// Look up asset metadata by id.
-fn asset_of(assets: &[AssetMeta], id: AssetId) -> Option<&AssetMeta> {
-    assets.iter().find(|a| a.id == id)
-}
+/// Render an amount at its own asset's scale and symbol, grouping the integer
+/// part with thousands separators.
+///
+/// Works from the minor units and the asset's decimals rather than any money
+/// type: the ledger hands out amounts, and the integer behind one is the only
+/// number a presentation layer needs.
+fn fmt_amount(amount: &Amount) -> MoneyView {
+    let decimals = usize::from(amount.asset().decimals);
+    let units = amount.minor_units();
+    let negative = units < 0;
 
-/// Format a signed [`Cent`] with the given decimals and symbol, grouping the
-/// integer part with thousands separators.
-fn fmt(value: Cent, decimals: u8, symbol: &str) -> MoneyView {
-    let raw = Amount::new(decimals).format(value); // e.g. "-1234567.89" or "1000"
-    let negative = raw.starts_with('-');
-    let unsigned = raw.trim_start_matches('-');
-    let (whole, frac) = match unsigned.split_once('.') {
-        Some((w, f)) => (w, Some(f)),
-        None => (unsigned, None),
+    // Left-pad so a value smaller than one unit still has an integer digit.
+    let digits = format!("{:0>width$}", units.unsigned_abs(), width = decimals + 1);
+    let split = digits.len() - decimals;
+    let grouped = group_thousands(&digits[..split]);
+    let body = if decimals == 0 {
+        grouped
+    } else {
+        format!("{grouped}.{}", &digits[split..])
     };
-    let grouped = group_thousands(whole);
-    let body = match frac {
-        Some(f) => format!("{grouped}.{f}"),
-        None => grouped,
-    };
+
     let sign = if negative { "-" } else { "" };
     MoneyView {
-        text: format!("{sign}{symbol}{body}"),
+        text: format!("{sign}{}{body}", amount.asset().symbol),
         negative,
-    }
-}
-
-/// Format using an asset's decimals/symbol, or fall back to the raw value.
-fn fmt_asset(value: Cent, asset: Option<&AssetMeta>) -> MoneyView {
-    match asset {
-        Some(a) => fmt(value, a.decimals, a.symbol),
-        None => MoneyView {
-            text: value.to_string(),
-            negative: value.to_string().starts_with('-'),
-        },
     }
 }
 
@@ -271,7 +260,7 @@ fn acct_link(id: AccountId) -> String {
     format!("/accounts/{id}")
 }
 
-fn account_view(dto: &AccountDto, assets: &[AssetMeta]) -> AccountView {
+fn account_view(dto: &AccountDto) -> AccountView {
     let display_id = acct_display(dto.id);
     let link = acct_link(dto.id);
     AccountView {
@@ -296,16 +285,14 @@ fn account_view(dto: &AccountDto, assets: &[AssetMeta]) -> AccountView {
             .balances
             .iter()
             .map(|b| BalanceView {
-                code: asset_of(assets, b.asset)
-                    .map(|a| a.code.to_string())
-                    .unwrap_or_default(),
-                money: fmt_asset(b.value, asset_of(assets, b.asset)),
+                code: b.asset().code.clone(),
+                money: fmt_amount(b),
             })
             .collect(),
     }
 }
 
-fn transfer_view(dto: &TransferDto, assets: &[AssetMeta]) -> TransferView {
+fn transfer_view(dto: &TransferDto, _assets: &[Asset]) -> TransferView {
     TransferView {
         short_id: short_hex(&dto.id),
         full_id: dto.id.clone(),
@@ -325,17 +312,17 @@ fn transfer_view(dto: &TransferDto, assets: &[AssetMeta]) -> TransferView {
                         .unwrap_or_else(|| acct_display(p))
                 }),
                 is_change: leg.payer.is_none(),
-                money: fmt_asset(leg.value, asset_of(assets, leg.asset)),
+                money: fmt_amount(&leg.amount),
             })
             .collect(),
     }
 }
 
-fn posting_view(dto: &PostingDto, assets: &[AssetMeta]) -> PostingView {
+fn posting_view(dto: &PostingDto, _assets: &[Asset]) -> PostingView {
     PostingView {
         short_id: short_hex(&dto.id),
         status: dto.status.clone(),
-        money: fmt_asset(dto.value, asset_of(assets, dto.asset)),
+        money: fmt_amount(&dto.amount),
     }
 }
 
@@ -349,14 +336,12 @@ fn event_view(dto: &EventDto) -> EventView {
     }
 }
 
-fn issued_view(dto: &OverviewDto, assets: &[AssetMeta]) -> Vec<IssuedView> {
+fn issued_view(dto: &OverviewDto) -> Vec<IssuedView> {
     dto.issued
         .iter()
         .map(|i| IssuedView {
-            code: asset_of(assets, i.asset)
-                .map(|a| a.code.to_string())
-                .unwrap_or_default(),
-            money: fmt_asset(i.issued, asset_of(assets, i.asset)),
+            code: i.asset().code.clone(),
+            money: fmt_amount(i),
         })
         .collect()
 }
@@ -372,16 +357,13 @@ async fn overview_ctx(state: &AppState) -> Result<Context, ApiError> {
     ctx.insert("accounts_count", &dto.accounts);
     ctx.insert("transfers_count", &dto.transfers);
     ctx.insert("assets_count", &dto.assets);
-    ctx.insert("issued", &issued_view(&dto, &state.assets));
+    ctx.insert("issued", &issued_view(&dto));
     Ok(ctx)
 }
 
 async fn accounts_ctx(state: &AppState) -> Result<Context, ApiError> {
     let dtos = data::accounts(state).await?;
-    let views: Vec<AccountView> = dtos
-        .iter()
-        .map(|a| account_view(a, &state.assets))
-        .collect();
+    let views: Vec<AccountView> = dtos.iter().map(account_view).collect();
     let mut ctx = Context::new();
     ctx.insert("nav", "accounts");
     ctx.insert("accounts", &views);
@@ -392,13 +374,10 @@ async fn account_ctx(state: &AppState, id: AccountId) -> Result<Context, ApiErro
     let dto = data::account_detail(state, id).await?;
     let mut ctx = Context::new();
     ctx.insert("nav", "accounts");
-    ctx.insert("account", &account_view(&dto.account, &state.assets));
+    ctx.insert("account", &account_view(&dto.account));
     ctx.insert(
         "subaccounts",
-        &dto.subaccounts
-            .iter()
-            .map(|a| account_view(a, &state.assets))
-            .collect::<Vec<_>>(),
+        &dto.subaccounts.iter().map(account_view).collect::<Vec<_>>(),
     );
     ctx.insert(
         "postings",
