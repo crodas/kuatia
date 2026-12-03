@@ -33,15 +33,31 @@ function and sees the blob. See ADR-0024.
 
 ## Usage
 
-`install_drivers()` replaces `sqlx::any::install_default_drivers()` and must run
-**before** the pool connects: it registers the SQLite money functions as an
-auto-extension, so a connection opened earlier would not have them.
+Most callers never name this crate: `kuatia` re-exports it as `kuatia::sql`
+behind its `sqlite` or `postgres` feature, and `Ledger::connect(url)` wraps the
+whole of the below.
+
+```rust
+use kuatia_storage_sql::SqlStore;
+
+let store = SqlStore::connect("sqlite::memory:").await?;
+```
+
+`connect` installs the drivers, caps the pool at one connection and applies the
+schema. Supply your own pool to size it differently, and then two things are
+yours to get right. `install_drivers()` replaces
+`sqlx::any::install_default_drivers()` and must run **before** the pool
+connects: it registers the SQLite money functions as an auto-extension, so a
+connection opened earlier would not have them. And `sqlite::memory:` gives each
+connection its own separate database, so a pool wider than one connection
+splits the ledger into a copy per connection.
 
 ```rust
 use kuatia_storage_sql::{SqlStore, install_drivers};
 
 install_drivers()?;
 let pool = sqlx::any::AnyPoolOptions::new()
+    .max_connections(1)
     .connect("sqlite::memory:").await?;
 let store = SqlStore::new(pool);
 store.migrate().await?;

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use kuatia::ledger::Ledger;
 use kuatia_core::{Account, AccountId, Asset, TransferBuilder};
-use kuatia_storage_sql::SqlStore;
 
 /// Well-known account ids used by the demo.
 pub const TREASURY: AccountId = AccountId::new(1);
@@ -39,32 +38,8 @@ pub fn account_label(id: AccountId) -> Option<&'static str> {
 /// Connect to the ledger database at `db_url` and create the schema. The URL
 /// scheme selects the backend (e.g. `sqlite::memory:`,
 /// `sqlite://kuatia.db`, `postgres://user:pass@host/db`).
-///
-/// The pool is capped at a single connection: `sqlite::memory:` gives each
-/// connection its own separate database, so more than one would split the
-/// ledger; one connection is also fine for a low-traffic dashboard on a file or
-/// Postgres backend.
 pub async fn connect(db_url: &str) -> Result<Arc<Ledger>, Box<dyn Error>> {
-    kuatia_storage_sql::install_drivers()?;
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(&sqlite_creatable(db_url))
-        .await?;
-    let store = SqlStore::new(pool);
-    store.migrate().await?;
-    let ledger = Arc::new(Ledger::new(store));
-    Ok(ledger)
-}
-
-/// A SQLite backend will not create a missing file unless the URL asks for it,
-/// so add `mode=rwc` to a file-backed `sqlite:` URL that does not already set a
-/// mode. In-memory and non-SQLite URLs pass through unchanged.
-fn sqlite_creatable(db_url: &str) -> String {
-    if !db_url.starts_with("sqlite:") || db_url.contains(":memory:") || db_url.contains("mode=") {
-        return db_url.to_string();
-    }
-    let sep = if db_url.contains('?') { '&' } else { '?' };
-    format!("{db_url}{sep}mode=rwc")
+    Ok(Arc::new(Ledger::connect(db_url).await?))
 }
 
 /// Seed the demo data only if the ledger has no accounts yet. Returns `true` if

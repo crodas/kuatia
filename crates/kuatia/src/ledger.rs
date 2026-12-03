@@ -11,6 +11,7 @@
 //! - `balance`: per-subaccount balance queries.
 //! - `query`: read-only queries and book CRUD (thin `Store` pass-throughs that
 //!   relabel `StoreError` as [`LedgerError`]).
+//! - `connect`: opening the SQL backend, under the `sql` feature.
 //!
 //! The inflight-hold API is a further cluster, in [`crate::inflight`].
 
@@ -27,6 +28,8 @@ use crate::error::LedgerError;
 mod asset;
 mod balance;
 mod commit;
+#[cfg(feature = "sql")]
+mod connect;
 mod lifecycle;
 mod projection;
 mod query;

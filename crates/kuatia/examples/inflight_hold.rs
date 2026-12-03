@@ -15,12 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kuatia::prelude::*;
-use kuatia_storage_sql::SqlStore;
 use tokio::time::sleep;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ledger = connect().await?;
+    let ledger = Ledger::connect("sqlite::memory:").await?;
 
     let customer = AccountId::new(1);
     let merchant = AccountId::new(2);
@@ -149,19 +148,4 @@ async fn print_status(
         );
     }
     Ok(())
-}
-
-/// Open a fresh in-memory SQLite database, run migrations, and wrap it in a
-/// `Ledger`. Point the connection string at a file or a Postgres URL for a
-/// persistent ledger.
-async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
-    kuatia_storage_sql::install_drivers()?;
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    let store = SqlStore::new(pool);
-    store.migrate().await?;
-    let ledger = Ledger::new(store);
-    Ok(ledger)
 }

@@ -7,13 +7,11 @@
 //! ```
 
 use kuatia::error::LedgerError;
-use kuatia::ledger::Ledger;
-use kuatia_core::*;
-use kuatia_storage_sql::SqlStore;
+use kuatia::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ledger = connect().await?;
+    let ledger = Ledger::connect("sqlite::memory:").await?;
 
     let treasury = AccountId::new(1);
     let wallet = AccountId::new(2);
@@ -104,16 +102,4 @@ async fn print_postings(
         }
     }
     Ok(())
-}
-
-async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
-    kuatia_storage_sql::install_drivers()?;
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    let store = SqlStore::new(pool);
-    store.migrate().await?;
-    let ledger = Ledger::new(store);
-    Ok(ledger)
 }

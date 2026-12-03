@@ -18,7 +18,7 @@ kuatia-money = { path = "crates/kuatia-money", version = "0.4.0" }
 kuatia-types = { path = "crates/kuatia-types", version = "0.4.0" }
 kuatia-core = { path = "crates/kuatia-core", version = "0.4.0" }
 kuatia-storage = { path = "crates/kuatia-storage", version = "0.4.0" }
-kuatia-storage-sql = { path = "crates/kuatia-storage-sql", version = "0.4.0" }
+kuatia-storage-sql = { path = "crates/kuatia-storage-sql", version = "0.4.0", default-features = false }
 
 # External crates
 serde = { version = "1", features = ["derive"] }

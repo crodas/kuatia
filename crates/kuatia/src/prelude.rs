@@ -2,8 +2,9 @@
 //!
 //! `use kuatia::prelude::*;` brings the domain types and intent builders from
 //! [`kuatia_core`] into scope, along with the [`Ledger`] resource, the
-//! [`Store`] trait, and the [`InMemoryStore`]. Reach for the individual crates
-//! when you need types the prelude does not surface.
+//! [`Store`] trait, the [`InMemoryStore`] and, with the `sql` feature, the
+//! [`SqlStore`]. Reach for [`kuatia_core`] or [`crate::sql`] when you need a
+//! type the prelude does not surface.
 
 pub use kuatia_core::*;
 
@@ -14,3 +15,5 @@ pub use crate::inflight::{
 pub use crate::ledger::Ledger;
 pub use kuatia_storage::mem_store::InMemoryStore;
 pub use kuatia_storage::store::Store;
+#[cfg(feature = "sql")]
+pub use kuatia_storage_sql::SqlStore;

@@ -1029,7 +1029,6 @@ dependencies = [
  "kuatia-types",
  "serde",
  "serde_json",
- "sqlx",
  "tokio",
  "tracing",
 ]
@@ -1052,10 +1051,8 @@ dependencies = [
  "kuatia",
  "kuatia-core",
  "kuatia-storage",
- "kuatia-storage-sql",
  "serde",
  "serde_json",
- "sqlx",
  "tera",
  "tokio",
  "tower-http",

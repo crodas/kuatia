@@ -7,13 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use kuatia::ledger::Ledger;
-use kuatia_core::*;
-use kuatia_storage_sql::SqlStore;
+use kuatia::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ledger = connect().await?;
+    let ledger = Ledger::connect("sqlite::memory:").await?;
 
     // The common case is one line: a version-1 account.
     ledger
@@ -47,19 +45,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-/// Open a fresh in-memory SQLite database, run migrations, and wrap it in a
-/// `Ledger`. Point the connection string at a file (e.g.
-/// `"sqlite://ledger.db?mode=rwc"`) or a Postgres URL for a persistent ledger.
-async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
-    kuatia_storage_sql::install_drivers()?;
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    let store = SqlStore::new(pool);
-    store.migrate().await?;
-    let ledger = Ledger::new(store);
-    Ok(ledger)
 }

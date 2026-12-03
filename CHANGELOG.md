@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kuatia` is now the only crate an application names in `Cargo.toml`. It
+  re-exports `kuatia-core`, `kuatia-types` and `kuatia-storage`, and the SQL
+  backend as `kuatia::sql` behind a new `sqlite` or `postgres` feature. The
+  other crates stay published for custom development, such as a hand-written
+  `Store`.
+- `SqlStore::connect(db_url)` and `Ledger::connect(db_url)` open a database and
+  apply the schema, so opening a ledger no longer means naming `sqlx` and
+  building the pool by hand. Both own the two traps that cost callers before:
+  the SQLite driver must be installed before any connection opens, and
+  `sqlite::memory:` gives each connection its own database, so a wider pool
+  splits the ledger.
+- `kuatia::prelude` exports `SqlStore` under the `sql` feature.
+- A `quickstart` example, which the top-level README's quick example is held to
+  by a test.
+
+### Fixed
+
+- The quick example in the README named an asset by a hand-minted `AssetId`,
+  which the asset registry made unusable: an amount needs the handle the
+  registry returns. `crates/kuatia/README.md` and `doc/crates.md` still showed
+  the pre-registry builder verbs taking a separate asset and amount.
+
 ## [0.4.0] - 2026-12-02
 
 ### Upgrading to 0.4.0

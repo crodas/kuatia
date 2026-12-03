@@ -4,13 +4,11 @@
 //! `sqlite` or `postgres` to select the backend.
 //!
 //! ```text
-//! kuatia_storage_sql::install_drivers()?;
-//! let pool = sqlx::any::AnyPoolOptions::new()
-//!     .connect("sqlite::memory:").await?;
-//! let store = SqlStore::new(pool);
-//! store.migrate().await?;
+//! let store = SqlStore::connect("sqlite::memory:").await?;
 //! ```
 //!
+//! [`SqlStore::connect`] owns the driver install, the pool and the migration.
+//! A caller that needs its own pool uses [`SqlStore::new`] instead, and then
 //! [`install_drivers`] replaces `sqlx::any::install_default_drivers` and has to
 //! run before the pool connects; see its docs for why.
 //!
@@ -20,6 +18,7 @@
 //! migrations in `migrate`, the SQLite/PostgreSQL divergence behind the
 //! `Dialect` seam in `dialect`, and the SQLite money functions in `sqlite_ext`.
 
+use sqlx::any::AnyPoolOptions;
 use sqlx::{Any, Pool};
 
 use kuatia_storage::error::StoreError;
@@ -84,4 +83,35 @@ impl SqlStore {
             dialect,
         }
     }
+
+    /// Open the ledger database at `db_url` and apply the schema. The URL scheme
+    /// selects the backend (`sqlite::memory:`, `sqlite://kuatia.db`,
+    /// `postgres://user:pass@host/db`).
+    ///
+    /// The pool is capped at a single connection because `sqlite::memory:` gives
+    /// each connection its own separate database, so a wider pool would split
+    /// the ledger into one copy per connection. Build the pool yourself and pass
+    /// it to [`new`](Self::new) to size it for a file or Postgres backend.
+    pub async fn connect(db_url: &str) -> Result<Self, StoreError> {
+        install_drivers()?;
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&sqlite_creatable(db_url))
+            .await
+            .map_err(|e| StoreError::Internal(format!("connect to {db_url}: {e}")))?;
+        let store = Self::new(pool);
+        store.migrate().await?;
+        Ok(store)
+    }
+}
+
+/// A SQLite backend will not create a missing file unless the URL asks for it,
+/// so add `mode=rwc` to a file-backed `sqlite:` URL that does not already set a
+/// mode. In-memory and non-SQLite URLs pass through unchanged.
+fn sqlite_creatable(db_url: &str) -> String {
+    if !db_url.starts_with("sqlite:") || db_url.contains(":memory:") || db_url.contains("mode=") {
+        return db_url.to_string();
+    }
+    let sep = if db_url.contains('?') { '&' } else { '?' };
+    format!("{db_url}{sep}mode=rwc")
 }

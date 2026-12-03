@@ -12,9 +12,7 @@
 //! cargo run -p kuatia --example escrow
 //! ```
 
-use kuatia::ledger::Ledger;
-use kuatia_core::*;
-use kuatia_storage_sql::SqlStore;
+use kuatia::prelude::*;
 
 /// Top-level account every agreement's escrow hangs off as a subaccount, so one
 /// agreement's money can never be spent by another and each closes on its own.
@@ -26,7 +24,7 @@ fn escrow_for(agreement: i64) -> AccountId {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ledger = connect().await?;
+    let ledger = Ledger::connect("sqlite::memory:").await?;
 
     let buyer = AccountId::new(1);
     let seller = AccountId::new(2);
@@ -149,16 +147,4 @@ async fn report(
     }
     println!("{}", line.trim_end());
     Ok(())
-}
-
-async fn connect() -> Result<Ledger, Box<dyn std::error::Error>> {
-    kuatia_storage_sql::install_drivers()?;
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    let store = SqlStore::new(pool);
-    store.migrate().await?;
-    let ledger = Ledger::new(store);
-    Ok(ledger)
 }

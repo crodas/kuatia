@@ -88,8 +88,20 @@ Output is a `Plan` containing `transfer_id`, `postings_to_deactivate`, and
 
 ## kuatia
 
-Async resource layer. Depends on `kuatia-core`, `tokio`, `async-trait`,
-`serde`.
+Async resource layer, and the only crate an application depends on: it
+re-exports `kuatia-core`, `kuatia-types` and `kuatia-storage`, so the crates
+below it are reachable without being named in a manifest.
+
+### Features
+
+| Feature | Effect |
+|---------|--------|
+| `sqlite` | Re-exports the SQL backend as `kuatia::sql` with the SQLite driver, and enables `Ledger::connect` |
+| `postgres` | The same, with the PostgreSQL driver |
+| `i128` | Swaps the `Cent` backing to `i128` across the whole chain |
+
+Both backend features are off by default, so an application on `InMemoryStore`
+or a hand-written `Store` does not compile `sqlx`.
 
 ### Modules
 
@@ -99,7 +111,21 @@ Async resource layer. Depends on `kuatia-core`, `tokio`, `async-trait`,
 | `store` | `Store` composite trait + sub-traits (`AccountStore`, `PostingStore`, `TransferStore`, `CommitStore`, `EventStore`, `AssetStore`, `BookStore`, `BalanceProjectionStore`) |
 | `error` | `StoreError`, `LedgerError`: unified error hierarchy |
 | `mem_store` | `InMemoryStore`: in-memory `Store` implementation for tests |
+| `sql` | The SQL backend (`SqlStore`), under the `sqlite` or `postgres` feature |
+| `prelude` | The domain types, the builders, `Ledger`, and the stores in one import |
 | `workflow` | `run_transfers`: multi-transfer LIFO composition over `commit`/`reverse` |
+
+### Opening a ledger
+
+```rust
+let ledger = Ledger::new(InMemoryStore::new());
+let ledger = Ledger::connect("sqlite://ledger.db?mode=rwc").await?;
+let ledger = Ledger::connect("postgres://user:pass@host/db").await?;
+```
+
+`Ledger::connect` installs the driver, connects a one-connection pool and
+applies the schema. Pass a `SqlStore` built from your own pool to `Ledger::new`
+to size it yourself; `SqlStore::connect` documents the two traps that costs you.
 
 ### Ledger API
 
@@ -273,8 +299,8 @@ is a plain runner, not a saga VM.
 use kuatia::workflow::run_transfers;
 
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, ("50.00", usd), bank).build()?,
-    TransferBuilder::new().pay(alice, bob, (amount, usd)).build()?,
+    TransferBuilder::new().deposit(alice, ("50.00", &usd), bank).build()?,
+    TransferBuilder::new().pay(alice, bob, ("20.00", &usd)).build()?,
 ])
 .await?;
 ```

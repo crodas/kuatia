@@ -6,6 +6,12 @@ Composes `kuatia-core` (validation) and `kuatia-storage` (persistence) into an
 atomic commit engine: resolve, validate, then apply the whole transfer in one
 store transaction.
 
+This is the only crate an application depends on. The whole chain is re-exported
+here, the SQL backend as `kuatia::sql` behind the `sqlite` or `postgres`
+feature, and `kuatia::prelude::*` brings the domain types, the builders and the
+stores into scope. The other crates stay published for custom development, such
+as a hand-written `Store`.
+
 ## API layers
 
 ### Intent layer (highest level)
@@ -13,18 +19,22 @@ store transaction.
 Build transfers with `TransferBuilder`, then commit them:
 
 ```rust
+let usd = ledger.asset("USD", "$", 2).await?;
 let transfer = TransferBuilder::new()
-    .deposit(alice, usd, Cent::from(100), bank)
-    .build();
+    .deposit(alice, ("100.00", &usd), bank)
+    .build()?;
 let receipt = ledger.commit(transfer).await?;
 ```
 
+Every verb takes one `amount`, which carries the asset it is denominated in, so
+`build()` is where a bad amount surfaces.
+
 | Builder method | Description |
 |---------------|-------------|
-| `.pay(from, to, asset, amount)` | Transfer with automatic posting selection and change |
-| `.deposit(to, asset, amount, external)` | Fund an account from an external source |
-| `.withdraw(from, asset, amount, external)` | Send value to an external destination |
-| `.movement(from, to, asset, amount)` | Raw movement for custom operations |
+| `.pay(from, to, amount)` | Transfer with automatic posting selection and change |
+| `.deposit(to, amount, external)` | Fund an account from an external source |
+| `.withdraw(from, amount, external)` | Send value to an external destination |
+| `.movement(from, to, amount)` | Raw movement for custom operations |
 
 ### Commit
 
@@ -72,25 +82,35 @@ commits them in order and reverses the committed ones LIFO on failure:
 use kuatia::workflow::run_transfers;
 
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, usd, amount, bank)?.build(),
-    TransferBuilder::new().pay(alice, bob, usd, amount).build(),
+    TransferBuilder::new().deposit(alice, ("100.00", &usd), bank).build()?,
+    TransferBuilder::new().pay(alice, bob, ("40.00", &usd)).build()?,
 ])
 .await?;
 ```
 
 ## Examples
 
-Runnable programs in [`examples/`](examples/) connect to a real SQLite-backed
-ledger (via `sqlx`) and walk through the core operations:
+`quickstart` runs on the in-memory store, so it needs no feature and no
+database:
 
 ```sh
-cargo run -p kuatia --example create_accounts   # create user/system/external accounts
-cargo run -p kuatia --example fund_and_trade     # fund two accounts in different assets, then swap
-cargo run -p kuatia --example withdraw           # fund an account, then withdraw out of the ledger
+cargo run -p kuatia --example quickstart
 ```
 
-Each opens an in-memory SQLite database (`sqlite::memory:`); point the
-connection string at a file or a Postgres URL for a persistent ledger.
+The rest in [`examples/`](examples/) open a real SQLite-backed ledger with
+`Ledger::connect("sqlite::memory:")`, so they need the backend feature:
+
+```sh
+cargo run -p kuatia --features sqlite --example create_accounts   # user/system/external accounts
+cargo run -p kuatia --features sqlite --example fund_and_trade    # fund two assets, then swap
+cargo run -p kuatia --features sqlite --example withdraw          # withdraw out of the ledger
+cargo run -p kuatia --features sqlite --example overdraft         # the shortfall posting
+cargo run -p kuatia --features sqlite --example inflight_hold     # authorize, confirm, void
+cargo run -p kuatia --features sqlite --example escrow            # per-agreement subaccounts
+```
+
+Point the connection string at a file (`sqlite://ledger.db`) or a Postgres URL
+for a persistent ledger.
 
 ## See also
 
