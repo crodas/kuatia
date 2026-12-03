@@ -1,3 +1,4 @@
+{% import "partials/entry.html" as entry %}
 <div class="detail-meta">
   <span class="policy {{ account.policy_kind }}">{{ account.policy_kind }}</span>
   <span class="muted">version {{ account.version }}</span>
@@ -31,9 +32,9 @@
   </thead>
   <tbody>
     {% for s in subaccounts %}
-    <tr onclick="window.location='{{ s.link }}'">
+    <tr>
       <td>
-        <div class="acct-id">{{ s.display_id }}{% if s.sub == 0 %} <span class="muted">(main)</span>{% endif %}</div>
+        <div class="acct-id"><a class="acct-link" href="{{ s.link }}">{{ s.display_id }}</a>{% if s.sub == 0 %} <span class="muted">(main)</span>{% endif %}</div>
       </td>
       <td><span class="policy {{ s.policy_kind }}">{{ s.policy_kind }}</span></td>
       <td class="right">
@@ -73,22 +74,7 @@
   </tbody>
 </table>
 
-<h3>Transfers ({{ transfers | length }})</h3>
+<h3>Journal entries ({{ entries | length }})</h3>
 <div class="feed">
-  {% for t in transfers %}
-  <div class="feed-item compact">
-    <div class="feed-head">
-      <code class="hash" title="{{ t.full_id }}">{{ t.short_id }}</code>
-      <span class="muted">{{ t.time }}</span>
-    </div>
-    <div class="legs">
-      {% for leg in t.legs %}
-      <div class="leg {% if leg.is_change %}change{% endif %}">
-        <span class="leg-dir">{{ leg.to_name }}</span>
-        <span class="money {% if leg.money.negative %}neg{% else %}pos{% endif %}">{{ leg.money.text }}</span>
-      </div>
-      {% endfor %}
-    </div>
-  </div>
-  {% endfor %}
+  {% for e in entries %}{{ entry::item(e=e) }}{% endfor %}
 </div>

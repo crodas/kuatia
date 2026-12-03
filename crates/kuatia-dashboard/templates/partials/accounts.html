@@ -8,9 +8,9 @@
   </thead>
   <tbody>
     {% for a in accounts %}
-    <tr onclick="window.location='{{ a.link }}'">
+    <tr>
       <td>
-        <div class="acct-name">{{ a.name }}</div>
+        <div class="acct-name"><a class="acct-link" href="{{ a.link }}">{{ a.name }}</a></div>
         <div class="acct-id">
           {{ a.display_id }}
           {% if a.sub %}<span class="flag sub">subaccount</span>{% endif %}

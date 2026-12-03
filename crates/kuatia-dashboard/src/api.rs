@@ -15,7 +15,7 @@ use kuatia_core::{AccountId, Asset};
 use serde::Deserialize;
 
 use crate::data::{
-    AccountDetailDto, AccountDto, ApiError, AppState, EventDto, OverviewDto, TransferDto,
+    AccountDetailDto, AccountDto, ApiError, AppState, EntryDto, EventDto, OverviewDto,
 };
 
 /// Build the `/api` router.
@@ -58,7 +58,7 @@ struct TransfersParams {
 async fn transfers(
     State(state): State<AppState>,
     Query(params): Query<TransfersParams>,
-) -> Result<Json<Vec<TransferDto>>, ApiError> {
+) -> Result<Json<Vec<EntryDto>>, ApiError> {
     Ok(Json(crate::data::transfers(&state, params.limit).await?))
 }
 

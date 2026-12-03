@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kuatia::prelude` exports `SqlStore` under the `sql` feature.
 - A `quickstart` example, which the top-level README's quick example is held to
   by a test.
+- `Ledger::get_postings(ids)` reads postings by id from the immutable record. A
+  committed envelope stores consumed ids alone, so without it a reader could
+  not recover the owner or the value of anything a transfer spent.
 
 ### Fixed
 
@@ -30,6 +33,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which the asset registry made unusable: an amount needs the handle the
   registry returns. `crates/kuatia/README.md` and `doc/crates.md` still showed
   the pre-registry builder verbs taking a separate asset and amount.
+- The dashboard's transfer feed showed only the postings a transfer created, so
+  a reader could not tell debits from credits and the value that left an
+  account was nowhere on screen. It now renders each transfer as a journal
+  entry with both sides and a pair of per-asset totals, normalizing by sign so
+  that a negative created posting reads as the debit it is. A deposit, which
+  consumes nothing, had no debit side at all before. The feed also told a
+  change output apart from an offset position by nothing, dimming both, though
+  the offset is where a deposit's value comes from. Every account named in the
+  dashboard is now a link to its own page; none of them were. The dashboard's
+  transfer JSON changed shape with the view: `legs` and `consumes` give way to
+  per-asset `debits`, `credits` and totals.
 
 ## [0.4.0] - 2026-12-02
 

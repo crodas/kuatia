@@ -52,6 +52,13 @@ impl Ledger {
             .await?)
     }
 
+    /// Postings by id from the immutable record. A consumed posting still
+    /// resolves here, which is what lets a reader show the debit side of a
+    /// committed envelope; the envelope stores consumed ids alone.
+    pub async fn get_postings(&self, ids: &[PostingId]) -> Result<Vec<Posting>, LedgerError> {
+        Ok(self.store.get_postings(ids).await?)
+    }
+
     /// Return all postings for the given account paired with their derived
     /// state, which distinguishes an unspent posting from a spent one.
     pub async fn postings_with_state(

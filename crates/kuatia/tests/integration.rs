@@ -962,6 +962,38 @@ async fn postings_returns_all_postings() {
 }
 
 #[tokio::test]
+async fn get_postings_resolves_a_consumed_posting() {
+    let ledger = setup_ledger().await;
+
+    deposit(&ledger, account(1), usd(), 100, external()).await;
+    pay(&ledger, account(1), account(2), usd(), 60).await;
+
+    let with_state = ledger.postings_with_state(&account(1)).await.unwrap();
+    let spent: Vec<PostingId> = with_state
+        .iter()
+        .filter(|(_, s)| *s == PostingState::Spent)
+        .map(|(p, _)| p.id)
+        .collect();
+    assert_eq!(spent.len(), 1);
+
+    let found = ledger.get_postings(&spent).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].owner, account(1));
+    assert_eq!(found[0].amount.minor_units(), 100);
+}
+
+#[tokio::test]
+async fn get_postings_unknown_id_is_an_error() {
+    let ledger = setup_ledger().await;
+
+    let unknown = PostingId {
+        transfer: TransferId([7u8; 32]),
+        index: 0,
+    };
+    assert!(ledger.get_postings(&[unknown]).await.is_err());
+}
+
+#[tokio::test]
 async fn list_accounts_returns_all() {
     let ledger = setup_ledger().await;
 

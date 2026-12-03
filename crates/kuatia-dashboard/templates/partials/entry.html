@@ -1,0 +1,43 @@
+{% macro item(e) %}
+<div class="entry">
+  <div class="entry-head">
+    <code class="hash" title="{{ e.full_id }}">{{ e.short_id }}</code>
+    <span class="moved">{% for a in e.assets %}{{ a.moved.text }} {% endfor %}moved</span>
+    <span class="muted">{{ e.time }}</span>
+  </div>
+  {% for a in e.assets %}
+  <div class="entry-asset">
+    <span class="asset-code">{{ a.code }}</span>
+    {% if not a.balanced %}<span class="warn">unbalanced</span>{% endif %}
+  </div>
+  <div class="entry-sides">
+    <div class="side">
+      <div class="side-head">Debit</div>
+      {% for l in a.debits %}{{ self::line(l=l) }}{% endfor %}
+      {% if not a.debits %}<div class="line empty muted">nothing consumed</div>{% endif %}
+      <div class="side-total">
+        <span class="muted">&Sigma;</span>
+        <span class="money">{{ a.debit_total.text }}</span>
+      </div>
+    </div>
+    <div class="side">
+      <div class="side-head">Credit</div>
+      {% for l in a.credits %}{{ self::line(l=l) }}{% endfor %}
+      {% if not a.credits %}<div class="line empty muted">nothing created</div>{% endif %}
+      <div class="side-total">
+        <span class="muted">&Sigma;</span>
+        <span class="money">{{ a.credit_total.text }}</span>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endmacro item %}
+
+{% macro line(l) %}
+<div class="line{% if l.mine %} mine{% endif %}" title="posting {{ l.posting_short }}">
+  <a class="acct-link" href="{{ l.account.link }}" title="{{ l.account.title }}">{{ l.account.name }}</a>
+  <span class="money">{{ l.money.text }}</span>
+  <span class="note {{ l.kind }}">{{ l.note }}{% if l.payer %} <a class="acct-link" href="{{ l.payer.link }}" title="{{ l.payer.title }}">{{ l.payer.name }}</a>{% endif %}</span>
+</div>
+{% endmacro line %}

@@ -51,8 +51,8 @@ format them using the decimals from `/api/assets`.
 | `GET /api/assets`       | Asset registry: id, code, symbol, decimals            |
 | `GET /api/overview`     | Account count, transfer count, total issued per asset |
 | `GET /api/accounts`     | All accounts with policy, flags, and balances         |
-| `GET /api/accounts/:id` | One account plus its postings and transfers           |
-| `GET /api/transfers`    | Recent transfers with their created postings (legs)   |
+| `GET /api/accounts/:id` | One account plus its postings and journal entries     |
+| `GET /api/transfers`    | Recent transfers as journal entries, both sides        |
 | `GET /api/events`       | The append-only ledger event log                      |
 
 ## Configuration

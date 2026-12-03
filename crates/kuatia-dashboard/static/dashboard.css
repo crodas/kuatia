@@ -188,10 +188,6 @@ table.grid.small th {
   text-align: right;
 }
 
-table.grid tbody tr {
-  cursor: pointer;
-}
-
 table.grid tbody tr:hover {
   background: var(--panel-2);
 }
@@ -222,11 +218,8 @@ table.grid tbody tr:hover {
   white-space: nowrap;
 }
 
-.policy.NoOverdraft { color: #9fb4c6; }
-.policy.CappedOverdraft { color: #e0b25a; }
-.policy.UncappedOverdraft { color: #e8736b; }
-.policy.SystemAccount { color: #4c9be8; }
-.policy.ExternalAccount { color: #b98be0; }
+.policy.DebitMustNotExceedCredit { color: #9fb4c6; }
+.policy.Overdraft { color: #e0b25a; }
 
 .flag.frozen { background: #2b3f57; color: #7fb3ff; }
 .flag.closed { background: #4a2a2a; color: #e8736b; }
@@ -251,50 +244,111 @@ table.grid tbody tr:hover {
   gap: 0.6rem;
 }
 
-.feed-item {
+/* Journal entries */
+.entry {
   background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 0.6rem 0.7rem;
 }
 
-.feed-item.compact {
-  padding: 0.45rem 0.55rem;
-}
-
-.feed-head {
+.entry-head {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  margin-bottom: 0.4rem;
+  align-items: baseline;
+  gap: 0.6rem;
   font-size: 0.8rem;
 }
 
-.legs {
-  display: flex;
-  flex-direction: column;
-  gap: 0.2rem;
+.moved {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
 
-.leg {
+.entry-asset {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin: 0.5rem 0 0.25rem;
+}
+
+.entry-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.2rem 1.4rem;
+}
+
+.side-head {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.2rem;
+  margin-bottom: 0.25rem;
+}
+
+.line {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 0.2rem 0.6rem;
+  padding: 0.1rem 0;
+}
+
+.line .note {
+  grid-column: 1 / -1;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.line.empty {
+  font-size: 0.78rem;
+}
+
+.line.mine {
+  border-left: 2px solid var(--accent);
+  margin-left: -0.5rem;
+  padding-left: 0.4rem;
+}
+
+.note.change { color: #9fb4c6; }
+.note.offset { color: #b98be0; }
+
+.side-total {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: 1rem;
+  align-items: baseline;
+  gap: 0.6rem;
+  border-top: 1px solid var(--line);
+  margin-top: 0.3rem;
+  padding-top: 0.2rem;
 }
 
-.leg.change {
-  opacity: 0.6;
-  font-style: italic;
-}
-
-.leg-dir b {
-  font-weight: 600;
-}
-
-.feed-foot {
-  margin-top: 0.4rem;
+.warn {
+  color: var(--neg);
   font-size: 0.75rem;
+}
+
+/* An account link stays quiet inside a dense row, but is a real link. */
+.acct-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.acct-link:hover,
+.acct-link:focus-visible {
+  text-decoration: underline;
+}
+
+@media (max-width: 720px) {
+  .entry-sides {
+    grid-template-columns: 1fr;
+  }
+
+  .side + .side {
+    margin-top: 0.6rem;
+  }
 }
 
 .hash {

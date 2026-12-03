@@ -13,13 +13,15 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use kuatia_core::{AccountId, Amount, Asset};
+use kuatia_core::{AccountId, Amount};
 use serde::Serialize;
 use tera::{Context, Tera};
 
 use crate::data::{
-    self, AccountDto, ApiError, AppState, EventDto, OverviewDto, PostingDto, TransferDto,
+    self, AccountDto, ApiError, AppState, EntryDto, EntryLineDto, EntryLineKind, EntrySide,
+    EventDto, OverviewDto, PostingDto,
 };
+use crate::seed::account_label;
 
 // ---------------------------------------------------------------------------
 // Tera setup — templates embedded via include_str!.
@@ -61,6 +63,10 @@ pub fn build_tera() -> Result<Tera, tera::Error> {
         (
             "partials/account.html",
             include_str!("../templates/partials/account.html"),
+        ),
+        (
+            "partials/entry.html",
+            include_str!("../templates/partials/entry.html"),
         ),
         (
             "partials/transfers.html",
@@ -134,29 +140,56 @@ struct PostingView {
     money: MoneyView,
 }
 
+/// An account as it appears in a row: a name to read, the full code to hover,
+/// and a link so a counterparty is navigable rather than dead text.
 #[derive(Serialize)]
-struct LegView {
-    to_name: String,
-    from_name: Option<String>,
-    is_change: bool,
-    money: MoneyView,
+struct AcctRefView {
+    name: String,
+    title: String,
+    link: String,
 }
 
 #[derive(Serialize)]
-struct TransferView {
+struct EntryLineView {
+    /// Also the CSS class on the note, so a kind is styled without the template
+    /// branching on it.
+    kind: &'static str,
+    note: &'static str,
+    posting_short: String,
+    account: AcctRefView,
+    /// The funding account of a payer-funded credit, so both accounts on a line
+    /// are navigable.
+    payer: Option<AcctRefView>,
+    money: MoneyView,
+    /// Marks a line the viewed account owns. False on the ledger-wide feed.
+    mine: bool,
+}
+
+#[derive(Serialize)]
+struct EntryAssetView {
+    code: String,
+    debits: Vec<EntryLineView>,
+    credits: Vec<EntryLineView>,
+    debit_total: MoneyView,
+    credit_total: MoneyView,
+    moved: MoneyView,
+    balanced: bool,
+}
+
+#[derive(Serialize)]
+struct EntryView {
     short_id: String,
     full_id: String,
     time: String,
-    consumes: usize,
-    legs: Vec<LegView>,
+    assets: Vec<EntryAssetView>,
 }
 
 #[derive(Serialize)]
 struct EventView {
     seq: u64,
     kind: &'static str,
-    /// Account's grouped IBAN-style code, if the event names an account.
-    account: Option<String>,
+    /// The account the event names, linked like any other account reference.
+    account: Option<AcctRefView>,
     transfer_short: Option<String>,
     time: String,
 }
@@ -196,6 +229,15 @@ fn fmt_amount(amount: &Amount) -> MoneyView {
     MoneyView {
         text: format!("{sign}{}{body}", amount.asset().symbol),
         negative,
+    }
+}
+
+/// The magnitude alone. An entry cell's column already carries its direction,
+/// so a minus sign there would read as a second, contradicting one.
+fn fmt_magnitude(amount: &Amount) -> MoneyView {
+    MoneyView {
+        text: fmt_amount(amount).text.trim_start_matches('-').to_string(),
+        negative: false,
     }
 }
 
@@ -260,6 +302,27 @@ fn acct_link(id: AccountId) -> String {
     format!("/accounts/{id}")
 }
 
+/// First and last block of the grouped code, as `C2AU…S255`. Twenty opaque
+/// characters in a feed row read as noise.
+fn acct_short(id: AccountId) -> String {
+    let grouped = id.to_grouped();
+    let mut blocks = grouped.split(' ');
+    match (blocks.next(), grouped.rsplit(' ').next()) {
+        (Some(first), Some(last)) if first != last => format!("{first}…{last}"),
+        _ => grouped,
+    }
+}
+
+/// An account as a row reference: its label when it has one, else the short
+/// code, with the full code kept for the `title` attribute.
+fn acct_ref(id: AccountId, label: Option<&str>) -> AcctRefView {
+    AcctRefView {
+        name: label.map(String::from).unwrap_or_else(|| acct_short(id)),
+        title: acct_display(id),
+        link: acct_link(id),
+    }
+}
+
 fn account_view(dto: &AccountDto) -> AccountView {
     let display_id = acct_display(dto.id);
     let link = acct_link(dto.id);
@@ -292,33 +355,61 @@ fn account_view(dto: &AccountDto) -> AccountView {
     }
 }
 
-fn transfer_view(dto: &TransferDto, _assets: &[Asset]) -> TransferView {
-    TransferView {
+/// The word after the amount, naming why the line is on its side. A
+/// payer-funded credit says "from" and names the payer beside it.
+fn line_note(kind: EntryLineKind, side: EntrySide) -> &'static str {
+    match kind {
+        EntryLineKind::Receive => "from",
+        EntryLineKind::Change => "change",
+        EntryLineKind::Offset => "offset",
+        EntryLineKind::Spend if side == EntrySide::Credit => "offset retired",
+        EntryLineKind::Spend => "spent",
+    }
+}
+
+fn kind_class(kind: EntryLineKind) -> &'static str {
+    match kind {
+        EntryLineKind::Spend => "spend",
+        EntryLineKind::Receive => "receive",
+        EntryLineKind::Change => "change",
+        EntryLineKind::Offset => "offset",
+    }
+}
+
+fn line_view(dto: &EntryLineDto, viewpoint: Option<AccountId>) -> EntryLineView {
+    EntryLineView {
+        kind: kind_class(dto.kind),
+        note: line_note(dto.kind, dto.side),
+        posting_short: short_hex(&dto.posting),
+        account: acct_ref(dto.owner, dto.label),
+        payer: dto.payer.map(|p| acct_ref(p, dto.payer_label)),
+        money: fmt_magnitude(&dto.amount),
+        mine: viewpoint == Some(dto.owner),
+    }
+}
+
+fn entry_view(dto: &EntryDto, viewpoint: Option<AccountId>) -> EntryView {
+    EntryView {
         short_id: short_hex(&dto.id),
         full_id: dto.id.clone(),
         time: fmt_millis(dto.created_at),
-        consumes: dto.consumes,
-        legs: dto
-            .legs
+        assets: dto
+            .assets
             .iter()
-            .map(|leg| LegView {
-                to_name: leg
-                    .label
-                    .map(String::from)
-                    .unwrap_or_else(|| acct_display(leg.owner)),
-                from_name: leg.payer.map(|p| {
-                    leg.payer_label
-                        .map(String::from)
-                        .unwrap_or_else(|| acct_display(p))
-                }),
-                is_change: leg.payer.is_none(),
-                money: fmt_amount(&leg.amount),
+            .map(|a| EntryAssetView {
+                code: a.code.clone(),
+                debits: a.debits.iter().map(|l| line_view(l, viewpoint)).collect(),
+                credits: a.credits.iter().map(|l| line_view(l, viewpoint)).collect(),
+                debit_total: fmt_magnitude(&a.debit_total),
+                credit_total: fmt_magnitude(&a.credit_total),
+                moved: fmt_magnitude(&a.moved),
+                balanced: a.balanced,
             })
             .collect(),
     }
 }
 
-fn posting_view(dto: &PostingDto, _assets: &[Asset]) -> PostingView {
+fn posting_view(dto: &PostingDto) -> PostingView {
     PostingView {
         short_id: short_hex(&dto.id),
         status: dto.status.clone(),
@@ -330,7 +421,7 @@ fn event_view(dto: &EventDto) -> EventView {
     EventView {
         seq: dto.seq,
         kind: dto.kind,
-        account: dto.account.map(acct_display),
+        account: dto.account.map(|a| acct_ref(a, account_label(a))),
         transfer_short: dto.transfer.as_deref().map(short_hex),
         time: fmt_millis(dto.timestamp),
     }
@@ -381,16 +472,13 @@ async fn account_ctx(state: &AppState, id: AccountId) -> Result<Context, ApiErro
     );
     ctx.insert(
         "postings",
-        &dto.postings
-            .iter()
-            .map(|p| posting_view(p, &state.assets))
-            .collect::<Vec<_>>(),
+        &dto.postings.iter().map(posting_view).collect::<Vec<_>>(),
     );
     ctx.insert(
-        "transfers",
-        &dto.transfers
+        "entries",
+        &dto.entries
             .iter()
-            .map(|t| transfer_view(t, &state.assets))
+            .map(|e| entry_view(e, Some(id)))
             .collect::<Vec<_>>(),
     );
     Ok(ctx)
@@ -398,13 +486,10 @@ async fn account_ctx(state: &AppState, id: AccountId) -> Result<Context, ApiErro
 
 async fn transfers_ctx(state: &AppState) -> Result<Context, ApiError> {
     let dtos = data::transfers(state, None).await?;
-    let views: Vec<TransferView> = dtos
-        .iter()
-        .map(|t| transfer_view(t, &state.assets))
-        .collect();
+    let views: Vec<EntryView> = dtos.iter().map(|e| entry_view(e, None)).collect();
     let mut ctx = Context::new();
     ctx.insert("nav", "transfers");
-    ctx.insert("transfers", &views);
+    ctx.insert("entries", &views);
     Ok(ctx)
 }
 
