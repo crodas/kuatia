@@ -76,27 +76,66 @@ pub async fn populate(ledger: &Arc<Ledger>) -> Result<(), Box<dyn Error>> {
 
     // Fund accounts from the external boundary. Each string is parsed at its
     // asset's own scale, so the 8-decimal BTC amount needs no special case.
-    deposit(ledger, ALICE, ("1000.00", &usd)).await?;
-    deposit(ledger, BOB, ("500.00", &eur)).await?;
-    deposit(ledger, ALICE, ("0.50000000", &btc)).await?;
-    deposit(ledger, CAROL, ("200.00", &usd)).await?;
+    // Each carries a distinct reference, which is what a deposit needs to be
+    // its own transfer: one consumes nothing, so two of the same amount to the
+    // same account would otherwise be byte-identical and the second a replay.
+    deposit(ledger, ALICE, ("1000.00", &usd), "funding:alice-usd").await?;
+    deposit(ledger, BOB, ("500.00", &eur), "funding:bob-eur").await?;
+    deposit(ledger, ALICE, ("0.50000000", &btc), "funding:alice-btc").await?;
+    deposit(ledger, CAROL, ("200.00", &usd), "funding:carol-usd").await?;
 
     // Ordinary payments between held balances.
-    pay(ledger, ALICE, BOB, ("150.00", &usd)).await?;
-    pay(ledger, BOB, MERCHANT, ("80.00", &eur)).await?;
-    pay(ledger, ALICE, MERCHANT, ("0.10000000", &btc)).await?;
+    pay(
+        ledger,
+        ALICE,
+        BOB,
+        ("150.00", &usd),
+        "payment:alice-bob-usd",
+    )
+    .await?;
+    pay(
+        ledger,
+        BOB,
+        MERCHANT,
+        ("80.00", &eur),
+        "payment:bob-merchant-eur",
+    )
+    .await?;
+    pay(
+        ledger,
+        ALICE,
+        MERCHANT,
+        ("0.10000000", &btc),
+        "payment:alice-merchant-btc",
+    )
+    .await?;
 
     // Carol spends past her balance, into overdraft.
-    pay(ledger, CAROL, MERCHANT, ("250.00", &usd)).await?;
+    pay(
+        ledger,
+        CAROL,
+        MERCHANT,
+        ("250.00", &usd),
+        "payment:carol-merchant-usd",
+    )
+    .await?;
 
     // Alice earmarks part of her balance into her savings subaccount. The two
     // balances stay segregated under the same base id.
-    pay(ledger, ALICE, ALICE_SAVINGS, ("300.00", &usd)).await?;
+    pay(
+        ledger,
+        ALICE,
+        ALICE_SAVINGS,
+        ("300.00", &usd),
+        "earmark:alice-savings",
+    )
+    .await?;
 
     // Atomic multi-asset trade: Alice buys EUR from Bob with USD.
     let trade = TransferBuilder::new()
         .pay(ALICE, BOB, ("100.00", &usd))
         .pay(BOB, ALICE, ("90.00", &eur))
+        .reference("trade:alice-bob-usd-eur")
         .build()?;
     ledger.commit(trade).await?;
 
@@ -121,9 +160,11 @@ async fn deposit(
     ledger: &Arc<Ledger>,
     to: AccountId,
     amount: (&str, &Arc<Asset>),
+    reference: &str,
 ) -> Result<(), Box<dyn Error>> {
     let transfer = TransferBuilder::new()
         .deposit(to, amount, EXTERNAL)
+        .reference(reference)
         .build()?;
     ledger.commit(transfer).await?;
     Ok(())
@@ -134,8 +175,12 @@ async fn pay(
     from: AccountId,
     to: AccountId,
     amount: (&str, &Arc<Asset>),
+    reference: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let transfer = TransferBuilder::new().pay(from, to, amount).build()?;
+    let transfer = TransferBuilder::new()
+        .pay(from, to, amount)
+        .reference(reference)
+        .build()?;
     ledger.commit(transfer).await?;
     Ok(())
 }

@@ -1,9 +1,19 @@
 {% macro item(e) %}
 <div class="entry">
   <div class="entry-head">
+    {% if e.reference %}
+    <span class="reference" title="{{ e.reference.full }}">{{ e.reference.short }}</span>
+    {% else %}
     <code class="hash" title="{{ e.full_id }}">{{ e.short_id }}</code>
+    {% endif %}
     <span class="moved">{% for a in e.assets %}{{ a.moved.text }} {% endfor %}moved</span>
-    <span class="muted">{{ e.time }}</span>
+  </div>
+  <div class="entry-sub muted">
+    {% if e.reference %}<code class="hash" title="{{ e.full_id }}">{{ e.short_id }}</code>{% endif %}
+    {% if e.value_date %}<span class="chip">value {{ e.value_date }}</span>{% endif %}
+    {% if e.book %}<span class="chip">book {{ e.book }}</span>{% endif %}
+    {% for m in e.metadata %}<span class="meta" title="{{ m.title }}">{{ m.key }} <b>{{ m.value }}</b></span>{% endfor %}
+    <span>{{ e.time }}</span>
   </div>
   {% for a in e.assets %}
   <div class="entry-asset">

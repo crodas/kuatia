@@ -265,6 +265,34 @@ table.grid tbody tr:hover {
   color: var(--muted);
 }
 
+/* Plain text, because the hash beside it is the monospace element. */
+.reference {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.entry-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.6rem;
+  font-size: 0.75rem;
+  margin-top: 0.15rem;
+}
+
+.entry-sub .chip {
+  display: inline-block;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--chip);
+  white-space: nowrap;
+}
+
+.meta b {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .entry-asset {
   display: flex;
   align-items: baseline;

@@ -52,7 +52,7 @@ format them using the decimals from `/api/assets`.
 | `GET /api/overview`     | Account count, transfer count, total issued per asset |
 | `GET /api/accounts`     | All accounts with policy, flags, and balances         |
 | `GET /api/accounts/:id` | One account plus its postings and journal entries     |
-| `GET /api/transfers`    | Recent transfers as journal entries, both sides        |
+| `GET /api/transfers`    | Recent transfers as journal entries, both sides, each with the caller's reference, metadata, value date and book |
 | `GET /api/events`       | The append-only ledger event log                      |
 
 ## Configuration

@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Ledger::get_postings(ids)` reads postings by id from the immutable record. A
   committed envelope stores consumed ids alone, so without it a reader could
   not recover the owner or the value of anything a transfer spent.
+- `Envelope::reference()` reads the caller's reference out of the reserved
+  metadata key. The key was public and the writer was public, but nothing could
+  read one back without knowing to look the key up by hand. It returns bytes,
+  because a caller writing the metadata map directly is not held to the UTF-8
+  that `TransferBuilder::reference` writes.
 
 ### Fixed
 
@@ -44,6 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dashboard is now a link to its own page; none of them were. The dashboard's
   transfer JSON changed shape with the view: `legs` and `consumes` give way to
   per-asset `debits`, `credits` and totals.
+- The dashboard headed every journal entry with its content-address hash and
+  nothing else, so a reader could not tell what an entry was for. A transfer
+  carries the caller's own label under the reserved reference key, and three
+  fields were going unread: the reference, the rest of the metadata map, and
+  the value date and book. An entry now leads with its reference and keeps the
+  hash underneath as its audit key. A metadata value is caller-controlled bytes
+  with no length limit and need not be text at all, the reserved `inflight` key
+  holding CBOR, so a value is shown as text only when it decodes as UTF-8 with
+  no control characters, and otherwise as its byte count with a hex sample
+  behind the hover. The demo seeder now gives every transfer a reference, which
+  is also what lets two deposits of the same amount to the same account be two
+  transfers rather than a replay.
 
 ## [0.4.0] - 2026-12-02
 

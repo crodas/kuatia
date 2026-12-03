@@ -2,6 +2,7 @@
 
 use crate::ids::{AccountId, AccountSnapshotId, BookId, PostingId};
 use crate::posting::NewPosting;
+use crate::transfer::REFERENCE_KEY;
 use crate::value_date::ValueDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -57,6 +58,15 @@ impl Envelope {
     /// Free-form key-value metadata.
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
+    }
+
+    /// The caller's reference for this entry, under the reserved
+    /// [`REFERENCE_KEY`](crate::REFERENCE_KEY). Bytes rather than a string: a
+    /// caller writing the map directly is not held to the UTF-8 that
+    /// [`TransferBuilder::reference`](crate::TransferBuilder::reference)
+    /// writes.
+    pub fn reference(&self) -> Option<&[u8]> {
+        self.metadata.get(REFERENCE_KEY).map(Vec::as_slice)
     }
 
     /// Deduplicated, sorted list of account references in the created postings.
@@ -124,5 +134,55 @@ impl EnvelopeBuilder {
     /// Consume the builder and return the [`Envelope`].
     pub fn build(self) -> Envelope {
         self.envelope
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransferBuilder;
+    use crate::asset::Asset;
+    use crate::ids::AssetId;
+    use std::sync::Arc;
+
+    fn usd() -> Arc<Asset> {
+        Arc::new(Asset::new(AssetId::new(1), "USD", "$", 2))
+    }
+
+    #[test]
+    fn reference_reads_back_what_the_builder_wrote() {
+        let transfer = TransferBuilder::new()
+            .pay(AccountId::new(1), AccountId::new(2), (100, &usd()))
+            .reference("sale_document:7")
+            .build()
+            .expect("amounts convert");
+        let envelope = EnvelopeBuilder::new()
+            .metadata(transfer.metadata.clone())
+            .build();
+
+        assert_eq!(envelope.reference(), Some(&b"sale_document:7"[..]));
+    }
+
+    #[test]
+    fn no_reference_set_is_none() {
+        assert_eq!(EnvelopeBuilder::new().build().reference(), None);
+    }
+
+    #[test]
+    fn a_reference_written_as_raw_bytes_still_reads_back() {
+        let mut metadata = Metadata::new();
+        metadata.insert(REFERENCE_KEY.to_string(), vec![0xff, 0x00, 0xfe]);
+        let envelope = EnvelopeBuilder::new().metadata(metadata).build();
+
+        assert_eq!(envelope.reference(), Some(&[0xff, 0x00, 0xfe][..]));
+    }
+
+    #[test]
+    fn an_unrelated_metadata_key_is_not_a_reference() {
+        let mut metadata = Metadata::new();
+        metadata.insert("note".to_string(), b"hello".to_vec());
+        let envelope = EnvelopeBuilder::new().metadata(metadata).build();
+
+        assert_eq!(envelope.reference(), None);
     }
 }

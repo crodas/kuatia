@@ -19,7 +19,7 @@ use tera::{Context, Tera};
 
 use crate::data::{
     self, AccountDto, ApiError, AppState, EntryDto, EntryLineDto, EntryLineKind, EntrySide,
-    EventDto, OverviewDto, PostingDto,
+    EventDto, MetadataPairDto, MetadataValueDto, OverviewDto, PostingDto,
 };
 use crate::seed::account_label;
 
@@ -176,11 +176,33 @@ struct EntryAssetView {
     balanced: bool,
 }
 
+/// A caller-supplied string shown short, with the whole of it in `title`.
+/// Metadata carries no length limit, so a long one would break the row.
+#[derive(Serialize)]
+struct TruncatedView {
+    short: String,
+    full: String,
+}
+
+#[derive(Serialize)]
+struct MetadataPairView {
+    key: String,
+    /// The text, or a byte count when the value is not text.
+    value: String,
+    /// Hover text: the whole value, or its hex when it is not text.
+    title: String,
+}
+
 #[derive(Serialize)]
 struct EntryView {
     short_id: String,
     full_id: String,
     time: String,
+    /// The caller's label for this entry, which heads it when present.
+    reference: Option<TruncatedView>,
+    metadata: Vec<MetadataPairView>,
+    value_date: Option<String>,
+    book: Option<i64>,
     assets: Vec<EntryAssetView>,
 }
 
@@ -261,6 +283,39 @@ fn short_hex(hex: &str) -> String {
         return hex.to_string();
     }
     format!("{}…{}", &hex[..8], &hex[hex.len() - 6..])
+}
+
+/// Longest caller-supplied string shown in a row, in characters.
+const TEXT_DISPLAY_CHARS: usize = 48;
+
+/// Shorten a caller-supplied string for display, keeping the whole of it for
+/// the `title` attribute. Counts characters, not bytes, so a multi-byte
+/// character is never cut in half.
+fn truncate(text: &str) -> TruncatedView {
+    let short = if text.chars().count() > TEXT_DISPLAY_CHARS {
+        let head: String = text.chars().take(TEXT_DISPLAY_CHARS).collect();
+        format!("{head}\u{2026}")
+    } else {
+        text.to_string()
+    };
+    TruncatedView {
+        short,
+        full: text.to_string(),
+    }
+}
+
+/// A metadata pair as a row: its text when it has any, else its size, with the
+/// hex sample behind the hover so a value that is not text stays inspectable.
+fn metadata_pair_view(dto: &MetadataPairDto) -> MetadataPairView {
+    let (value, title) = match &dto.value {
+        MetadataValueDto::Text(text) => (truncate(text).short, text.clone()),
+        MetadataValueDto::Bytes { len, hex } => (format!("{len} bytes"), hex.clone()),
+    };
+    MetadataPairView {
+        key: dto.key.clone(),
+        value,
+        title,
+    }
 }
 
 /// Format unix milliseconds as `YYYY-MM-DD HH:MM:SS UTC` without a date crate.
@@ -393,6 +448,10 @@ fn entry_view(dto: &EntryDto, viewpoint: Option<AccountId>) -> EntryView {
         short_id: short_hex(&dto.id),
         full_id: dto.id.clone(),
         time: fmt_millis(dto.created_at),
+        reference: dto.reference.as_deref().map(truncate),
+        metadata: dto.metadata.iter().map(metadata_pair_view).collect(),
+        value_date: dto.value_date.clone(),
+        book: dto.book,
         assets: dto
             .assets
             .iter()
@@ -599,4 +658,83 @@ async fn htmx_js() -> Response {
         include_str!("../static/htmx.min.js"),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(reference: Option<&str>) -> EntryView {
+        EntryView {
+            short_id: "5f128a19\u{2026}d0cad6".to_string(),
+            full_id: "5f128a197488cc1e".to_string(),
+            time: "2026-12-02 23:23:38 UTC".to_string(),
+            reference: reference.map(truncate),
+            metadata: Vec::new(),
+            value_date: None,
+            book: None,
+            assets: Vec::new(),
+        }
+    }
+
+    fn render_feed(entries: Vec<EntryView>) -> String {
+        let tera = build_tera().expect("templates compile");
+        let mut ctx = Context::new();
+        ctx.insert("entries", &entries);
+        tera.render("partials/transfers.html", &ctx)
+            .expect("the feed renders")
+    }
+
+    #[test]
+    fn a_reference_heads_the_entry_and_the_hash_sits_under_it() {
+        let html = render_feed(vec![entry(Some("sale_document:7"))]);
+
+        let head = html
+            .split("entry-sub")
+            .next()
+            .expect("the head precedes the sub-row");
+        assert!(head.contains("sale_document:7"));
+        assert!(!head.contains("5f128a19"));
+        assert!(html.contains("entry-sub"));
+    }
+
+    #[test]
+    fn without_a_reference_the_hash_heads_the_entry() {
+        let html = render_feed(vec![entry(None)]);
+
+        let head = html
+            .split("entry-sub")
+            .next()
+            .expect("the head precedes the sub-row");
+        assert!(head.contains("5f128a19"));
+        assert!(!html.contains("class=\"reference\""));
+    }
+
+    #[test]
+    fn a_reference_carrying_markup_is_escaped() {
+        // Metadata is caller-controlled, so the feed's safety rests on Tera
+        // autoescaping a template named `.html`. This is that guarantee.
+        let html = render_feed(vec![entry(Some("<script>alert(1)</script>"))]);
+
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn a_long_reference_is_shortened_for_the_row_and_kept_for_the_hover() {
+        let long = "sale_document:".to_string() + &"9".repeat(80);
+        let view = truncate(&long);
+
+        assert_eq!(view.short.chars().count(), TEXT_DISPLAY_CHARS + 1);
+        assert!(view.short.ends_with('\u{2026}'));
+        assert_eq!(view.full, long);
+    }
+
+    #[test]
+    fn a_multibyte_reference_is_cut_between_characters() {
+        let text = "\u{e1}".repeat(TEXT_DISPLAY_CHARS + 10);
+        let view = truncate(&text);
+
+        assert_eq!(view.short.chars().count(), TEXT_DISPLAY_CHARS + 1);
+    }
 }
