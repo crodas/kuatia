@@ -34,12 +34,18 @@ leave on; against an already-populated database it is a no-op.
 | ---------------- | --------------------------------------------------------- |
 | `/`              | Overview: account count, transfer count, issued per asset |
 | `/accounts`      | All accounts with policy, flags, and balances             |
-| `/accounts/:id`  | One account: balances, postings, and its transfers        |
-| `/transfers`     | Recent transfers with their created postings              |
-| `/events`        | The append-only ledger event log                          |
+| `/accounts/:id`  | One account: balances, postings, and its journal entries   |
+| `/transfers`     | Recent transfers as journal entries                        |
+| `/events`        | The append-only ledger event log                           |
 
 Each page wraps its dynamic section in an htmx `hx-get`/`hx-trigger="every 3s"`
 element that polls a matching `/ui/*` route and swaps in the fresh fragment.
+
+`/transfers` and `/accounts/:id` draw each entry as its movements: one row per
+movement, debiting the payer and crediting the owner. `?details=all` draws every
+posting instead, change and offset lines included, with the per-asset
+conservation totals. The mode is in the URL because the polled `hx-get` is fixed
+at page render, so anything held client-side would be wiped by the next swap.
 
 ## REST API
 

@@ -1,4 +1,4 @@
 {% import "partials/entry.html" as entry %}
 <div class="feed">
-  {% for e in entries %}{{ entry::item(e=e) }}{% endfor %}
+  {% for e in entries %}{{ entry::item(e=e, all=detail.all) }}{% endfor %}
 </div>

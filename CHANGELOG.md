@@ -61,6 +61,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behind the hover. The demo seeder now gives every transfer a reference, which
   is also what lets two deposits of the same amount to the same account be two
   transfers rather than a replay.
+- The dashboard's feed drew every posting, and most of them are the UTXO
+  mechanism rather than anything that happened: a whole posting consumed so
+  that part of it could move, the rest handed back as change, and an account
+  taking on a negative position to fund the difference. The change and offset
+  lines carried the largest figures in the entry, so they dominated the
+  reading. An entry now defaults to its movements, one row per movement
+  debiting the payer and crediting the owner, which balances by construction
+  and totals what the entry moved. `?details=all` restores the posting view
+  with its conservation totals. The lines could not simply be dropped: a
+  deposit consumes nothing, so its only debit line is an offset, and hiding
+  that would leave an empty column under a non-zero total. An entry that
+  records no payer anywhere, a reversal being the case that arises, has no
+  movement to draw and falls back to its postings with a note saying so.
 
 ## [0.4.0] - 2026-12-02
 

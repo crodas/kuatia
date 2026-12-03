@@ -358,6 +358,25 @@ table.grid tbody tr:hover {
   font-size: 0.75rem;
 }
 
+/* The mode switch sits in a heading, so it must not read as part of it. */
+.detail-toggle {
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--accent);
+  text-decoration: none;
+  margin-left: 0.5rem;
+}
+
+.detail-toggle:hover,
+.detail-toggle:focus-visible {
+  text-decoration: underline;
+}
+
+.fallback {
+  font-size: 0.75rem;
+  margin-top: 0.3rem;
+}
+
 /* An account link stays quiet inside a dense row, but is a real link. */
 .acct-link {
   color: inherit;

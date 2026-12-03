@@ -1,4 +1,4 @@
-{% macro item(e) %}
+{% macro item(e, all) %}
 <div class="entry">
   <div class="entry-head">
     {% if e.reference %}
@@ -20,6 +20,7 @@
     <span class="asset-code">{{ a.code }}</span>
     {% if not a.balanced %}<span class="warn">unbalanced</span>{% endif %}
   </div>
+  {% if all or not a.movements %}
   <div class="entry-sides">
     <div class="side">
       <div class="side-head">Debit</div>
@@ -40,9 +41,37 @@
       </div>
     </div>
   </div>
+  {% if not all %}<div class="fallback muted">no movement recorded; showing postings</div>{% endif %}
+  {% else %}
+  <div class="entry-sides">
+    <div class="side">
+      <div class="side-head">Debit</div>
+      {% for m in a.movements %}{{ self::movement(m=m, side=m.from) }}{% endfor %}
+      <div class="side-total">
+        <span class="muted">&Sigma;</span>
+        <span class="money">{{ a.moved.text }}</span>
+      </div>
+    </div>
+    <div class="side">
+      <div class="side-head">Credit</div>
+      {% for m in a.movements %}{{ self::movement(m=m, side=m.to) }}{% endfor %}
+      <div class="side-total">
+        <span class="muted">&Sigma;</span>
+        <span class="money">{{ a.moved.text }}</span>
+      </div>
+    </div>
+  </div>
+  {% endif %}
   {% endfor %}
 </div>
 {% endmacro item %}
+
+{% macro movement(m, side) %}
+<div class="line{% if m.mine %} mine{% endif %}" title="posting {{ m.posting_short }}">
+  <a class="acct-link" href="{{ side.link }}" title="{{ side.title }}">{{ side.name }}</a>
+  <span class="money">{{ m.money.text }}</span>
+</div>
+{% endmacro movement %}
 
 {% macro line(l) %}
 <div class="line{% if l.mine %} mine{% endif %}" title="posting {{ l.posting_short }}">
