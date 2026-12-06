@@ -9,95 +9,114 @@
 
 ## Context and Problem Statement
 
-ADR-0016/0017 split a posting's live state across two disposable hot tables:
-`active_postings` (membership = spendable) and `reserved_postings` (membership +
-`reservation` = claimed by a saga). A "live" read (`Active ∪ Reserved`), which
-`compute_balance` and `has_live_postings` need, therefore has no single table to
-hit: the SQL backend expresses it as a `UNION ALL` of the two tables. Reserve and
-release move a row between the two tables (`DELETE` from one, `INSERT` into the
-other), and `get_posting_states` probes three tables.
+ADR-0016 and ADR-0017 split the live state of a posting across two disposable
+hot tables. Membership of `active_postings` means spendable. Membership of
+`reserved_postings`, plus the `reservation` column, means a saga claimed it.
 
-Only the SQL encoding forces the `UNION ALL`; the two-table split is not required
-by any correctness guarantee (ADR-0006's reservation protocol needs an atomic
-single-winner claim, durable observable ownership, and count-returning
-primitives, none of which depend on the physical table count). Can the live set
-live in one table so the `UNION ALL` disappears, without losing those
-guarantees?
+So a "live" read, which is `Active ∪ Reserved`, has no single table to hit.
+`compute_balance` and `has_live_postings` both need that read, and the SQL
+backend expresses it as a `UNION ALL` over the two tables.
+
+A reserve and a release move a row between the two tables, by a `DELETE` from
+one and an `INSERT` into the other. `get_posting_states` probes three tables.
+
+Only the SQL encoding forces the `UNION ALL`. No correctness guarantee needs the
+two-table split. The reservation protocol of ADR-0006 needs an atomic
+single-winner claim, durable ownership that something can observe, and
+primitives that return a count. None of those depend on the number of physical
+tables.
+
+So can the live set live in one table, and the `UNION ALL` disappear, with those
+guarantees intact?
 
 ## Decision Drivers
 
-* **Query clarity and read performance.** The live/spendable reads are hot
-  (`compute_balance` runs per commit in the finalize validation loader). A
-  single-table scan is simpler to reason about and to index than a `UNION ALL`.
-* **Preserve every ADR-0006/0016 guarantee.** Unconditional lock-free
-  double-spend safety; durable, observable, recoverable reservation ownership;
-  atomic count-returning dumb-storage primitives (ADR-0003); balance as
-  `Active ∪ Reserved`; append-only value table.
-* **Keep the source of truth append-only (ADR-0017).** `postings` (the immutable
-  record) must stay INSERT-only and rebuildable-from is the audit trail. Whatever
-  changes may only touch a disposable hot table.
+* **Query clarity and read performance.** The live and spendable reads are hot,
+  because `compute_balance` runs once per commit inside the finalize validation
+  loader. One table scan is simpler to reason about, and simpler to index, than
+  a `UNION ALL`.
+* **Keep every guarantee of ADR-0006 and ADR-0016.** These are the guarantees:
+  - Unconditional double-spend safety, with no lock.
+  - Reservation ownership that is durable, observable and recoverable.
+  - Atomic simple-storage primitives that return a count (ADR-0003).
+  - A balance over `Active ∪ Reserved`.
+  - An append-only value table.
+* **Keep the source of truth append-only (ADR-0017).** `postings` is the
+  immutable record. It must stay INSERT-only, and the audit trail is what a
+  rebuild reads. Any change must touch a disposable hot table alone.
 
 ## Considered Options
 
 #### Option 1: Keep two hot tables (ADR-0016/0017)
 
-`active_postings` + `reserved_postings`, live reads via `UNION ALL`, reserve as
-`DELETE`-from-active + `INSERT`-into-reserved.
+Keep `active_postings` and `reserved_postings`. A live read goes through a
+`UNION ALL`. A reserve is a `DELETE` from the active table and an `INSERT` into
+the reserved one.
 
 **Pros:**
 
-* Good, because the entire hot-table write path is `INSERT` + `DELETE`, so a
-  grant can withhold `UPDATE` on them too.
+* Good, because the whole write path on a hot table is an `INSERT` and a
+  `DELETE`. So a grant can withhold `UPDATE` on those tables too.
 * Good, because it is already implemented and conformance-tested.
 
 **Cons:**
 
 * Bad, because a live read has no single table and is a `UNION ALL`.
-* Bad, because reserve/release are two-statement moves and `get_posting_states`
-  probes three tables.
+* Bad, because a reserve and a release each move a row in two statements, and
+  `get_posting_states` probes three tables.
 
 #### Option 2: One `live_postings` table with a nullable `reservation`
 
-Merge the two hot tables into one: `live_postings (transfer_id, idx, owner,
-subaccount, asset, value, reservation)`, `reservation` NULL = Active, set =
-Reserved by that id. State is still derived from membership + the column: present
-& NULL = Active; present & = rid = Reserved(rid); absent from `live_postings` but
-in `postings` = Spent; absent everywhere = Missing. The primitives become:
+Merge the two hot tables into one,
+`live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation)`.
+A NULL `reservation` means Active. A set one means Reserved by that id.
+
+The ledger still derives the state from membership plus the column. Present with
+NULL is `Active`. Present with `= rid` is `Reserved(rid)`. Absent from
+`live_postings` but present in `postings` is `Spent`. Absent from both is
+`Missing`.
+
+The primitives become:
 
 * Live read: `SELECT ... FROM live_postings WHERE owner/subaccount/asset` (no
-  `UNION`). Active = `... AND reservation IS NULL`, Reserved = `... AND
-  reservation IS NOT NULL`.
-* Reserve: `UPDATE live_postings SET reservation = $rid WHERE <ids> AND
-  reservation IS NULL`. The `IS NULL` guard is the atomic single-winner claim
-  (concurrent reserves serialize on the row lock; the loser's predicate no longer
-  matches → 0 rows). One statement.
-* Release: `UPDATE live_postings SET reservation = NULL WHERE <ids> AND
-  reservation = $rid`.
-* Consume (finalize) / raw deactivate: `DELETE FROM live_postings WHERE <ids> AND
-  reservation = $rid` (or `IS NULL`); the posting stays in `postings` = Spent.
-* `get_posting_states`: two statements (live table + `postings`) instead of three.
+  `UNION`). Active = `... AND reservation IS NULL`, Reserved =
+  `... AND reservation IS NOT NULL`.
+* Reserve:
+  `UPDATE live_postings SET reservation = $rid WHERE <ids> AND reservation IS NULL`.
+  The `IS NULL` guard is the atomic single-winner claim. Two concurrent reserves
+  serialize on the row lock, and the second one's predicate no longer matches,
+  so it affects 0 rows. That is one statement.
+* Release:
+  `UPDATE live_postings SET reservation = NULL WHERE <ids> AND reservation = $rid`.
+* Consume (finalize) / raw deactivate:
+  `DELETE FROM live_postings WHERE <ids> AND reservation = $rid` (or `IS NULL`);
+  the posting stays in `postings` = Spent.
+* `get_posting_states`: two statements (live table + `postings`) instead of
+  three.
 
 **Pros:**
 
-* Good, because the live set is one table: the `UNION ALL` is gone, reserve and
-  release are single statements, and `get_posting_states` drops a statement.
-* Good, because every ADR-0006 guarantee holds: the `UPDATE ... WHERE reservation
-  IS NULL` gives the same single-winner claim as the `DELETE`-CAS; the
-  `reservation` column is still the durable, observable ownership recovery reads;
-  the primitives still return affected-row counts the saga interprets.
-* Good, because the value table `postings` stays append-only INSERT-only, and
-  `live_postings` is still fully rebuildable from `postings` plus the saga
-  write-ahead records, so a corrupt hot table is drop-and-rebuild (ADR-0017's
-  disposability principle is preserved).
+* Good, because the live set is one table. The `UNION ALL` is gone, a reserve
+  and a release are each one statement, and `get_posting_states` drops a
+  statement.
+* Good, because every guarantee of ADR-0006 holds. The
+  `UPDATE ... WHERE reservation IS NULL` gives the same single-winner claim as
+  the `DELETE` CAS did. The `reservation` column is still the durable,
+  observable ownership that a recovery reads. The primitives still return the
+  affected-row count that the saga reads.
+* Good, because the value table `postings` stays append-only and INSERT-only.
+  `live_postings` is still rebuildable in full, from `postings` plus the saga
+  write-ahead records. So a corrupt hot table is a drop and a rebuild, and the
+  disposability principle of ADR-0017 survives.
 
 **Cons:**
 
-* Bad, because the hot table now takes an `UPDATE` (the reservation flip), so the
-  "hot tables are `INSERT`/`DELETE` only, withhold `UPDATE` everywhere" grant
-  story of ADR-0017 no longer holds for `live_postings` (it still holds for the
-  value tables).
-* Bad, because the schema change is forward-only (migration 008 merges the two
-  tables and drops them).
+* Bad, because the hot table now takes an `UPDATE`, which is the reservation
+  flip. ADR-0017 had said that a hot table takes an `INSERT` and a `DELETE`
+  alone, so a grant can withhold `UPDATE` everywhere. That no longer holds for
+  `live_postings`. It still holds for the value tables.
+* Bad, because the schema change goes one way only. Migration 008 merges the two
+  tables and drops them.
 
 #### Option 3: Keep the `UNION ALL` but hide it behind a view
 
@@ -105,39 +124,45 @@ A SQL `VIEW live_postings AS active UNION ALL reserved`.
 
 **Pros:**
 
-* Good, because callers read one name.
+* Good, because a caller reads one name.
 
 **Cons:**
 
-* Bad, because it is the same `UNION ALL` at runtime; nothing is actually saved.
+* Bad, because it is the same `UNION ALL` at runtime. It saves nothing.
 
 ## Decision Outcome
 
 Chosen option: **Option 2, one `live_postings` table with a nullable
-`reservation`.** It removes the `UNION ALL` and collapses reserve/release to a
-single statement while preserving every correctness guarantee of ADR-0006/0016.
-The one concession is that the disposable hot table now takes an `UPDATE` (the
-reservation flip): this is deliberately confined to the rebuildable hot table and
-never touches the append-only `postings` value table, so ADR-0017's core driver
-(the source of truth cannot be corrupted or lost by any write path) is intact.
+`reservation`.** It removes the `UNION ALL`. It collapses a reserve and a
+release to one statement each. Every correctness guarantee of ADR-0006 and
+ADR-0016 survives.
 
-This supersedes the two-table hot-index *encoding* of ADR-0016 and ADR-0017. Their
-principle (append-only value tables plus disposable hot indexes) stands; only the
-number of hot tables and the reserve verb change.
+There is one concession. The disposable hot table now takes an `UPDATE`, which
+is the reservation flip. That `UPDATE` stays deliberately inside the rebuildable
+hot table, and it never touches the append-only `postings` value table. So the
+core driver of ADR-0017 is intact: no write path can corrupt or lose the source
+of truth.
+
+This supersedes the two-table hot-index *encoding* of ADR-0016 and ADR-0017.
+Their principle stands, which is an append-only value table plus a disposable
+hot index. Only the number of hot tables and the reserve verb change.
 
 ### Positive Consequences
 
-* A live/spendable read is one index scan on `idx_live_owner`, no `UNION ALL`.
-* Reserve and release are single `UPDATE` statements; `get_posting_states` is two
-  queries instead of three.
-* `reservation IS NULL` vs `= rid` still expresses Active vs Reserved, so state is
-  still derived, and recovery still reads "reserved by this saga" from the column.
+* A live and spendable read is one index scan on `idx_live_owner`, with no
+  `UNION ALL`.
+* A reserve and a release are each one `UPDATE` statement. `get_posting_states`
+  is two queries rather than three.
+* `reservation IS NULL` against `= rid` still separates Active from Reserved. So
+  the state is still derived, and a recovery still reads from the column that
+  this saga reserved the posting.
 
 ### Negative Consequences
 
-* The `live_postings` hot table takes an `UPDATE`; the grant that withholds
-  `UPDATE` now applies to the value tables only, not the hot table.
-* Forward-only migration (008) that drops `active_postings` / `reserved_postings`.
+* The `live_postings` hot table takes an `UPDATE`. The grant that withholds
+  `UPDATE` now covers the value tables alone and not the hot table.
+* Migration 008 goes one way only, and it drops `active_postings` and
+  `reserved_postings`.
 
 ## Links
 
@@ -146,6 +171,6 @@ number of hot tables and the reserve verb change.
   [ADR-0017](0017-correctness-first-append-only-hot-indexes.md); their
   append-only-value / disposable-hot-index principle is unchanged.
 * Preserves the reservation protocol of
-  [ADR-0006](0006-reservation-protocol-posting-lifecycle.md) and the dumb-storage
-  primitives of [ADR-0003](0003-dumb-storage-saga-recovery.md).
+  [ADR-0006](0006-reservation-protocol-posting-lifecycle.md) and the
+  dumb-storage primitives of [ADR-0003](0003-dumb-storage-saga-recovery.md).
 * Reflected in [storage-schema.md](../storage-schema.md).

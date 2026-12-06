@@ -2,19 +2,22 @@
 
 ## Overview
 
-A transfer is the atomic unit of value movement in the ledger. It consumes
-existing postings and creates new ones, preserving per-asset conservation.
+A transfer is the atomic unit of value movement in the ledger. It consumes the
+postings that exist and creates new ones. Per-asset conservation holds across
+both sides.
 
 There are two layers:
 
-- **Intent layer**: callers express movements, each one an amount moving from
-  one account to another. The ledger resolves these into concrete postings.
-- **Envelope layer**: concrete postings to consume and create. Used internally
-  after resolution and available for direct callers.
+- **Intent layer**: a caller expresses movements, and each one is an amount that
+  moves from one account to another. The ledger resolves these into concrete
+  postings.
+- **Envelope layer**: the concrete postings to consume and to create. The ledger
+  uses this layer internally after resolution, and a direct caller can use it
+  too.
 
 ## Movements
 
-A movement is the fundamental building block. A caller states one as an
+A movement is the fundamental unit. A caller states one as an
 [`Amount`](glossary.md#amount), which carries the asset with the value:
 
 ```rust
@@ -33,15 +36,15 @@ struct Movement {
 }
 ```
 
-An amount serializes with its asset's definition alongside the value, so a
-stored movement reads back whole without consulting the registry (ADR-0029).
-The content address is the exception: it hashes the asset's id and the value
-alone, so writing a code or a symbol differently cannot re-identify a
-transfer.
+An amount serializes with its asset's definition beside the value. So a stored
+movement reads back whole, and nothing has to consult the registry (ADR-0029).
+The content address is the exception. It hashes the asset's id and the value
+alone. So a code or a symbol that someone writes differently cannot re-identify
+a transfer.
 
-Every operation (pay, deposit, withdraw) is expressed as one or more
-movements. The resolve step aggregates net debits per (account, asset) and
-selects postings only for accounts with a positive net debit.
+Every operation is one or more movements, and that holds for pay, deposit and
+withdraw. The resolve step aggregates the net debit per (account, asset) pair.
+It then selects postings only for an account with a positive net debit.
 
 ## Operations
 
@@ -52,17 +55,17 @@ Every verb takes one `amount`, which is anything that converts into an
 |---|---|
 | `(500, usd)` | 500 minor units |
 | `("5.00", usd)` | the written form, parsed at the asset's own scale |
-| `(500, &usd)` | the same, without cloning the handle |
+| `(500, &usd)` | the same, without a clone of the handle |
 | `usd.amount(500)?` | the same conversion from the asset's side |
 
-The value comes first, the way the money reads aloud. `usd` is an `Arc<Asset>`
-from `ledger.asset(&id)`, or an `Asset` from `ledger.list_assets()`, so an
-unregistered asset cannot be named.
+The value comes first. A person speaks the money in that order. `usd` is an
+`Arc<Asset>` from `ledger.asset(&id)`, or an `Asset` from
+`ledger.list_assets()`. So nothing can name an unregistered asset.
 
-`amount` is a method of the `Denominate` trait, which has to be in scope;
-`kuatia::prelude::*` and `kuatia_core::*` both bring it. The tuple forms need
-no import, and a conversion that fails is held until `build`, which is why
-that is where the `?` sits.
+`amount` is a method of the `Denominate` trait, which must be in scope. Both
+`kuatia::prelude::*` and `kuatia_core::*` bring it. The tuple forms need no
+import. A conversion that fails waits until `build`, which is the reason the `?`
+sits there.
 
 ### Pay
 
@@ -80,15 +83,16 @@ Produces one movement:
 |------|----|-------|--------|
 | A | B | USD | 50 |
 
-Resolve selects postings from A to cover 50, creates a +50 posting on B, and
+Resolve selects postings from A to cover 50 and creates a +50 posting on B. It
 returns change to A if the selected postings exceed 50.
 
 ### Deposit
 
 Fund an account from a boundary source account. The source is an ordinary
-account that permits overdraft (no `DEBIT_MUST_NOT_EXCEED_CREDIT` flag), so it
-can hold the negative offset posting. Creates an offset posting on the source
-and a credit on the target.
+account that permits overdraft, which means an account without the
+`DEBIT_MUST_NOT_EXCEED_CREDIT` flag. So it can hold the negative offset posting.
+The operation creates an offset posting on the source and a credit on the
+target.
 
 ```rust
 TransferBuilder::new()
@@ -107,7 +111,7 @@ The first movement creates a -100 offset posting on the external account. The
 second creates a +100 posting on the target account.
 
 Net debit on the external account: -100 + 100 = **0**. No posting selection is
-needed: the offset is created directly.
+necessary, because the operation creates the offset directly.
 
 Conservation: created sum = -100 + 100 = 0. Consumed sum = 0. Both sides
 balance.
@@ -133,7 +137,7 @@ external account, and returns change to A.
 
 ### Raw movement
 
-For operations that don't fit the convenience methods:
+For an operation that does not fit the convenience methods:
 
 ```rust
 TransferBuilder::new()
@@ -143,40 +147,41 @@ TransferBuilder::new()
 
 ## Resolve Algorithm
 
-The resolve step converts a `Transfer` (intent) into an `Envelope` (concrete
-postings) using a two-pass algorithm:
+The resolve step converts a `Transfer`, which is the intent, into an `Envelope`,
+which holds concrete postings. It uses a two-pass algorithm:
 
 ### Pass 1: Create output postings and aggregate debits
 
 For each movement:
-1. Create a `NewPosting { owner: to, asset, value: amount }` with
-   `payer: Some(from)` when `from != to`
-2. Accumulate the movement's amount into a net debit map keyed by
-   `(from, asset)`
+1. Create a `NewPosting { owner: to, asset, value: amount }`. Set
+   `payer: Some(from)` when `from != to`.
+2. Add the movement's amount into a net debit map, keyed by `(from, asset)`.
 
 ### Pass 2: Select postings for accounts with positive net debit
 
-For each `(account, asset)` pair where net debit > 0:
-1. Query active postings for that account and asset
-2. If positive postings cover the net debit: run greedy largest-first
-   selection, compute change = selected sum − net debit, and (if change > 0)
-   create a change posting returning the remainder to the account.
-3. If positive postings are **insufficient**:
-   - For accounts that allow overdraft (the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag
-     is not set): consume all positive postings and create a **negative
-     posting** for the shortfall (`net_debit − total_positive`).
-   - For accounts that forbid overdraft (the flag is set): fail with
-     `InsufficientFunds`.
+For each `(account, asset)` pair where the net debit is above 0:
+1. Query the live postings for that account and that asset.
+2. The positive postings sometimes cover the net debit. Then run a greedy
+   largest-first selection and compute `change = selected sum − net debit`. If
+   the change is above 0, create a change posting that returns the remainder to
+   the account.
+3. The positive postings are sometimes **not enough**:
+   - For an account that permits overdraft, which has no
+     `DEBIT_MUST_NOT_EXCEED_CREDIT` flag: consume every positive posting. Then
+     create a **negative posting** for the shortfall,
+     `net_debit − total_positive`.
+   - For an account that forbids overdraft, which is an account with the flag:
+     fail with `InsufficientFunds`.
 
-Pairs with net debit <= 0 (e.g. the overdraft-permitting account in a deposit)
-are skipped. No posting selection needed.
+A pair with a net debit of 0 or below needs no posting selection, so resolve
+skips it. In a deposit, the account that permits overdraft is one such pair.
 
 ### Aggregation benefit
 
-Aggregating debits before selection means that multiple movements debiting the
-same account share one selection pass. For example, if a transfer contains two
-payments from account A (50 + 30), the resolve selects postings once for 80
-rather than twice.
+Resolve aggregates the debits before selection, so several movements that debit
+the same account share one selection pass. Take a transfer with two payments
+from account A, of 50 and 30. Resolve then selects postings once for 80 rather
+than twice.
 
 ## Envelope
 
@@ -192,27 +197,27 @@ struct Envelope {
 }
 ```
 
-The envelope is content-addressed: its `TransferId` is the double-SHA-256 of
-its canonical binary serialization. This provides idempotency (committing the
-same envelope twice returns the cached receipt) and tamper evidence.
+The envelope is content-addressed. Its `TransferId` is the double-SHA-256 of its
+canonical binary serialization. This gives idempotency, because a second commit
+of the same envelope returns the cached receipt. It also gives tamper evidence.
 
 ## Transfer identity: give every distinct transfer a reference
 
-Because the id is the hash of the content, two transfers with identical content
-**are one transfer**: the second commit returns the first one's receipt and
+The id is the hash of the content, so two transfers with identical content **are
+one transfer**. The second commit returns the receipt of the first one and
 applies nothing.
 
 A payment distinguishes itself. The postings it consumes are part of the
-content, and the second payment consumes what the first left behind, so paying
-the same amount to the same account twice produces two transfers with no effort
-from the caller.
+content, and the second payment consumes what the first one left behind. So two
+payments of the same amount to the same account are two transfers, and the
+caller does nothing to make that true.
 
 A transfer that consumes nothing cannot distinguish itself. A deposit creates
 value at the boundary, so two deposits of the same amount to the same account
-are byte-identical, and the second is discarded as a replay. The same holds for
-any issuance.
+are byte-identical. The ledger discards the second one as a replay. The same
+holds for any issuance.
 
-Set `reference` on anything that may legitimately repeat:
+Set `reference` on anything that can legitimately repeat:
 
 ```rust
 let top_up = TransferBuilder::new()
@@ -221,10 +226,10 @@ let top_up = TransferBuilder::new()
     .build()?;
 ```
 
-Read the other way, this is retry safety: repeat the same reference and a
-redelivered request collapses onto the transfer it already committed, which is
-the behaviour you want from a retry. One rule covers both. The reference is
-stored under the reserved `REFERENCE_KEY` metadata key, so it is part of the
+Read the other way, this is retry safety. Repeat the same reference, and a
+redelivered request collapses onto the transfer it already committed. That is
+the behaviour you want from a retry, and one rule covers both. The reference
+lives under the reserved `REFERENCE_KEY` metadata key, so it is part of the
 content address and part of the audit record.
 
 ## Booking date and value date
@@ -236,12 +241,14 @@ Two dates, and they answer different questions:
 | `created_at` | the ledger, at commit | the instant this entry was recorded | `from_ts` / `to_ts` |
 | `value_date` | the caller, optional | the day this entry takes effect | `from_value_date` / `to_value_date` |
 
-A caller cannot set `created_at`, and that is deliberate: it is the clock the
-balance cache folds its tail against (ADR-0019), so a backdated one would hide a
-transfer behind an existing cache point and silently wrong the cached balance.
+A caller cannot set `created_at`, and that is deliberate. It is the clock that
+the balance cache folds its tail against (ADR-0019). A backdated one would hide
+a transfer behind a cache point that exists, and the cached balance would then
+be silently wrong.
 
-Set a value date on an entry that belongs to a different day than the one it is
-booked on, which is a correction, a late settlement or a future-dated order:
+Set a value date on an entry that belongs to a different day than the day the
+ledger booked it on. A correction, a late settlement and a future-dated order
+are all such entries:
 
 ```rust
 let correction = TransferBuilder::new()
@@ -250,25 +257,28 @@ let correction = TransferBuilder::new()
     .build()?;
 ```
 
-`ValueDate` is a calendar day, not an instant, so no timezone can shift it.
+`ValueDate` is a calendar day and not an instant, so no timezone can shift it.
 `ValueDate::new` rejects a date that does not exist, which keeps the builder
 method itself infallible.
 
 The value date is part of the content address, so two entries that differ only
 in the day they take effect are two transfers. That closes the duplicate trap
-above for dated entries: a backdated deposit repeats safely without a reference.
-It also means a value date cannot be corrected in place. An entry valued wrongly
-is reversed and reposted, and a reversal carries the original's value date, so
-the period the entry landed in is the period it is undone in.
+above for a dated entry, because a backdated deposit repeats safely without a
+reference.
 
-An entry with no value date takes effect the day it was committed, and falls
+It also means that nothing can correct a value date in place. The ledger
+reverses and reposts an entry with a wrong value. A reversal carries the
+original's value date, so the period the entry landed in is the period of its
+reversal.
+
+An entry with no value date takes effect on the day of its commit. It falls
 outside an explicit value-date window rather than inside every one.
 
 See [ADR-0027](adr/0027-value-date-separate-from-commit-time.md).
 
 ## Transfer Builder
 
-The `TransferBuilder` provides a fluent API for constructing transfers:
+The `TransferBuilder` gives a fluent API for the construction of a transfer:
 
 ```rust
 let transfer = TransferBuilder::new()
@@ -279,9 +289,9 @@ let transfer = TransferBuilder::new()
     .build()?;
 ```
 
-A single transfer can contain multiple movements of different types. All
-movements execute atomically. A transfer with multiple movements is a compound
-journal entry; see [journaling.md](journaling.md).
+One transfer can hold several movements of different types, and all of them run
+atomically. A transfer with several movements is a compound journal entry. See
+[journaling.md](journaling.md).
 
 ## Commit Path
 
@@ -290,56 +300,64 @@ Transfer → resolve → Envelope → validate → atomic store commit → Recei
 ```
 
 Resolution is read-only. `commit(transfer)` resolves, validates in the pure
-core, then hands the result to `CommitStore::commit_envelope`, one transaction
-that spends the consumed postings, inserts the created ones, stores the transfer
-and appends the event. The transaction re-checks double-spend, freeze/close and
-the overdraft floor inside itself, so those guards are strict rather than
-best-effort (ADR-0023).
+core, then hands the result to `CommitStore::commit_envelope`. That is one
+transaction, and it spends the consumed postings, inserts the created ones,
+stores the transfer and appends the event.
 
-`ledger.commit_envelope(envelope)` takes the same path for an envelope you
-already hold (a hand-built multi-asset or FX envelope, or a reversal), and
-`reverse()` uses it. There is one commit path.
+The transaction re-checks double-spend, freeze and close, and the overdraft
+floor inside itself. So those guards are strict rather than best-effort
+(ADR-0023).
+
+`ledger.commit_envelope(envelope)` takes the same path for an envelope that you
+already hold. A hand-built multi-asset envelope, an FX envelope and a reversal
+are all such envelopes, and `reverse()` uses this method. There is one commit
+path.
 
 ## Reversal
 
 `reverse(transfer_id)` creates a compensating envelope that:
-1. Consumes the original transfer's created postings
-2. Recreates the original transfer's consumed postings
+1. Consumes the postings that the original transfer created
+2. Recreates the postings that the original transfer consumed
 
-This undoes the operation while preserving the full audit trail. No postings
-are deleted.
+This undoes the operation and keeps the full audit trail. The ledger deletes no
+posting.
 
 ## Validation
 
-Every envelope passes through `validate_and_plan()` before being applied. The
-validation steps are:
+Every envelope goes through `validate_and_plan()` before the ledger applies it.
+These are the validation steps:
 
 1. Non-empty (must consume or create at least one posting)
 2. No duplicate consumed PostingIds
-3. All consumed postings exist in the immutable table (a `Posting` carries no
-   state, so double-spend safety is enforced by the commit transaction's own
-   delete, not by validation)
-5. All referenced accounts exist, not frozen, not closed
-6. Account snapshot pinning (if provided)
-7. Book policy (if a book is loaded): referenced assets/accounts/flags allowed
-   by the book
-8. Per-asset conservation: `sum(consumed) == sum(created)`
-9. Negative postings forbidden only on accounts that forbid overdraft (the
-   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag is set); allowed on overdraft-permitting
-   accounts
-10. Balance-constraint enforcement: for an account that forbids overdraft, the
-    projected balance stays `>= 0`
+3. All consumed postings exist in the immutable table. A `Posting` carries no
+   state, so the commit transaction's own delete gives double-spend safety, and
+   validation does not
+4. All referenced accounts exist, not frozen, not closed
+5. Account snapshot pinning (if provided)
+6. Book policy (if a book is loaded): the book allows the referenced assets,
+   accounts and flags
+7. Per-asset conservation: `sum(consumed) == sum(created)`
+8. Negative postings forbidden only on an account that forbids overdraft, which
+   is an account with the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that
+   permits overdraft can hold one
+9. Balance-constraint enforcement: for an account that forbids overdraft, the
+   projected balance stays `>= 0`
 
-Steps 1-8 run in the pure core before the write. The effects are then applied by
-`store.commit_envelope(..)` in one transaction, which re-checks the stateful
-guards inside it: double-spend (deleting a consumed live posting is the atomic
-single-winner claim), freeze/close, and the zero floor of an account that forbids
-overdraft (steps 9-10, one exact aggregate over the post-commit live rows). Because
-the checks and the writes share the transaction, the floor is **strict**, not
-best-effort: two transfers cannot both pass and jointly push an account below
-zero (ADR-0023, superseding the best-effort floor of ADR-0003). A crash leaves no
-half-applied state, so there is no write-ahead record and no recovery. See
-`crates/kuatia/tests/concurrency.rs` for the asserted guarantees and
-[architecture.md](architecture.md).
+Steps 1-7 run in the pure core before the write. `store.commit_envelope(..)`
+then applies the effects in one transaction, and that transaction re-checks the
+stateful guards inside itself. The guards are:
+
+- Double-spend. The delete of a consumed live posting is the atomic
+  single-winner claim.
+- Freeze and close.
+- The zero floor of an account that forbids overdraft, which is steps 8 and 9.
+  It is one exact aggregate over the post-commit live rows.
+
+The checks and the writes share the transaction, so the floor is **strict** and
+not best-effort. Two transfers cannot both pass and together push an account
+below zero (ADR-0023, which supersedes the best-effort floor of ADR-0003). A
+crash leaves no half-applied state, so there is no write-ahead record and no
+recovery. See `crates/kuatia/tests/concurrency.rs` for the asserted guarantees,
+and [architecture.md](architecture.md).
 
 See [architecture.md](architecture.md) for details on each check.

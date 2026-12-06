@@ -11,8 +11,8 @@ use kuatia_money::Scale;
 /// A registered unit of value. Conservation is enforced per asset, so this
 /// names a conservation boundary (ADR-0001) and not merely a label.
 ///
-/// A row is immutable once created. Editing the precision would reinterpret
-/// every amount already recorded against it, since what is stored is minor
+/// A row is immutable once created. An edit to the precision would reinterpret
+/// every amount already recorded against it, because what is stored is minor
 /// units and nothing else.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Asset {
@@ -24,7 +24,8 @@ pub struct Asset {
     /// Symbol for presentation, such as `$`. Never parsed.
     pub symbol: String,
     /// Decimal places between the amount a person writes and the minor units
-    /// stored: 2 for a cent currency, 8 for satoshis, 0 for a countable good.
+    /// stored. It is 2 for a cent currency, 8 for satoshis, and 0 for a
+    /// countable good.
     pub decimals: u8,
 }
 
@@ -44,9 +45,9 @@ impl Asset {
         }
     }
 
-    /// The scale this asset's amounts are written at, for parsing a decimal
-    /// string or formatting one. Crate-internal: an amount parses and formats
-    /// itself, and nothing public hands out a `Scale` (ADR-0029).
+    /// The scale the amounts of this asset are written at, which a decimal
+    /// string parses and formats against. Crate-internal: an amount parses and
+    /// formats itself, and nothing public hands out a `Scale` (ADR-0029).
     pub(crate) fn scale(&self) -> Scale {
         Scale::new(self.decimals)
     }
@@ -54,8 +55,8 @@ impl Asset {
 
 /// An asset names itself, so anything that takes an `impl Into<AssetId>`
 /// accepts the registry row or the shared handle as readily as the id. The
-/// `&AssetId` impl is what keeps a caller that already had the id writing it
-/// the same way.
+/// `&AssetId` impl is what lets a caller that already holds the id write it the
+/// same way as before.
 impl From<&AssetId> for AssetId {
     fn from(id: &AssetId) -> Self {
         *id

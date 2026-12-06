@@ -1,6 +1,6 @@
-//! Balance-projection correctness (ADR-0019): the projection-aware read must
-//! always equal the authoritative live-posting sum, and the projector must
-//! advance the snapshot without changing the answer.
+//! Balance-projection correctness (ADR-0019). The projection-aware read must
+//! always equal the authoritative live-posting sum. The projector must advance
+//! the snapshot, and the answer must stay the same.
 
 #![allow(missing_docs)]
 
@@ -11,8 +11,8 @@ use kuatia::mem_store::InMemoryStore;
 use kuatia_core::*;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
-/// tests register these same ids, so building the row here is equivalent to
-/// reading it back from the registry.
+/// tests register these same ids. So a row built here is equivalent to one read
+/// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
     Amount: From<(V, Arc<Asset>)>,
@@ -105,9 +105,9 @@ async fn assert_projection_matches(ledger: &Arc<Ledger>, ids: &[i64]) {
     }
 }
 
-/// With no projector run at all (every projection absent, so the read folds the
-/// whole history), the projection-aware read still equals the live sum through
-/// deposits, change-making pays, and an overdraft offset posting.
+/// The projector never runs here, so every projection is absent and the read
+/// folds the whole history. The projection-aware read still equals the live sum
+/// through deposits, pays that make change, and an overdraft offset posting.
 #[tokio::test]
 async fn projected_balance_matches_live_sum_without_refresh() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -129,10 +129,10 @@ async fn projected_balance_matches_live_sum_without_refresh() {
     assert_projection_matches(&ledger, &[1, 2, 10, 99]).await;
 }
 
-/// Appending a cache point stores the balance directly, and the read still equals
-/// the live sum. Appending only after all commits keeps this deterministic: grace
-/// 0 puts the watermark at "now", so every committed transfer folds into the cache
-/// point with an empty tail.
+/// An append of a cache point stores the balance directly, and the read still
+/// equals the live sum. The append runs after every commit, which keeps this
+/// deterministic. Grace 0 puts the watermark at "now", so every committed
+/// transfer folds into the cache point and the tail is empty.
 #[tokio::test]
 async fn append_cache_point_snapshots_balance_and_preserves_answer() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
@@ -198,9 +198,9 @@ async fn commit_does_not_write_cache_point() {
     );
 }
 
-/// A read appends a cache point once `snapshot_interval` credits/debits have
-/// accrued (the append is spawned in the background; on the current-thread test
-/// runtime it runs when we yield).
+/// A read appends a cache point once `snapshot_interval` credits and debits
+/// accrue. The append is spawned in the background, and on the current-thread
+/// test runtime it runs at the next yield.
 #[tokio::test]
 async fn read_appends_cache_point_after_interval() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
@@ -257,9 +257,10 @@ async fn read_appends_cache_point_after_interval() {
     );
 }
 
-/// A read below the interval never appends a cache point: the background append
-/// gates on new credits/debits, so a low-activity account accrues no rows (this
-/// is what keeps a hot, frequently-read account from appending near-duplicates).
+/// A read below the interval never appends a cache point. The background append
+/// gates on new credits and debits, so an account with little activity accrues
+/// no row. That gate is also what stops a hot, often-read account from an
+/// append of near-duplicates.
 #[tokio::test]
 async fn read_below_interval_appends_nothing() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
@@ -307,13 +308,15 @@ async fn read_below_interval_appends_nothing() {
     );
 }
 
-/// Snapshot plus a genuinely non-empty tail. A cache point is pinned to the
-/// boundary between two commit batches, then more commits land strictly after
-/// its watermark, so the read must fold `snapshot + tail`: not a whole-history
-/// live sum (no snapshot) and not a snapshot that already holds everything (empty
-/// tail). This is the watermark boundary the grace-0 and no-snapshot tests never
-/// reach; an off-by-one at `watermark + 1` would drop or double-count a
-/// tail transfer here.
+/// Snapshot plus a tail that is genuinely non-empty. A cache point is pinned to
+/// the boundary between two commit batches, then more commits land strictly
+/// after its watermark. So the read must fold `snapshot + tail`. It is neither
+/// a whole-history live sum, which is the no-snapshot case, nor a snapshot that
+/// already holds everything, which is the empty-tail case.
+///
+/// This is the watermark boundary the grace-0 and no-snapshot tests never
+/// reach. An off-by-one at `watermark + 1` would drop a tail transfer here, or
+/// count one twice.
 #[tokio::test]
 async fn snapshot_plus_nonempty_tail_matches_live_sum() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -390,13 +393,14 @@ impl Rng {
     }
 }
 
-/// Property test: across a long random sequence of every UTXO-shaped operation
-/// (deposits, change-making pays, overdraft offsets, multi-asset, subaccounts,
-/// and reversals), the projection-aware read equals the authoritative live-posting
-/// sum for every (account, asset) after every step. This is the empirical form of
-/// the telescoping argument: whole-posting spends plus change-as-new-posting make
-/// `snapshot + tail` fold exactly to the live set, in every shape the ledger can
-/// produce.
+/// Property test over a long random sequence of every UTXO-shaped operation.
+/// That covers deposits, pays that make change, overdraft offsets, several
+/// assets, subaccounts and reversals. After every step, the projection-aware
+/// read equals the authoritative live-posting sum for every (account, asset).
+///
+/// This is the empirical form of the argument that the terms cancel. A spend of
+/// a whole posting, plus change as a new posting, make `snapshot + tail` fold
+/// exactly to the live set. That holds in every shape the ledger can produce.
 #[tokio::test]
 async fn projection_matches_live_sum_across_random_utxo_history() {
     // Default grace (60s) over a sub-second run keeps every watermark before all
@@ -559,9 +563,9 @@ async fn projection_matches_under_concurrent_commits() {
     assert_projection_matches(&ledger, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 99]).await;
 }
 
-/// An as-of read is bounded above by `as_of`: with no cache point anywhere, it
-/// folds the history up to that instant and the later commits are simply absent.
-/// Each batch is separated by a real millisecond, since two commits inside one
+/// An as-of read is bounded above by `as_of`. With no cache point anywhere, it
+/// folds the history up to that instant, and the later commits are absent. A
+/// real millisecond separates each batch, because two commits inside one
 /// millisecond share a stamp and would make the boundary ambiguous.
 #[tokio::test]
 async fn balance_as_of_excludes_later_commits() {
@@ -597,12 +601,15 @@ async fn balance_as_of_excludes_later_commits() {
     );
 }
 
-/// The as-of read takes the closest cache point at or before `as_of` and folds
-/// only the window between that point's watermark and `as_of`, so the two
-/// derivations (pinned snapshot plus bounded tail, and the hand-computed total)
-/// agree while later commits stay out. The `assert_ne!` guards the test itself:
-/// a snapshot that already held the as-of balance would leave the tail empty and
-/// quietly degrade this to a case the other tests cover.
+/// The as-of read takes the closest cache point at or before `as_of`, and folds
+/// the window between the watermark of that point and `as_of` alone. So the two
+/// derivations agree, and the later commits stay out. One derivation is the
+/// pinned snapshot plus the bounded tail, and the other is the hand-computed
+/// total.
+///
+/// The `assert_ne!` guards the test itself. A snapshot that already held the
+/// as-of balance would leave the tail empty, and quietly reduce this to a case
+/// the other tests cover.
 #[tokio::test]
 async fn balance_as_of_folds_a_bounded_tail_onto_its_cache_point() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -653,8 +660,8 @@ async fn balance_as_of_folds_a_bounded_tail_onto_its_cache_point() {
     );
 }
 
-/// A cache point whose watermark is above `as_of` covers transfers the read must
-/// not see, so the read falls back to the history below `as_of` instead.
+/// A cache point whose watermark is above `as_of` covers transfers the read
+/// must not see. So the read falls back to the history below `as_of`.
 #[tokio::test]
 async fn balance_as_of_ignores_a_cache_point_above_it() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -697,8 +704,8 @@ async fn balance_as_of_ignores_a_cache_point_above_it() {
 }
 
 /// An as-of read appends no cache point, even past the interval that makes the
-/// everyday read append one: a new point's watermark comes from the current
-/// clock, so it would describe a window the as-of read never looked at.
+/// everyday read append one. The watermark of a new point comes from the
+/// current clock, so it would name a window the as-of read never looked at.
 #[tokio::test]
 async fn balance_as_of_appends_no_cache_point() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(

@@ -1,4 +1,4 @@
-//! Ledger event types and storage trait.
+//! The ledger event types and the storage trait for them.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use kuatia_types::{AccountId, TransferId};
 
 use crate::error::StoreError;
 
-/// The kind of ledger event that occurred.
+/// The kind of a ledger event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerEventKind {
     /// A transfer was committed.
@@ -60,20 +60,20 @@ pub struct LedgerEvent {
     pub kind: LedgerEventKind,
 }
 
-/// The idempotency key for an event, if it has a natural one. Replayable events
-/// (re-appended by crash recovery) carry a key so a second append collapses to
-/// the existing row instead of duplicating.
+/// The idempotency key for an event, if it has a natural one. A replayable
+/// event, which crash recovery appends again, carries a key. So a second append
+/// collapses onto the row that is already there, and inserts no duplicate.
 ///
 /// - A committed transfer keys on its content-addressed id (hex).
 /// - An account lifecycle *transition* (freeze/unfreeze/close) keys on the
-///   `(account, version)` it records: each version bump happens exactly once, so
-///   the pair is a stable identity that recovery reproduces verbatim.
-/// - `AccountCreated` has no version-transition identity and is not re-driven, so
-///   it returns `None` and may recur.
+///   `(account, version)` it records. Each version bump happens exactly once,
+///   so the pair is a stable identity that recovery reproduces word for word.
+/// - `AccountCreated` has no version-transition identity and is not re-driven,
+///   so it returns `None` and can recur.
 ///
-/// Keys are strings so both identities share the store's single `dedup_key`
-/// column; the transfer form is the same lowercase hex the column already holds,
-/// so no existing row changes meaning.
+/// A key is a string, so both identities share the single `dedup_key` column of
+/// the store. The transfer form is the same lowercase hex the column already
+/// holds, so the sense of a stored row does not change.
 pub fn event_dedup_key(kind: &LedgerEventKind) -> Option<String> {
     match kind {
         LedgerEventKind::TransferCommitted { transfer_id } => Some(hex(&transfer_id.0)),
@@ -96,8 +96,9 @@ pub fn event_dedup_key(kind: &LedgerEventKind) -> Option<String> {
     }
 }
 
-/// Lower-case hex, matching the SQL backend's `dedup_key` encoding for transfer
-/// events so the key a recovered append produces equals the stored one.
+/// Lower-case hex, to match the `dedup_key` encoding of the SQL backend for a
+/// transfer event. So the key a recovered append produces equals the stored
+/// one.
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -109,13 +110,15 @@ fn hex(bytes: &[u8]) -> String {
 /// Persistent event log for ledger events.
 #[async_trait]
 pub trait EventStore: Send + Sync {
-    /// Append an event and return its sequence number. Idempotent on the event's
-    /// [`event_dedup_key`]: appending an event whose key already exists does not
-    /// insert a duplicate and returns the existing seq. The `seq` field on the
-    /// input is ignored -- the store assigns it.
+    /// Append an event and return its sequence number. Idempotent on the
+    /// [`event_dedup_key`] of the event. An append of an event whose key is
+    /// already there inserts no duplicate, and returns the seq that is already
+    /// there. The `seq` field on the input is ignored, because the store
+    /// assigns it.
     async fn append_event(&self, event: &LedgerEvent) -> Result<u64, StoreError>;
 
-    /// Return events with sequence numbers greater than `after_seq`, up to `limit`.
+    /// Return events with sequence numbers greater than `after_seq`, up to
+    /// `limit`.
     async fn get_events_since(
         &self,
         after_seq: u64,

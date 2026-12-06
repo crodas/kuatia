@@ -1,9 +1,9 @@
 # Runnable programs
 
 The programs in `crates/kuatia/examples/` need no setup. `quickstart` runs on
-the in-memory store, so it needs no feature and no database; the rest open a
-real SQLite database in memory through `Ledger::connect`, which the `sqlite`
-feature re-exports:
+the in-memory store, so it needs no feature and no database. The other programs
+open a real SQLite database in memory through `Ledger::connect`, which the
+`sqlite` feature re-exports:
 
 ```sh
 cargo run -p kuatia --example quickstart
@@ -15,13 +15,14 @@ cargo run -p kuatia --features sqlite --example inflight_hold
 cargo run -p kuatia --features sqlite --example escrow
 ```
 
-They are included below from source, so what the book shows is the code `cargo
-test` compiles.
+The book includes them below from source, so it shows the code that `cargo test`
+compiles.
 
 ## Quickstart
 
-Register an asset, open two accounts, fund one and pay the other. This is the
-same source as the quick example in the top-level README, held there by a test.
+Register an asset, open two accounts, fund one account and pay the other. This
+is the same source as the quick example in the top-level README, and a test
+holds it in place there.
 
 ```rust
 {{#include ../../crates/kuatia/examples/quickstart.rs}}
@@ -35,8 +36,8 @@ same source as the quick example in the top-level README, held there by a test.
 
 ## Fund and trade
 
-A deposit into two accounts, then a cross-asset trade settled as one transfer:
-each asset conserves independently, so a swap needs no special verb.
+A deposit into two accounts, then a cross-asset trade that settles as one
+transfer. Each asset conserves on its own, so a swap needs no special verb.
 
 ```rust
 {{#include ../../crates/kuatia/examples/fund_and_trade.rs}}
@@ -50,9 +51,9 @@ each asset conserves independently, so a swap needs no special verb.
 
 ## Overdraft
 
-A shortfall becomes a negative posting on an account that permits it, and
-`InsufficientFunds` on an account that does not. Walked through in
-[overdraft](overdraft.md).
+A shortfall becomes a negative posting on an account that permits one. On an
+account that does not permit one it becomes `InsufficientFunds`. The
+[overdraft](overdraft.md) chapter describes both.
 
 ```rust
 {{#include ../../crates/kuatia/examples/overdraft.rs}}
@@ -69,7 +70,7 @@ Authorize, confirm and void through a per-destination holding subaccount; see
 
 ## Escrow
 
-Explained in [Pending states](../pending-states.md).
+The [Pending states](../pending-states.md) chapter explains this one.
 
 ```rust
 {{#include ../../crates/kuatia/examples/escrow.rs}}

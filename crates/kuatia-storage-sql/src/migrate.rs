@@ -1,5 +1,5 @@
 //! Schema migrations. Idempotent: a `_migrations` ledger records what has been
-//! applied, so re-running is a no-op.
+//! applied, so a second run is a no-op.
 
 use kuatia_storage::error::StoreError;
 
@@ -34,15 +34,16 @@ impl Migration {
 
 impl SqlStore {
     /// Run database migrations. Idempotent: a `_migrations` ledger records what
-    /// has been applied, so re-running is a no-op. Identifier and payload
-    /// columns are text, keeping a row legible for auditing: content-addressed
-    /// ids as hex `TEXT`, JSON payloads as their `TEXT` serialization. Amounts
-    /// are stored natively instead, so their DDL differs by backend (ADR-0024).
+    /// has been applied, so a second run is a no-op. Identifier and payload
+    /// columns are text, which keeps a row legible for an audit:
+    /// content-addressed ids as hex `TEXT`, JSON payloads as their `TEXT`
+    /// serialization. Amounts are stored natively instead, so their DDL differs
+    /// by backend (ADR-0024).
     ///
-    /// On SQLite this first checks that the money functions are installed,
-    /// since [`install_drivers`](crate::install_drivers) has to run before the
-    /// pool connects and a pool built without it would otherwise fail with a
-    /// bare "no such function" partway through a migration.
+    /// On SQLite this first checks that the money functions are installed.
+    /// [`install_drivers`](crate::install_drivers) has to run before the pool
+    /// connects. A pool built without it would otherwise fail with a bare "no
+    /// such function" partway through a migration.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         if self.dialect == Dialect::Sqlite {
             sqlx::query("SELECT kuatia_i128_to_text(kuatia_i128_from_text('1'))")

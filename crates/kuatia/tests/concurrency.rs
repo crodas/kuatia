@@ -1,15 +1,15 @@
 //! Concurrency tests for the atomic commit path over `InMemoryStore`.
 //!
 //! A commit resolves and validates read-only, then hands the effects to the
-//! store's atomic `commit_envelope`, which applies them (and re-checks
-//! double-spend, freeze/close, and the floor) under one set of locks. The races
-//! worth testing are therefore between concurrent commits that share one
+//! atomic `commit_envelope` of the store. That applies them under one set of
+//! locks, and it re-checks double-spend, freeze/close and the floor. So the
+//! races worth a test are the ones between concurrent commits that share one
 //! `Arc<Ledger>` and contend on the same postings or account. The generated
-//! conformance suite only drives the store sequentially, so none of this is
-//! covered there.
+//! conformance suite drives the store sequentially alone, so it covers none of
+//! this.
 //!
-//! These tests run on a multi-thread runtime and use `tokio::spawn` so the
-//! commits genuinely interleave rather than run to completion one at a time.
+//! These tests run on a multi-thread runtime and use `tokio::spawn`, so the
+//! commits genuinely interleave and do not run to completion one at a time.
 
 #![allow(missing_docs)]
 
@@ -21,8 +21,8 @@ use kuatia::mem_store::InMemoryStore;
 use kuatia_core::*;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
-/// tests register these same ids, so building the row here is equivalent to
-/// reading it back from the registry.
+/// tests register these same ids. So a row built here is equivalent to one read
+/// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
     Amount: From<(V, Arc<Asset>)>,
@@ -61,7 +61,8 @@ async fn register_assets(ledger: &Arc<Ledger>) {
         .unwrap();
 }
 
-/// A ledger with overdraft-forbidding accounts `1..=n` plus an external account.
+/// A ledger with accounts `1..=n` that forbid overdraft, plus an external
+/// account.
 async fn ledger_with_accounts(n: i64) -> Arc<Ledger> {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
     for id in 1..=n {
@@ -92,12 +93,11 @@ async fn deposit(ledger: &Arc<Ledger>, to: AccountId, amount: i64) {
 // 1. Double-spend prevention (the headline invariant)
 // ---------------------------------------------------------------------------
 
-/// Many transfers concurrently try to spend the *same* funded posting to
-/// different recipients. Exactly one may win: inside the atomic commit the
-/// winner deletes the single live posting, and every other commit finds it gone
-/// and is rejected with `DoubleSpend`.
-/// The ledger stays conserved: the payer ends at zero and exactly one recipient
-/// receives the full amount.
+/// Many transfers try to spend the *same* funded posting at once, to different
+/// recipients. Exactly one can win. Inside the atomic commit the winner deletes
+/// the single live posting, and every other commit finds it gone and is
+/// rejected with `DoubleSpend`. The ledger stays conserved: the payer ends at
+/// zero and exactly one recipient receives the full amount.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_double_spend_has_one_winner() {
     const RECIPIENTS: i64 = 8;
@@ -158,9 +158,9 @@ async fn concurrent_double_spend_has_one_winner() {
 // 2. Idempotency
 // ---------------------------------------------------------------------------
 
-/// Re-committing an already-committed envelope returns the same receipt and does
-/// not move value a second time. This is the sequential idempotency contract
-/// that `commit_envelope` guarantees via its content-addressed short-circuit.
+/// A second commit of an already-committed envelope returns the same receipt
+/// and moves no value again. This is the sequential idempotency contract that
+/// `commit_envelope` guarantees, through its content-addressed short-circuit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recommit_same_envelope_is_idempotent() {
     let ledger = ledger_with_accounts(2).await;
@@ -194,11 +194,11 @@ async fn recommit_same_envelope_is_idempotent() {
     );
 }
 
-/// The same envelope committed concurrently from many tasks. Because the
-/// content-addressed id is the idempotency key, value moves exactly once no
-/// matter how the commits interleave: one task applies the transfer and the rest
-/// observe the stored record and return its receipt. Every successful receipt is
-/// identical, and the balances move once.
+/// The same envelope committed at once from many tasks. The content-addressed
+/// id is the idempotency key, so value moves exactly once whatever order the
+/// commits interleave in. One task applies the transfer, and the rest see the
+/// stored record and return its receipt. Every successful receipt is identical,
+/// and the balances move once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_identical_commits_move_value_once() {
     const TASKS: usize = 8;
@@ -266,14 +266,16 @@ async fn concurrent_identical_commits_move_value_once() {
 // 3. Freeze vs. commit race
 // ---------------------------------------------------------------------------
 
-/// Freezing an account concurrently with a payment out of it must leave a
-/// consistent state. The freeze is an atomic transition and the payment is an
-/// atomic commit that re-checks the account's frozen flag inside its
-/// transaction, so the two serialize one way or the other: either the payment
-/// commits first and the freeze lands on top, or the freeze commits first and
-/// the payment's in-transaction freeze check rejects the now-frozen account.
-/// There is no middle ground where value moves out of a frozen account. Value is
-/// always conserved and the payment is all-or-nothing.
+/// A freeze of an account at the same time as a payment out of it must leave a
+/// consistent state. The freeze is an atomic transition. The payment is an
+/// atomic commit that re-checks the frozen flag of the account inside its own
+/// transaction.
+///
+/// So the two serialize one way or the other. Either the payment commits first
+/// and the freeze lands on top, or the freeze commits first. The in-transaction
+/// freeze check of the payment then rejects the account. There is no middle
+/// ground where value moves out of a frozen account. Value is always conserved,
+/// and the payment is all-or-nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn freeze_during_commit_stays_consistent() {
     // Race is timing-dependent; run several fresh rounds to sample interleavings.
@@ -340,10 +342,10 @@ async fn freeze_during_commit_stays_consistent() {
 // 4. Disjoint transfers all commit and conserve
 // ---------------------------------------------------------------------------
 
-/// Concurrent transfers over non-overlapping accounts never contend, so all of
-/// them commit and total value is conserved. This is the throughput counterpart
-/// to the double-spend test: parallelism is only constrained where postings are
-/// actually shared.
+/// Concurrent transfers over accounts that do not overlap never contend, so all
+/// of them commit and total value is conserved. This is the throughput
+/// counterpart to the double-spend test. Only a shared posting constrains the
+/// parallelism.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disjoint_transfers_all_commit_and_conserve() {
     const PAIRS: i64 = 8;
@@ -386,10 +388,11 @@ async fn disjoint_transfers_all_commit_and_conserve() {
 // 5. Concurrent overdraft conserves value
 // ---------------------------------------------------------------------------
 
-/// An overdraft account (no `DEBIT_MUST_NOT_EXCEED_CREDIT` flag) can be spent
-/// past its balance concurrently; every shortfall becomes a real negative
-/// posting, never minted value. This asserts the invariant that always holds:
-/// per-asset conservation, even under concurrent overdraft.
+/// An overdraft account, which carries no `DEBIT_MUST_NOT_EXCEED_CREDIT` flag,
+/// can be spent past its balance by several tasks at once. Every shortfall
+/// becomes a real negative posting, and never minted value. This asserts the
+/// invariant that always holds: per-asset conservation, under a concurrent
+/// overdraft too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_overdraft_conserves_value() {
     const PAYEES: i64 = 8;

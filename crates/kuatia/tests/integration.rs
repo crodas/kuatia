@@ -10,8 +10,8 @@ use kuatia_core::*;
 use std::collections::BTreeMap;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
-/// tests register these same ids, so building the row here is equivalent to
-/// reading it back from the registry.
+/// tests register these same ids. So a row built here is equivalent to one read
+/// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
     Amount: From<(V, Arc<Asset>)>,
@@ -893,8 +893,9 @@ async fn close_account_with_balance_rejected() {
     );
 }
 
-/// Paying the whole balance leaves no change posting, so the account holds
-/// nothing live and closing it is allowed: spent postings do not block close.
+/// A payment of the whole balance leaves no change posting. So the account
+/// holds nothing live and a close is allowed, because a spent posting does not
+/// block one.
 #[tokio::test]
 async fn close_succeeds_once_postings_are_spent() {
     let ledger = setup_ledger().await;
@@ -1149,7 +1150,7 @@ async fn overdraft_creates_negative_posting() {
             .unwrap();
     }
 
-    // Fund account 10 with 50, then pay 100 — overdraft covers the 50 shortfall.
+    // Fund account 10 with 50, then pay 100: overdraft covers the 50 shortfall.
     deposit(&ledger, account(10), usd(), 50, external()).await;
     pay(&ledger, account(10), account(2), usd(), 100).await;
 
@@ -1446,9 +1447,9 @@ async fn an_unregistered_asset_is_not_found() {
     assert!(matches!(err, LedgerError::AssetNotFound(id) if id == usd()));
 }
 
-/// A second registration is refused rather than merged, because a row is
-/// immutable: changing the precision would reinterpret every amount already
-/// recorded against the asset.
+/// A second registration is refused and not merged, because a row is immutable.
+/// A new precision would reinterpret every amount already recorded against the
+/// asset.
 #[tokio::test]
 async fn registering_a_known_asset_is_refused() {
     let ledger = bare_ledger();
@@ -1497,8 +1498,8 @@ async fn a_balance_carries_the_asset_it_was_read_for() {
     );
 }
 
-/// The bug the type exists to stop: two balances from one ledger, in different
-/// assets, refusing to be added instead of producing a number denominated in
+/// The bug the type exists to stop. Two balances from one ledger, in different
+/// assets, refuse an addition. They do not give back a number denominated in
 /// nothing.
 #[tokio::test]
 async fn two_assets_from_one_ledger_do_not_add() {
@@ -1518,8 +1519,8 @@ async fn two_assets_from_one_ledger_do_not_add() {
     assert_eq!(dollars.checked_add(&dollars).unwrap().minor_units(), 200);
 }
 
-/// A shortfall names the asset that fell short, so a caller reporting it does
-/// not have to guess which one the two values are in.
+/// A shortfall names the asset that fell short. So a caller that reports it
+/// does not have to guess which asset the two values are in.
 #[tokio::test]
 async fn insufficient_funds_names_the_asset() {
     let ledger = setup_ledger().await;
@@ -1566,9 +1567,9 @@ async fn committing_an_unregistered_asset_is_refused() {
     assert!(ledger.history(&account(1)).await.unwrap().is_empty());
 }
 
-/// Every way of naming an asset reaches the same read: the shared handle, the
-/// registry row, and the bare id. A spelling the docs show and nothing compiles
-/// is how two defects on this branch hid, so they are pinned here.
+/// Every way to name an asset reaches the same read: the shared handle, the
+/// registry row and the bare id. Two defects on this branch hid in a form the
+/// docs show and nothing compiles, so each form is pinned here.
 #[tokio::test]
 async fn an_asset_can_be_named_by_handle_row_or_id() {
     let ledger = setup_ledger().await;
@@ -1596,8 +1597,8 @@ async fn an_asset_can_be_named_by_handle_row_or_id() {
     assert_eq!(book.policy.allowed_assets, vec![usd(), usd(), usd()]);
 }
 
-/// Naming an asset by code registers it on first sight and returns the same
-/// handle afterwards, so setup code calls it unconditionally.
+/// A call by code registers the asset on first sight and returns the same
+/// handle after that, so setup code calls it unconditionally.
 #[tokio::test]
 async fn naming_an_asset_by_code_registers_it_once() {
     let ledger = bare_ledger();
@@ -1624,9 +1625,9 @@ async fn naming_an_asset_by_code_registers_it_once() {
     );
 }
 
-/// A code already registered at another precision is refused. Returning the
-/// stored row would format every later amount at a scale the caller did not ask
-/// for, and the row cannot be rewritten.
+/// A code already registered at another precision is refused. A return of the
+/// stored row would format every later amount at the wrong scale, and nothing
+/// can rewrite the row.
 #[tokio::test]
 async fn redefining_an_asset_is_refused() {
     let ledger = bare_ledger();
@@ -1666,9 +1667,10 @@ async fn minted_asset_ids_are_positive() {
 /// Conservation nets to zero in each asset, read one account at a time.
 ///
 /// Value inside the ledger is mirrored by the offset postings that brought it
-/// in, so the accounts in play net to zero. Summed from per-account reads
-/// because that is the only balance read there is (ADR-0031), which also means
-/// a missing account makes the total non-zero rather than quietly shrinking it.
+/// in, so the accounts in play net to zero. The total is summed from
+/// per-account reads, because that is the only balance read there is
+/// (ADR-0031). So an account left out makes the total non-zero, and does not
+/// quietly shrink it.
 #[tokio::test]
 async fn conservation_nets_to_zero_across_the_accounts_in_play() {
     let ledger = setup_ledger().await;
@@ -1698,8 +1700,8 @@ async fn conservation_nets_to_zero_across_the_accounts_in_play() {
     );
 }
 
-/// What one account holds, across every registered asset, skipping the assets
-/// it has no live posting of.
+/// What one account holds, across every registered asset. It leaves out an
+/// asset the account has no live posting of.
 #[tokio::test]
 async fn holdings_lists_every_asset_an_account_holds() {
     let ledger = setup_ledger().await;

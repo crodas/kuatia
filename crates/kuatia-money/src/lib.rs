@@ -4,18 +4,18 @@
 //! whose width is an internal detail: the public API never names the backing
 //! type, and no serialized form reveals it. The backing is chosen once at
 //! compile time through the [`Backing`] alias, which defaults to `i64` and
-//! switches to `i128` under the `i128` cargo feature. Adding a new width is a
-//! single [`CentBacking`] impl plus one line on [`Backing`]; nothing downstream
+//! switches to `i128` under the `i128` cargo feature. A new width is a single
+//! [`CentBacking`] impl plus one line on [`Backing`]; nothing downstream
 //! changes.
 //!
-//! All arithmetic is checked: addition, subtraction and negation return
-//! [`OverflowError`] rather than wrapping, so the ledger's conservation sum can
+//! All arithmetic is checked. Addition, subtraction and negation return
+//! [`OverflowError`] and never wrap, so the conservation sum of the ledger can
 //! never silently round or overflow.
 //!
-//! A `Cent` has two fixed 16-byte forms, both independent of the backing and
-//! deliberately different from each other:
+//! A `Cent` has two fixed 16-byte forms. Both are independent of the backing,
+//! and they are deliberately different from each other.
 //! [`to_canonical_bytes`](Cent::to_canonical_bytes) is the content-addressed
-//! hash preimage, and [`to_storage_bytes`](Cent::to_storage_bytes) is what a
+//! hash preimage. [`to_storage_bytes`](Cent::to_storage_bytes) is what a
 //! database stores, ordered so a byte-wise comparison matches the numeric one.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -46,9 +46,9 @@ pub type Backing = i128;
 /// The contract an integer must satisfy to back a [`Cent`]. Implemented for
 /// `i64` and `i128`; implement it for another integer to add a new money width.
 ///
-/// It carries only the width-dependent primitives [`Cent`] needs (canonical
-/// 16-byte widening, decimal scaling, parsing, and absolute division). Plain
-/// checked add/sub/neg are used directly on the concrete backing.
+/// It carries only the width-dependent primitives [`Cent`] needs: the canonical
+/// 16-byte widen, the decimal scale, the parse, and the absolute division.
+/// Plain checked add/sub/neg are used directly on the concrete backing.
 pub trait CentBacking: Copy + Ord + Default + fmt::Display {
     /// The additive identity (zero) for this backing.
     const ZERO: Self;
@@ -65,8 +65,8 @@ pub trait CentBacking: Copy + Ord + Default + fmt::Display {
     /// Narrow from `i128`, or `None` if the value does not fit this backing.
     fn try_from_i128(v: i128) -> Option<Self>;
 
-    /// Divide the absolute value of `self` by the absolute value of `d`,
-    /// returning `(quotient, remainder)` as unsigned `u128`. Returns `(0, 0)`
+    /// Divide the absolute value of `self` by the absolute value of `d`, and
+    /// give back `(quotient, remainder)` as unsigned `u128`. Returns `(0, 0)`
     /// when `d` is zero. Used to split a value into whole and fractional parts
     /// for display.
     fn div_rem_abs(self, d: Self) -> (u128, u128);
@@ -134,16 +134,16 @@ impl CentBacking for i128 {
 // Storage encoding
 // ---------------------------------------------------------------------------
 
-/// Encode a raw `i128` in the order-preserving 16-byte storage form:
+/// Encode a raw `i128` in the order-preserving 16-byte storage form. It is
 /// two's-complement big-endian with the sign bit flipped, so a byte-wise
-/// (`memcmp`) comparison of two encodings matches the numeric ordering of the
+/// (`memcmp`) comparison of two encodings matches the numeric order of the
 /// values.
 ///
-/// The width is fixed at 128 bits regardless of the active [`Backing`], so a
-/// stored amount does not change shape when the `i128` feature is toggled, and
-/// a backend that folds these encodings (the SQLite `kuatia_i128_sum`
-/// aggregate) can do so at full width. Distinct from the canonical hash
-/// encoding: see [`Cent::to_storage_bytes`].
+/// The width is fixed at 128 bits whatever the active [`Backing`] is. So a
+/// stored amount does not change shape when the `i128` feature is toggled. A
+/// backend that folds these encodings (the SQLite `kuatia_i128_sum` aggregate)
+/// can also do so at full width. Distinct from the canonical hash encoding: see
+/// [`Cent::to_storage_bytes`].
 pub fn encode_storage_i128(value: i128) -> [u8; 16] {
     let mut bytes = value.to_be_bytes();
     bytes[0] ^= 0x80;
@@ -164,9 +164,9 @@ pub fn decode_storage_i128(bytes: &[u8; 16]) -> i128 {
 
 /// A monetary amount in the smallest unit of one asset (cents, satoshis, …).
 ///
-/// The backing integer is private and its width is hidden: read a `Cent` with
-/// [`Display`](fmt::Display)/[`to_string`](ToString::to_string) or parse one
-/// with [`FromStr`], compare with [`Ord`], and do arithmetic only through the
+/// The backing integer is private and its width is hidden. Read a `Cent` with
+/// [`Display`](fmt::Display)/[`to_string`](ToString::to_string), or parse one
+/// with [`FromStr`]. Compare with [`Ord`], and do arithmetic only through the
 /// checked methods. Serde round-trips it as a string, so no serialized form
 /// reveals the width.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -216,22 +216,23 @@ impl Cent {
         self.0 == 0
     }
 
-    /// Checked addition, returning [`OverflowError`] on overflow.
+    /// Checked addition, which returns [`OverflowError`] on overflow.
     pub fn checked_add(self, rhs: Self) -> Result<Self, OverflowError> {
         self.0.checked_add(rhs.0).map(Cent).ok_or(OverflowError)
     }
 
-    /// Checked subtraction, returning [`OverflowError`] on underflow.
+    /// Checked subtraction, which returns [`OverflowError`] on underflow.
     pub fn checked_sub(self, rhs: Self) -> Result<Self, OverflowError> {
         self.0.checked_sub(rhs.0).map(Cent).ok_or(OverflowError)
     }
 
-    /// Checked negation, returning [`OverflowError`] at the backing's minimum.
+    /// Checked negation, which returns [`OverflowError`] at the minimum of the
+    /// backing.
     pub fn checked_neg(self) -> Result<Self, OverflowError> {
         self.0.checked_neg().map(Cent).ok_or(OverflowError)
     }
 
-    /// Sum an iterator of `Cent` values with overflow checking.
+    /// Sum an iterator of `Cent` values, with a check for overflow.
     pub fn checked_sum(iter: impl IntoIterator<Item = Self>) -> Result<Self, OverflowError> {
         let mut sum = Cent::ZERO;
         for x in iter {
@@ -241,20 +242,20 @@ impl Cent {
     }
 
     /// The value as a plain integer in minor units. The widest backing is 128
-    /// bits, so this is lossless whichever one is compiled in, and it is how a
-    /// caller that may not name [`Cent`] still reads the number.
+    /// bits, so this is lossless whichever one is compiled in. It is also how a
+    /// caller that cannot name [`Cent`] still reads the number.
     pub fn minor_units(self) -> i128 {
         self.0.to_i128()
     }
 
-    /// The canonical 16-byte big-endian encoding (sign-extended), used for
-    /// content-addressed hashing. The width is fixed regardless of the backing,
-    /// so the same amount hashes identically under any backing.
+    /// The canonical 16-byte big-endian encoding (sign-extended), used for the
+    /// content address. The width is fixed whatever the backing is, so the same
+    /// amount hashes identically under any backing.
     pub fn to_canonical_bytes(self) -> [u8; 16] {
         self.0.to_i128().to_be_bytes()
     }
 
-    /// Decode a [`Cent`] from its canonical 16-byte encoding, returning
+    /// Decode a [`Cent`] from its canonical 16-byte encoding. Returns
     /// [`OverflowError`] if the value does not fit the active backing.
     pub fn from_canonical_bytes(bytes: &[u8; 16]) -> Result<Self, OverflowError> {
         Backing::try_from_i128(i128::from_be_bytes(*bytes))
@@ -262,9 +263,9 @@ impl Cent {
             .ok_or(OverflowError)
     }
 
-    /// The 16-byte order-preserving storage encoding: two's-complement
+    /// The 16-byte order-preserving storage encoding. It is two's-complement
     /// big-endian with the sign bit flipped, so a byte-wise (`memcmp`)
-    /// comparison of two encodings matches the numeric ordering of the amounts.
+    /// comparison of two encodings matches the numeric order of the amounts.
     /// SQLite compares `BLOB`s that way, which is what lets a stored amount be
     /// ordered and range-filtered.
     ///
@@ -277,10 +278,10 @@ impl Cent {
         encode_storage_i128(self.0.to_i128())
     }
 
-    /// Decode a [`Cent`] from its 16-byte storage encoding, returning
-    /// [`OverflowError`] if the value does not fit the active backing. A
-    /// database written under the `i128` backing therefore fails loudly when
-    /// read under the default `i64` one instead of truncating.
+    /// Decode a [`Cent`] from its 16-byte storage encoding. Returns
+    /// [`OverflowError`] if the value does not fit the active backing. So a
+    /// database written under the `i128` backing fails loudly when it is read
+    /// under the default `i64` one, and it truncates nothing.
     pub fn from_storage_bytes(bytes: &[u8; 16]) -> Result<Self, OverflowError> {
         Backing::try_from_i128(decode_storage_i128(bytes))
             .map(Cent)
@@ -319,8 +320,8 @@ impl From<i8> for Cent {
 }
 
 /// Fallible because the default `i64` backing holds only part of the `i128`
-/// range, and a value that does not fit is a different amount rather than a
-/// roundable one.
+/// range. A value that does not fit is a different amount, and not one to
+/// round.
 impl TryFrom<i128> for Cent {
     type Error = OverflowError;
 
@@ -372,7 +373,7 @@ impl<'de> Deserialize<'de> for Cent {
 // Scale: human-friendly parser/formatter (not stored)
 // ---------------------------------------------------------------------------
 
-/// A fixed number of decimal places, for converting between a decimal string a
+/// A fixed number of decimal places. It converts between a decimal string a
 /// person would write and the [`Cent`] the ledger stores. Never persisted:
 /// scale is a presentation concern and lives neither on the value nor on the
 /// asset (ADR-0009).
@@ -380,7 +381,7 @@ pub struct Scale {
     decimals: u8,
 }
 
-/// Error returned when parsing an amount string fails.
+/// Error returned when a parse of an amount string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseDecimalError {
     /// The input string is not a valid number.

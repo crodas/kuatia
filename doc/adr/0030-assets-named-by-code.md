@@ -10,21 +10,31 @@
 
 ## Context and Problem Statement
 
-ADR-0028 gave assets caller-supplied ids, reasoning that an asset is named like an account rather than minted. In practice a caller names an asset by its code and has no opinion about its id, so registering one took two steps and an invented number:
+ADR-0028 gave an asset an id that the caller supplied. Its reason was that
+something names an asset the way it names an account, and does not mint it.
+
+In practice a caller names an asset by its code and holds no opinion about its
+id. So a registration took two steps and a number the caller invented:
 
 ```rust
 ledger.create_asset(Asset::new(AssetId::new(2), "EUR", "€", 2)).await?;
 let eur = ledger.asset(&AssetId::new(2)).await?;
 ```
 
-The `2` is the caller keeping a registry of its own alongside the ledger's, which is the thing the registry exists to stop. Every test, example and seed in the tree carried such a table, and nothing but convention kept two of them from disagreeing.
+That `2` is the caller's own registry, beside the ledger's. The ledger's
+registry exists to stop exactly that. Every test, every example and every seed
+in the tree carried such a table, and only convention kept two of them in
+agreement.
 
 ## Decision Drivers
 
 * A caller names money by its code, not by a number.
-* An id must stay stable, because postings, the amount columns and the content address all store it.
-* Precision is the dangerous field: an asset returned at the wrong scale mis-states every amount read through it.
-* Setup code runs repeatedly (tests, seeds, a service starting against an existing database), so registration wants to be idempotent.
+* An id must stay stable. The postings, the amount columns and the content
+  address all store it.
+* Precision is the dangerous field. An asset that comes back at the wrong scale
+  mis-states every amount a caller reads through it.
+* Setup code runs again and again. A test runs it, a seed runs it, and a service
+  runs it against a database that exists. So a registration must be idempotent.
 
 ## Considered Options
 
@@ -32,66 +42,102 @@ The `2` is the caller keeping a registry of its own alongside the ledger's, whic
 
 **Pros:**
 
-* Good, because it is the smallest change and the caller keeps its id space.
+* Good, because it is the smallest change, and the caller keeps its own id
+  space.
 
 **Cons:**
 
-* Bad, because the caller still holds a table mapping codes to numbers, which is what went wrong.
+* Bad, because the caller still holds a table from a code to a number, and that
+  table is what went wrong.
 
 #### Derive the id from the code
 
-An `AssetId` is a hash of the code, so one code is one id in every database.
+An `AssetId` is a hash of the code, so one code gives one id in every database.
 
 **Pros:**
 
-* Good, because two ledgers registering `EUR` agree without coordination, which helps if they are ever compared.
+* Good, because two ledgers that register `EUR` agree with no coordination. That
+  helps if anything ever compares them.
 
 **Cons:**
 
-* Bad, because a 32-bit hash collides, and a collision silently merges two assets into one balance.
-* Bad, because a code could then never be re-spelled.
+* Bad, because a 32-bit hash collides, and a collision merges two assets into
+  one balance without a word.
+* Bad, because nothing could then ever re-spell a code.
 
 #### Name by code, mint the id (chosen)
 
 **Pros:**
 
-* Good, because the caller states what it knows (code, symbol, precision) and nothing it does not.
-* Good, because it matches how accounts and books already get their ids, in Rust through `AutoId`, never from the database.
-* Good, because one call both registers and returns the handle, so setup code is idempotent.
+* Good, because the caller states what it knows, which is the code, the symbol
+  and the precision, and states nothing else.
+* Good, because it matches how an account and a book already get an id, in Rust
+  through `AutoId` and never from the database.
+* Good, because one call registers the asset and returns the handle. So setup
+  code is idempotent.
 
 **Cons:**
 
-* Bad, because the same code has different ids in two databases, so an id is not portable between them.
-* Bad, because it needs a unique index on the code, and a migration to add it.
+* Bad, because one code has two different ids in two databases. So an id does
+  not move between them.
+* Bad, because it needs a unique index on the code, and a migration that adds
+  that index.
 
 ## Decision Outcome
 
 Chosen option: **name by code, mint the id**.
 
-1. **`Ledger::asset(code, symbol, decimals)` is get-or-create** and returns `Arc<Asset>`. The by-id lookup keeps its behaviour as `asset_by_id`. `create_asset` stays for a caller that wants to choose the id.
+1. **`Ledger::asset(code, symbol, decimals)` is a get-or-create** and returns
+   `Arc<Asset>`. The lookup by id keeps its behaviour, as `asset_by_id`.
+   `create_asset` stays, for a caller that wants to choose the id.
 
-2. **A code registered with other metadata is `LedgerError::AssetRedefined`.** Returning the stored row would hand back a precision the caller did not ask for and mis-state every amount formatted through it; rewriting the row is not possible, since a registry row is immutable (ADR-0028). So neither side wins and the disagreement is reported, carrying both decimal counts.
+2. **A code that arrives with other metadata gives
+   `LedgerError::AssetRedefined`.** A return of the stored row would hand back a
+   precision the caller did not ask for. It would then mis-state every amount
+   formatted through it. A rewrite of the row is impossible, because a registry
+   row is immutable (ADR-0028). So neither side wins. The ledger reports the
+   disagreement, and the report carries both decimal counts.
 
-3. **The id comes from `AutoId`**, folded into the `u32` an `AssetId` carries, retried past the small chance that a truncated snowflake lands on an id already taken. A code's uniqueness is the index's job, so a concurrent registration of the same code is caught by re-reading it rather than by locking.
+3. **The id comes from `AutoId`**, folded into the `u32` that an `AssetId`
+   carries. A truncated snowflake has a small chance to land on an id that is
+   taken, and a retry covers that. The index owns the uniqueness of a code. So a
+   re-read catches a second concurrent registration of one code, and no lock
+   does.
 
-4. **`code` is unique** (migration `015_asset_code_unique`). Without it a get-or-create could register a second `EUR` under a different id and split every balance held in it.
+4. **`code` is unique**, through migration `015_asset_code_unique`. Without the
+   index, a get-or-create could register a second `EUR` under another id, and
+   split every balance held in it.
 
-5. **`AssetStore` gains `get_asset_by_code`**, returning an `Option` rather than `NotFound`, because the caller asking by code is deciding whether to register.
+5. **`AssetStore` gains `get_asset_by_code`**. It returns an `Option` rather
+   than a `NotFound`, because a caller that asks by code has yet to decide
+   whether to register.
 
 ### Positive Consequences
 
-* Registering an asset is one line and says only what the caller knows: `ledger.asset("EUR", "€", 2)`.
-* The id-to-code tables in the tests, the examples and the dashboard are gone; the dashboard reads the registry for the list it renders.
-* Setup code is idempotent, so a seed can run against a populated database without an ignore-already-exists dance.
+* A registration of an asset is one line, and it says only what the caller
+  knows: `ledger.asset("EUR", "€", 2)`.
+* The tables from an id to a code are gone from the tests, the examples and the
+  dashboard. The dashboard reads the registry for the list it renders.
+* Setup code is idempotent. So a seed can run against a database that already
+  holds rows, and it needs no step that ignores a row already there.
 
 ### Negative Consequences
 
-* An `AssetId` is no longer portable between databases, which it was when a caller chose it. Nothing in the ledger compares ids across databases, but a tool that did would have to map by code.
-* A code is now part of an asset's identity in practice, so re-spelling one means a new asset.
-* Migration 015 fails on an existing database that already holds two assets sharing a code. That is the condition the index exists to prevent, and it has to be resolved by hand.
+* An `AssetId` no longer moves between two databases, and it did when a caller
+  chose it. Nothing in the ledger compares an id across two databases. A tool
+  that does must map by code.
+* A code is now part of the identity of an asset in practice. So a code written
+  another way gives a new asset.
+* Migration 015 fails on a database that already holds two assets under one
+  code. That is the condition the index exists to prevent, and someone must
+  resolve it by hand.
 
 ## Links
 
-* Supersedes the caller-supplied-id clause of [ADR-0028](0028-amount-carries-its-asset.md); the rest of it, and all of [ADR-0029](0029-stored-amounts-and-a-closed-money-surface.md), stand.
-* Ids minted in Rust, never by the database: the `AutoId` rule in `CLAUDE.md`, as used by accounts and books.
-* Immutable registry rows: [ADR-0028](0028-amount-carries-its-asset.md), point 1.
+* Supersedes the clause of [ADR-0028](0028-amount-carries-its-asset.md) where
+  the caller supplies the id. The rest of that record stands, and so does all of
+  [ADR-0029](0029-stored-amounts-and-a-closed-money-surface.md).
+* Rust mints every id, and the database mints none. That is the `AutoId` rule in
+  `CLAUDE.md`, and an account and a book both follow it.
+* A registry row is immutable: [ADR-0028](0028-amount-carries-its-asset.md),
+  point 1.

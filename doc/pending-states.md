@@ -1,18 +1,32 @@
 # Pending states
 
-The ledger has one state: committed. Anything that looks pending, reserved, authorised or unsettled is value parked in an account you control, and its status is the balance of that account. To add a workflow state, add an account, not a flag.
+The ledger has one state: committed. Anything that looks pending, reserved,
+authorised or unsettled is value parked in an account that you control. Its
+status is the balance of that account. To add a workflow state, add an account
+and not a flag.
 
 ## Why there is nothing else to use
 
-Postings are immutable and a balance is a projection over them, so no row exists that a status could be written on. That is the whole of the constraint, and it is also the mechanism: because position is the only thing that can carry a state, every state change is a transfer, and every transfer is already conserved, content-addressed and in the log. A status modelled this way cannot drift from the money, because it *is* the money. A status column can.
+A posting is immutable and a balance is a projection over the postings, so no
+row exists that can hold a status. That is the whole of the constraint, and it
+is also the mechanism. Position is the only thing that can carry a state, so
+every state change is a transfer. Every transfer is already conserved,
+content-addressed and in the log.
 
-This is why there is no `Transfer::status` and no pending flag on an account. Asking for one is usually asking for an account.
+A status in this model cannot drift from the money, because it *is* the money. A
+status column can drift.
+
+This is the reason there is no `Transfer::status` and no pending flag on an
+account. A request for one is usually a request for an account.
 
 ## Escrow, end to end
 
-`crates/kuatia/examples/escrow.rs` is this page in runnable form. Run it with `cargo run -p kuatia --example escrow`.
+`crates/kuatia/examples/escrow.rs` is this page in runnable form. Run it with
+`cargo run -p kuatia --example escrow`.
 
-An agreement's money sits in its own escrow account, a subaccount of one top-level escrow account, so one agreement's funds can never be spent by another and each closes independently.
+The money of an agreement sits in its own escrow account, which is a subaccount
+of one top-level escrow account. So no agreement can spend the funds of another,
+and each one closes on its own.
 
 ```rust
 const ESCROW: i64 = 50;
@@ -22,7 +36,8 @@ fn escrow_for(agreement: i64) -> AccountId {
 }
 ```
 
-The account forbids overdraft, which is what makes releasing more than was deposited impossible rather than merely incorrect:
+The account forbids overdraft. A release of more than the deposit is then
+impossible, and not merely incorrect:
 
 ```rust
 ledger
@@ -30,7 +45,7 @@ ledger
     .await?;
 ```
 
-Entering escrow is an ordinary payment, final the moment it commits:
+Entry into escrow is an ordinary payment. It is final the moment it commits:
 
 ```rust
 ledger.commit(
@@ -41,7 +56,9 @@ ledger.commit(
 ).await?;
 ```
 
-Leaving it is the same transfer with a different destination. Release pays the seller, refund pays the buyer, and nothing distinguishes them to the ledger:
+Exit from escrow is the same transfer with a different destination. A release
+pays the seller and a refund pays the buyer, and the ledger cannot tell the two
+apart:
 
 ```rust
 // The balance read hands back an amount, so it pays straight out again.
@@ -63,11 +80,18 @@ stateDiagram-v2
     Refunded --> [*]: close the drained account
 ```
 
-Three properties come free, and are the reason to model it this way rather than with a status field:
+Three properties come free. They are the reason to model escrow this way rather
+than with a status field:
 
-- **The amount and the state are one read.** `balance(escrow_for(agreement), usd)` answers both "is this pending" and "how much", and cannot disagree with itself.
-- **Partial settlement needs no new concept.** Release part of the balance and the rest stays in escrow, still readable the same way.
-- **Finished is provable.** A drained escrow account holds no live postings, so `close` succeeds, and a closed account rejects further transfers. The agreement is finished rather than marked finished.
+- **The amount and the state are one read.**
+  `balance(escrow_for(agreement), usd)` answers both "is this pending" and "how
+  much", and it cannot disagree with itself.
+- **Partial settlement needs no new concept.** Release part of the balance, and
+  the rest stays in escrow. The same read still reports it.
+- **A reader can prove that the work is finished.** A drained escrow account
+  holds no live posting, so `close` succeeds. A closed account then rejects
+  every later transfer. The agreement is finished rather than marked as
+  finished.
 
 ## The same shape, elsewhere
 
@@ -80,14 +104,31 @@ Three properties come free, and are the reason to model it this way rather than 
 | Unapplied receipt | Suspense account | Matched to an invoice |
 | Accrued but unbilled revenue | Accrual account per period | Invoice issued |
 
-Classical accounting calls the general shape a control account with a subsidiary ledger; payments systems call it a sub-ledger or virtual accounts under a master account. Subaccounts exist to make it cheap: an account is a base id plus a subaccount, so a per-agreement or per-cycle account is addressable without minting unrelated top-level accounts (ADR-0012).
+Classical accounting calls the general shape a control account with a subsidiary
+ledger. A payments system calls it a sub-ledger, or virtual accounts under a
+master account. Subaccounts exist to make the shape cheap. An account is a base
+id plus a subaccount. So a caller can address a per-agreement or per-cycle
+account, and needs no unrelated top-level account (ADR-0012).
 
 ## Inflight holds are the implemented instance
 
-[Inflight holds](inflight.md) apply this to authorisation and capture, with the per-destination holding account created for you. `authorize` rewrites every destination of a trade to a holding subaccount, `confirm` sweeps a hold to its destination, and `void` returns it to the funders recorded in the authorize transfer's leg table. All three are ordinary commits. Reach for them when the shape is authorise then capture, and build your own account when it is not.
+[Inflight holds](inflight.md) apply this to authorisation and capture. The
+ledger creates the per-destination holding account for you. `authorize` rewrites
+every destination of a trade to a holding subaccount. `confirm` sweeps a hold to
+its destination. `void` returns the hold to the funders that the leg table of
+the authorize transfer records. All three are ordinary commits.
+
+Reach for them when the shape is authorise and then capture. Build your own
+account when the shape is something else.
 
 ## When the state holds no value
 
-Not every workflow state is money sitting somewhere. An authorisation you have accepted but not funded, a payment awaiting compliance review before any value moves, a quote: none of these park value, so none of them is an account. Those live outside the ledger, or as metadata on the transfer that eventually commits.
+Not every workflow state is money that sits somewhere. Take an authorisation
+that you accepted but did not fund, a payment that waits for a compliance review
+before any value moves, or a quote. None of these park value, so none of them is
+an account. They live outside the ledger, or as metadata on the transfer that
+commits in the end.
 
-The test is whether value has moved. If it has, the state is an account. If it has not, the ledger has nothing to record yet, and recording it anyway means inventing the status field this model does without.
+The test is whether value moved. If it moved, the state is an account. If it did
+not move, the ledger has nothing to record yet. A record anyway means the
+invention of the status field that this model does without.

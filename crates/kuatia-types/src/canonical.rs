@@ -1,16 +1,19 @@
-//! Canonical binary serialization — the content-addressing contract.
+//! Canonical binary serialization: the contract behind the content address.
 //!
 //! Everything that defines the hash preimage lives here in one place: the
 //! [`ToBytes`] trait, the [`CANONICAL_VERSION`] byte, the big-endian write
 //! helpers, and every `impl ToBytes`. [`TransferId`](crate::TransferId) and the
 //! account snapshot hashes are the double-SHA256 of these bytes, so a change to
-//! any impl below changes those ids. Keeping the trait, the version, and all the
-//! impls together makes the preimage auditable at a glance: what bytes are
-//! hashed, in what order, is visible without holding three windows open.
+//! any impl below changes those ids.
+//!
+//! The trait, the version and all the impls sit together, so one read audits
+//! the preimage. Which bytes are hashed, and in what order, is visible in one
+//! file.
 //!
 //! Encoding rules: integers are big-endian, variable-length sequences are
-//! prefixed with a `u32` length, and the top-level [`Envelope`](crate::Envelope)
-//! and [`Account`](crate::Account) preimages begin with [`CANONICAL_VERSION`].
+//! prefixed with a `u32` length, and the top-level
+//! [`Envelope`](crate::Envelope) and [`Account`](crate::Account) preimages
+//! begin with [`CANONICAL_VERSION`].
 
 use crate::internals;
 use crate::{
@@ -19,23 +22,22 @@ use crate::{
 };
 use kuatia_money::Cent;
 
-/// Deterministic binary serialization. Every domain type can produce its
-/// canonical byte representation.
+/// Deterministic binary serialization. Every domain type can produce its own
+/// canonical bytes.
 pub trait ToBytes {
-    /// Returns the canonical byte representation of this value.
+    /// Returns the canonical bytes of this value.
     fn to_bytes(&self) -> Vec<u8>;
 }
 
-/// Version byte prepended to canonical serializations for forward compatibility.
-/// Bumped to 2 when `Cent` moved to a fixed 16-byte canonical encoding (ADR-0011).
-/// Bumped to 3 when `AccountId` gained a `subaccount` leg folded into its
-/// canonical bytes (ADR-0012).
-/// Bumped to 4 when the vestigial `UserData` fields were removed from the
-/// `Envelope` and `Account` preimages.
+/// Version byte at the front of every canonical serialization, for forward
+/// compatibility. Bumped to 2 when `Cent` moved to a fixed 16-byte canonical
+/// encoding (ADR-0011). Bumped to 3 when `AccountId` gained a `subaccount` leg
+/// folded into its canonical bytes (ADR-0012). Bumped to 4 when the vestigial
+/// `UserData` fields were removed from the `Envelope` and `Account` preimages.
 /// Bumped to 5 when the `policy` field was removed from the `Account` preimage
-/// (ADR-0018): the single balance constraint now lives in `flags`.
-/// Bumped to 6 when the `Envelope` preimage gained `value_date` (ADR-0027), so
-/// two entries that differ only in the day they take effect are two transfers.
+/// (ADR-0018): the single balance constraint now lives in `flags`. Bumped to 6
+/// when the `Envelope` preimage gained `value_date` (ADR-0027), so two entries
+/// that differ only in the day they take effect are two transfers.
 pub const CANONICAL_VERSION: u8 = 6;
 
 /// Append a `u16` in big-endian to `buf`.

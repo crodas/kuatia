@@ -1,4 +1,4 @@
-//! Error types for the async ledger layer.
+//! The error types of the async ledger layer.
 //!
 //! [`LedgerError`] unifies errors from the pure core (validation, selection)
 //! and from storage, so callers get a single error type from every API.
@@ -15,17 +15,17 @@ use kuatia_storage::error::StoreError;
 
 /// Unified error type for the async ledger API.
 ///
-/// `Clone` so a multi-transfer workflow can box the error that triggered its
-/// unwind and still return the real variant to the caller (an
-/// [`OverdraftExceeded`] detected during commit stays an [`OverdraftExceeded`],
-/// not a stringified internal fault).
+/// `Clone`, so a multi-transfer workflow can box the error that triggered its
+/// unwind and still return the real variant to the caller. An
+/// [`OverdraftExceeded`] found at commit stays an [`OverdraftExceeded`], and
+/// does not become a stringified internal fault.
 ///
 /// [`OverdraftExceeded`]: ValidationError::OverdraftExceeded
 #[derive(Debug, Clone)]
 pub enum LedgerError {
     /// A transfer invariant was violated.
     Validation(ValidationError),
-    /// Storage operation failed.
+    /// A storage operation failed.
     Store(StoreError),
     /// Posting selection failed (e.g. insufficient funds).
     Selection(InsufficientFunds),
@@ -34,8 +34,8 @@ pub enum LedgerError {
     /// The posting cannot be reversed (e.g. already consumed).
     PostingNotReversible(PostingId),
     /// A consumed posting was no longer live at commit time: already spent,
-    /// missing, or taken by a concurrent commit. The atomic commit refused it
-    /// rather than double-spend. Carries the first offending posting.
+    /// absent, or taken by a concurrent commit. The atomic commit refused it,
+    /// and did not double-spend. Carries the first posting at fault.
     DoubleSpend(PostingId),
     /// The referenced account does not exist.
     AccountNotFound(AccountId),
@@ -45,13 +45,13 @@ pub enum LedgerError {
     AccountAlreadyClosed(AccountId),
     /// An account with this id already exists.
     AccountAlreadyExists(AccountId),
-    /// An account-version append did not land: the head was not at
-    /// `expected - 1` when the append was attempted (a concurrent transition
-    /// moved it). Carries the version this attempt targeted.
+    /// An account-version append did not land. The head was not at
+    /// `expected - 1` when the append ran, because a concurrent transition
+    /// moved it. Carries the version this call aimed at.
     AccountVersionConflict {
         /// Account whose version append was rejected.
         account: AccountId,
-        /// Version this attempt targeted (`current + 1` at read time).
+        /// Version this call aimed at (`current + 1` at read time).
         expected: u64,
     },
     /// An amount could not be built, or two assets were combined.
@@ -77,37 +77,38 @@ pub enum LedgerError {
     BookNotFound(BookId),
     /// A book with this id already exists.
     BookAlreadyExists(BookId),
-    /// The referenced inflight transaction does not exist (no authorize record).
+    /// The referenced inflight transaction does not exist (no authorize
+    /// record).
     InflightNotFound(TransferId),
     /// The referenced transfer is not an inflight authorize, or its metadata is
     /// malformed.
     NotInflightTransaction(TransferId),
-    /// The destination already has an open inflight hold; only one is allowed at
-    /// a time per account.
+    /// The destination already has an open inflight hold; only one is allowed
+    /// at a time per account.
     InflightAlreadyOpen(AccountId),
-    /// The inflight transaction has no leg matching this destination and asset.
+    /// The inflight transaction has no leg for this destination and asset.
     InflightLegNotFound {
-        /// The destination account with no matching leg.
+        /// The destination account that has no leg.
         destination: AccountId,
-        /// The asset with no matching leg.
+        /// The asset that has no leg.
         asset: AssetId,
     },
     /// An inflight movement must move between two distinct accounts.
     InflightSelfMovement(AccountId),
     /// Monetary arithmetic overflow.
     Overflow,
-    /// The loader under-fetched: a balance key `validate_and_plan` reads was not
-    /// loaded. Validation would read the missing key as zero and could approve an
-    /// overdraft, so this is failed loudly instead. A load/validate seam bug, not
-    /// a user error. Carries the missing key.
+    /// The loader under-fetched. A balance key `validate_and_plan` reads was
+    /// not loaded. Validation would read an absent key as zero and could
+    /// approve an overdraft, so this fails loudly instead. A bug at the load
+    /// and validate seam, and not a user error. Carries the key that is absent.
     UnderFetchedState {
         /// Account whose balance was not loaded.
         account: AccountId,
         /// Asset whose balance was not loaded.
         asset: AssetId,
     },
-    /// A transfer in a multi-transfer workflow failed and reversing an
-    /// earlier one failed too, so the ledger is left part-applied.
+    /// A transfer in a multi-transfer workflow failed, and so did the reversal
+    /// of an earlier one, so the ledger is left part-applied.
     CompensationFailed {
         /// The error that triggered compensation.
         original: Box<LedgerError>,

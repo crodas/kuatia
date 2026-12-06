@@ -9,28 +9,30 @@
 
 ## Context and Problem Statement
 
-The ledger's correctness rests on never losing or corrupting value and audit
-data. Earlier decisions evolved the storage piecemeal: value as immutable signed
-postings (ADR-0001), the reservation lifecycle (ADR-0006), and moving a posting's
-lifecycle state out of a mutable column into separate tables (ADR-0016).
-Accounts followed the same append-only shape, and the separate tables later
-gained full row copies for direct reads.
+The correctness of the ledger rests on one rule: the ledger must never lose or
+corrupt value and audit data. Earlier decisions built the storage piece by
+piece. ADR-0001 made value immutable signed postings. ADR-0006 added the
+reservation lifecycle. ADR-0016 took the lifecycle state of a posting out of a
+mutable column and put it in separate tables. Accounts took the same append-only
+shape, and the separate tables later gained full row copies for direct reads.
 
-This ADR states the principle those changes converged on, so the *why* is
-explicit rather than implied across three ADRs: how should the schema be shaped
-so that the correctness of the ledger does not depend on trusting every write
-path to touch mutable state correctly?
+This record states the principle that those changes came to. The *why* is then
+explicit, and not implied across three records. The question is this: what shape
+must the schema have? The correctness of the ledger must not depend on the trust
+that every write path touches mutable state correctly.
 
 ## Decision Drivers
 
-* **Correctness (primary).** The source of truth must not be corruptible or
-  loseable by a bug or a mistaken write. A mistake in a fast-access structure
-  should be recoverable, not a data-loss event.
-* **Least privilege / defense in depth.** The database itself should be able to
-  reject the dangerous operations, not just the application. This is only
-  possible if the write patterns map to a small, grantable set of operations.
+* **Correctness (primary).** A bug or a mistaken write must not corrupt or lose
+  the source of truth. A mistake in a fast-access structure must be recoverable,
+  and not a data-loss event.
+* **Least privilege / defense in depth.** The database itself must be able to
+  reject the dangerous operations, and not the application alone. This is
+  possible only if the write patterns map to a small, grantable set of
+  operations.
 * **Read performance.** The common "what is spendable / what is the current
-  account" reads should hit a small, dedicated structure, not scan history.
+  account" reads must hit a small, dedicated structure, and must not scan
+  history.
 
 ## Considered Options
 
@@ -46,10 +48,10 @@ place with `UPDATE`.
 **Cons:**
 
 * Bad, because the value and audit data lives in a table that is updated in
-  place, so a bug or a compromised credential can silently rewrite or lose
-  history. Correctness depends entirely on every write path being correct.
-* Bad, because the commit role must hold `UPDATE` on the value-bearing table,
-  which cannot then be withheld as a safety net.
+  place. So a bug or a compromised credential can silently rewrite or lose
+  history. Correctness depends entirely on the correctness of every write path.
+* Bad, because the commit role must hold `UPDATE` on the table that carries the
+  value. No one can then withhold that grant as a safety net.
 
 #### Option 2: One table plus a partial index on the mutable column
 
@@ -61,9 +63,9 @@ Keep the single mutable table but add a partial index over the "live" rows.
 
 **Cons:**
 
-* Bad, because the table is still mutated in place (same correctness and
-  privilege problems as Option 1); the hot and cold rows still share one
-  ever-growing, mutable table.
+* Bad, because the table is still mutated in place, with the same correctness
+  and privilege problems as Option 1. The hot and cold rows still share one
+  mutable table that grows forever.
 
 #### Option 3: Append-only value tables plus disposable hot indexes
 
@@ -72,26 +74,26 @@ Split every entity into two kinds of table:
 * An **append-only value / audit table** that is only ever inserted into and
   never updated or deleted. This is the immutable source of truth: `postings`
   (every posting ever created), `accounts` (every account version).
-* Zero or more **disposable hot tables** that index the current / live subset for
-  fast access, maintained only by `INSERT` and `DELETE` (never `UPDATE`), and
-  fully rebuildable from the value tables: `active_postings` and
-  `reserved_postings` (the spendable / in-flight set), `account_head` (each
-  account's current version).
+* Zero or more **disposable hot tables** that index the current / live subset
+  for fast access. `INSERT` and `DELETE` alone maintain them, never `UPDATE`,
+  and the value tables rebuild them in full. They are `active_postings` and
+  `reserved_postings` (the spendable / in-flight set), and `account_head` (the
+  current version of each account).
 
-Derived state (a posting's lifecycle, an account's current version) is read from
-hot-table membership, not from a mutable column. The hot tables carry full row
-copies of the live set, so reads hit them directly without joining back to the
-value tables.
+Derived state (the lifecycle of a posting, the current version of an account) is
+read from hot-table membership, and not from a mutable column. The hot tables
+carry full row copies of the live set. So a read hits them directly and joins
+nothing back to the value tables.
 
 **Pros:**
 
-* Good, because the source of truth is append-only and therefore cannot be
-  corrupted or lost by any write path. Correctness no longer depends on trusting
-  updates to be right.
-* Good, because a bug in a disposable hot table is recoverable: the hot tables
-  are derivable from the value tables and can be dropped and rebuilt.
-* Good, because the entire write path reduces to `INSERT` and `DELETE`, which the
-  database can enforce with grants: the ledger role gets `INSERT` on the value
+* Good, because the source of truth is append-only, so no write path can corrupt
+  or lose it. Correctness no longer depends on the trust that an update is
+  right.
+* Good, because a bug in a disposable hot table is recoverable. The value tables
+  derive the hot tables, so a caller can drop a hot table and rebuild it.
+* Good, because the whole write path reduces to `INSERT` and `DELETE`, and the
+  database enforces that with grants. The ledger role gets `INSERT` on the value
   tables, `INSERT` + `DELETE` on the hot tables, and `UPDATE` on nothing. The
   margin for error is enforced below the application.
 * Good, because the hot tables are small and directly readable, so the common
@@ -108,16 +110,16 @@ value tables.
 ## Decision Outcome
 
 Chosen option: **Option 3, append-only value tables plus disposable hot
-indexes.** Correctness is the deciding driver: making the source of truth
-append-only means no write can corrupt or lose it, and confining all mutation to
-`INSERT` and `DELETE` lets the database enforce that guarantee through grants
-rather than trusting the application. The performance and least-privilege
-benefits follow from the same shape.
+indexes.** Correctness decides it. An append-only source of truth means that no
+write can corrupt or lose it. All mutation stays in `INSERT` and `DELETE`, so
+the database enforces that guarantee through grants and trusts the application
+with nothing. The performance and least-privilege benefits follow from the same
+shape.
 
-The rule going forward: value and audit data lives only in append-only tables;
-anything mutable is a disposable hot table that indexes the current or live
-subset, is maintained by `INSERT` and `DELETE` only, and can be rebuilt from the
-value tables.
+The rule from here on: value and audit data lives only in append-only tables.
+Anything mutable is a disposable hot table that indexes the current or live
+subset. `INSERT` and `DELETE` alone maintain it, and the value tables rebuild
+it.
 
 ### Positive Consequences
 
@@ -132,18 +134,19 @@ value tables.
 ### Negative Consequences
 
 * Live rows are stored twice (value table + hot table).
-* The move primitives (reserve/release/consume) own keeping the hot tables
-  consistent with the value tables.
-* Reading a single entity's state is a membership probe, not one column.
+* The move primitives (reserve/release/consume) own the consistency of the hot
+  tables against the value tables.
+* A read of the state of one entity is a membership probe, and not one column.
 
 ## Links
 
-* Generalizes and refines
-  [ADR-0016](0016-immutable-postings-index-tables.md), and supersedes its
-  "id-only" hot-table detail: the hot tables now carry full row copies so reads
-  do not merge back to the value table.
-* Builds on [ADR-0001](0001-modified-utxo-signed-postings.md) (value as immutable
-  signed postings) and [ADR-0006](0006-reservation-protocol-posting-lifecycle.md)
-  (the reservation lifecycle the hot tables encode).
+* Generalizes and refines [ADR-0016](0016-immutable-postings-index-tables.md),
+  and supersedes its "id-only" hot-table detail. The hot tables now carry full
+  row copies, so a read does not merge back to the value table.
+* Builds on [ADR-0001](0001-modified-utxo-signed-postings.md) (value as
+  immutable signed postings) and
+  [ADR-0006](0006-reservation-protocol-posting-lifecycle.md) (the reservation
+  lifecycle the hot tables encode).
 * Covers `account_head` (the current-version hot table for accounts) and the
-  set-based reserve/release/consume primitives that move rows between hot tables.
+  set-based reserve/release/consume primitives that move rows between hot
+  tables.

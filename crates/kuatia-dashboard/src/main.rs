@@ -1,8 +1,9 @@
 //! Kuatia dashboard server.
 //!
-//! Connects to a ledger database, then serves two views of it: a server-rendered
-//! HTML dashboard (Tera templates, htmx live refresh) and a read-only JSON REST
-//! API under `/api` for anyone who wants to build a richer client.
+//! Connects to a ledger database, then serves two views of it. One is a
+//! server-rendered HTML dashboard (Tera templates, htmx live refresh). The
+//! other is a read-only JSON REST API under `/api`, for anyone who wants to
+//! build a richer client.
 //!
 //! ```sh
 //! cargo run -p kuatia-dashboard -- --seed          # in-memory demo
@@ -51,9 +52,9 @@ struct Cli {
     #[arg(long, env = "KUATIA_DASHBOARD_SEED", default_value_t = false)]
     seed: bool,
 
-    /// Seed keying the account-code obfuscation. Must be stable across a
-    /// deployment: changing it changes every rendered account code. Defaults to
-    /// the built-in `DEFAULT_ID_SEED`.
+    /// The seed that keys the account-code obfuscation. It must be stable
+    /// across a deployment, because a new seed changes every rendered account
+    /// code. Defaults to the built-in `DEFAULT_ID_SEED`.
     #[arg(long, env = "KUATIA_ID_SEED")]
     id_seed: Option<u64>,
 }

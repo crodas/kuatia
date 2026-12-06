@@ -1,14 +1,17 @@
 //! Inflight holds: authorize funds now, confirm (fully or partially) or void
 //! later.
 //!
-//! An inflight transaction is an ordinary trade whose every destination is
-//! rewritten to a per-destination holding subaccount (flagged
-//! [`AccountFlags::INFLIGHT`] and forbidding overdraft, keyed by a subaccount
-//! derived from the trade). Committing that rewritten transfer parks the
-//! funds. Confirm and void are ordinary commits that move a hold's balance to
-//! its destination or back to its funder. Nothing new is stored: the authorize
-//! transfer's metadata carries the leg table, and every artifact is tagged with
-//! a CBOR-encoded `InflightMeta` entry so the lifecycle is read, not inferred.
+//! An inflight transaction is an ordinary trade, and the ledger rewrites every
+//! destination of it to a per-destination holding subaccount. That subaccount
+//! carries [`AccountFlags::INFLIGHT`], it forbids overdraft, and its key comes
+//! from the trade. A commit of the rewritten transfer parks the funds. Confirm
+//! and void are ordinary commits that move the balance of a hold to its
+//! destination, or back to its funder.
+//!
+//! Nothing new is stored. The metadata of the authorize transfer carries the
+//! leg table, and every artifact is tagged with a CBOR-encoded `InflightMeta`
+//! entry. So a reader takes the lifecycle from recorded fields and infers
+//! nothing.
 //!
 //! See `doc/adr/0014-inflight-holds-via-holding-accounts.md`.
 
@@ -30,17 +33,17 @@ use projection::{
     encode_meta, group_holds, meta_map, read_meta,
 };
 
-/// One leg of an inflight transaction: an amount of an asset funded by `funder`,
-/// parked in `hold`, destined for `destination`.
+/// One leg of an inflight transaction: an amount of an asset that `funder`
+/// funded, that sits in `hold`, and that `destination` is to receive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InflightLeg {
     /// Account the funds settle to on confirm.
     pub destination: AccountId,
-    /// Per-destination holding account parking the funds.
+    /// The per-destination holding account that holds the funds.
     pub hold: AccountId,
     /// Account that funded this leg (the funds return here on void).
     pub funder: AccountId,
-    /// What this leg holds, carrying the asset it is in.
+    /// What this leg holds, with the asset it is in.
     pub amount: Amount,
 }
 
@@ -62,11 +65,11 @@ impl Authorization {
     }
 }
 
-/// Lifecycle state of an inflight transaction, derived from balances and the
-/// settling transfers.
+/// Lifecycle state of an inflight transaction, derived from the balances and
+/// the settling transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InflightState {
-    /// Nothing settled yet; the full authorized amount is still held.
+    /// Nothing settled yet, and the full authorized amount is still held.
     Held,
     /// Some funds settled, some still held.
     PartiallyConfirmed,
@@ -118,27 +121,28 @@ impl Ledger {
     // Authorize
     // -----------------------------------------------------------------------
 
-    /// Authorize a trade without settling it. Each movement's destination is
-    /// rewritten to a fresh per-destination holding account, and the rewritten
-    /// transfer is committed, parking the funds. Returns a handle used by
-    /// [`confirm_all`](Self::confirm_all), [`confirm`](Self::confirm), and
+    /// Authorize a trade and settle nothing. The destination of each movement
+    /// is rewritten to a fresh per-destination holding account, and the
+    /// rewritten transfer is committed, which parks the funds. Returns a handle
+    /// for [`confirm_all`](Self::confirm_all), [`confirm`](Self::confirm) and
     /// [`void`](Self::void).
     ///
-    /// Every movement must move between two distinct accounts. All holds share a
-    /// subaccount derived from the trade, so re-authorizing the identical trade is
-    /// rejected (its holds already exist), while different trades to the same
-    /// destination run concurrently under distinct subaccounts.
+    /// Every movement must move between two distinct accounts. All the holds
+    /// share a subaccount derived from the trade. So a second authorize of the
+    /// identical trade is rejected, because its holds are already there.
+    /// Different trades to the same destination run at once, under distinct
+    /// subaccounts.
     pub async fn authorize(&self, transfer: Transfer) -> Result<Authorization, LedgerError> {
         self.authorize_inner(transfer, None).await
     }
 
-    /// Authorize with an expiry: a commit instant in unix milliseconds after
-    /// which [`expire_due`](Self::expire_due) may sweep the holds back to their
-    /// funders.
+    /// Authorize with an expiry, which is a commit instant in unix
+    /// milliseconds. After it, [`expire_due`](Self::expire_due) can sweep the
+    /// holds back to their funders.
     ///
-    /// The expiry is a permission to sweep, not a schedule. Nothing in the
+    /// The expiry is a permission to sweep, and not a schedule. Nothing in the
     /// ledger runs a timer, for the same reason the balance cache does not
-    /// (ADR-0019): a caller decides when to sweep, and an expired hold keeps
+    /// (ADR-0019). A caller decides when to sweep, and an expired hold keeps
     /// its funds parked until something asks.
     pub async fn authorize_until(
         &self,
@@ -223,8 +227,8 @@ impl Ledger {
     // Confirm
     // -----------------------------------------------------------------------
 
-    /// Confirm the entire inflight transaction: sweep every hold's remaining
-    /// balance to its destination and close the drained holds.
+    /// Confirm the whole inflight transaction. It sweeps what each hold still
+    /// holds to its destination, and closes the drained holds.
     pub async fn confirm_all(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
@@ -252,19 +256,20 @@ impl Ledger {
         Ok(receipts)
     }
 
-    /// Confirm one or more legs in a single call. Each movement is expressed with
-    /// the same `(from, to, asset, amount)` shape as [`TransferBuilder::pay`]:
-    /// `from` is the leg's funder, `to` its destination. Build the set with
-    /// `TransferBuilder` and pass the resulting [`Transfer`]; its book, user data,
-    /// and metadata are ignored.
+    /// Confirm one or more legs in a single call. Each movement takes the same
+    /// `(from, to, asset, amount)` shape as [`TransferBuilder::pay`], where
+    /// `from` is the funder of the leg and `to` is its destination. Build the
+    /// set with `TransferBuilder` and pass the [`Transfer`] it returns. Its
+    /// book, user data and metadata are ignored.
     ///
-    /// Each movement delivers `amount` of `asset` from the matching leg's hold to
-    /// its destination. `amount` must not exceed the amount still held; the
-    /// overdraft-forbidding hold makes over-confirmation impossible regardless. A
-    /// hold is closed once fully drained.
+    /// Each movement delivers `amount` of `asset` from the hold of the leg it
+    /// names to that destination. `amount` must not exceed the amount still
+    /// held. The hold forbids overdraft, which makes over-confirmation
+    /// impossible in any case. A hold is closed once it is fully drained.
     ///
-    /// Movements settle in order, each its own commit, so the batch is not atomic:
-    /// a later movement failing leaves earlier confirmations applied.
+    /// Movements settle in order, each in its own commit, so the batch is not
+    /// atomic. A movement that fails leaves the confirmations before it
+    /// applied.
     pub async fn confirm(
         &self,
         inflight: &TransferId,
@@ -317,8 +322,8 @@ impl Ledger {
     // Void
     // -----------------------------------------------------------------------
 
-    /// Void the entire inflight transaction: return every hold's remaining
-    /// balance to the funders recorded in the leg table and close the holds.
+    /// Void the whole inflight transaction. It returns what each hold still
+    /// holds to the funders the leg table records, and closes the holds.
     pub async fn void(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
@@ -354,9 +359,10 @@ impl Ledger {
     // Status / queries
     // -----------------------------------------------------------------------
 
-    /// Derived status of an inflight transaction: per-leg authorized, confirmed,
-    /// voided, and still-held amounts, plus an overall state. All figures come
-    /// from balances and the metadata-tagged settling transfers.
+    /// Derived status of an inflight transaction. It holds the authorized, the
+    /// confirmed, the voided and the still-held amount per leg, plus an overall
+    /// state. Every figure comes from the balances and the metadata-tagged
+    /// settling transfers.
     pub async fn inflight_status(
         &self,
         inflight: &TransferId,
@@ -405,11 +411,12 @@ impl Ledger {
     /// Void one inflight if its holds have expired by `now`, a commit instant
     /// in unix milliseconds.
     ///
-    /// Settles through [`void`](Self::void), so an expiry returns funds by
-    /// exactly the route a caller's own void would, including the partial case:
-    /// what was confirmed stays, what is still held goes back to its funders.
-    /// Returns no receipts when the inflight has no expiry, has not reached it,
-    /// or is already drained, so a sweep can call it without checking first.
+    /// Settles through [`void`](Self::void). So an expiry returns funds by
+    /// exactly the route a void of the caller would take. That covers the
+    /// partial case: what was confirmed stays, and what is still held goes back
+    /// to its funders. Returns no receipt when the inflight has no expiry, has
+    /// not reached it, or is already drained. A sweep can therefore call it and
+    /// check nothing first.
     #[instrument(skip(self), name = "ledger.expire")]
     pub async fn expire(
         &self,
@@ -430,13 +437,13 @@ impl Ledger {
         self.void(inflight).await
     }
 
-    /// Sweep every open hold whose expiry has passed, voiding the inflights
-    /// they belong to, and report which ones were voided.
+    /// Sweep every open hold whose expiry has passed, void the inflights they
+    /// belong to, and report which ones were voided.
     ///
-    /// Reads the expiry off the holding accounts, which is why it lives there:
-    /// the filter costs one account read per open hold and no transfer parsing.
-    /// Only the holds that are actually due pay for the history read that finds
-    /// their inflight.
+    /// Reads the expiry off the holding accounts, which is why it lives there.
+    /// The filter costs one account read per open hold, and it parses no
+    /// transfer. Only the holds that are actually due pay for the history read
+    /// that finds their inflight.
     #[instrument(skip(self), name = "ledger.expire_due")]
     pub async fn expire_due(&self, now: i64) -> Result<Vec<TransferId>, LedgerError> {
         let mut voided = Vec::new();
@@ -466,8 +473,8 @@ impl Ledger {
     }
 
     /// The inflight a holding account belongs to, found by the authorize
-    /// transfer in its history. The hold is created before that transfer is
-    /// committed, so its id cannot be stamped on the account and has to be read
+    /// transfer in its history. The hold is created before that transfer
+    /// commits, so its id cannot be stamped on the account. It has to be read
     /// back from the one record that carries the leg table.
     async fn inflight_of_hold(&self, hold: &AccountId) -> Result<Option<TransferId>, LedgerError> {
         for record in self.history(hold).await? {
@@ -499,7 +506,8 @@ impl Ledger {
         Ok((record, legs))
     }
 
-    /// Commit a `hold -> target` settling transfer tagged with the inflight role.
+    /// Commit a `hold -> target` settling transfer, tagged with the inflight
+    /// role.
     #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
@@ -529,8 +537,8 @@ impl Ledger {
         self.commit(tx).await
     }
 
-    /// Close a holding account once it has no unspent postings left. No-op if
-    /// already closed or still holding funds.
+    /// Close a holding account once no unspent posting is left on it. A no-op
+    /// if the account is already closed, or if it still holds funds.
     async fn close_if_drained(&self, hold: &AccountId) -> Result<(), LedgerError> {
         if self.has_live_postings(hold).await? {
             return Ok(());
@@ -543,8 +551,9 @@ impl Ledger {
 }
 
 /// Derive the shared subaccount id for an inflight from the submitted trade.
-/// Deterministic and known before the holds are created (unlike the authorize
-/// transfer's id). The sign bit is masked so the id is always positive.
+/// Deterministic, and known before the holds are created, which the id of the
+/// authorize transfer is not. The sign bit is masked, so the id is always
+/// positive.
 fn inflight_subaccount(transfer: &Transfer) -> i64 {
     let mut buf = Vec::new();
     // Serialization of a fixed `Transfer` is deterministic; the encode cannot
@@ -567,7 +576,7 @@ mod tests {
     use std::sync::Arc;
 
     /// An amount of `asset` in minor units. An amount compares by asset id, so
-    /// building the row here is equivalent to reading it back from the registry.
+    /// a row built here is equivalent to one read back from the registry.
     fn money<V>(asset: AssetId, value: V) -> Amount
     where
         Amount: From<(V, Arc<Asset>)>,

@@ -2,12 +2,14 @@
 //! that turn a leg table, the settling transfers, and held balances into an
 //! [`InflightStatus`].
 //!
-//! This is the single owner of the encode/decode halves so they cannot drift,
-//! and of the void funder-distribution arithmetic. Everything here is pure (no
-//! `self`, no IO, no async); the async [`Ledger`](crate::ledger::Ledger)
-//! methods in the parent module only load raw records and call these functions.
-//! It stays in the `kuatia` crate rather than moving to `kuatia-core` because it
-//! reads [`TransferRecord`], a `kuatia-storage` type the pure core avoids.
+//! This is the single owner of the encode and decode halves, so they cannot
+//! drift, and of the funder-distribution arithmetic a void needs. Everything
+//! here is pure: no `self`, no IO, no async. The async
+//! [`Ledger`](crate::ledger::Ledger) methods in the parent module load raw
+//! records and call these functions, and do nothing else.
+//!
+//! It stays in the `kuatia` crate instead of `kuatia-core`, because it reads
+//! [`TransferRecord`], a `kuatia-storage` type the pure core avoids.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,24 +25,26 @@ use serde::{Deserialize, Serialize};
 use super::{InflightLeg, InflightLegStatus, InflightState, InflightStatus};
 use crate::error::LedgerError;
 
-/// Single metadata key holding the CBOR-encoded [`InflightMeta`] payload.
+/// The single metadata key that holds the CBOR-encoded [`InflightMeta`]
+/// payload.
 pub(super) const K_INFLIGHT: &str = "inflight";
 
 // ---------------------------------------------------------------------------
 // Metadata: one CBOR-encoded tagged payload under the `inflight` key
 // ---------------------------------------------------------------------------
 
-/// The inflight payload carried in a transfer's or holding account's metadata.
-/// Serialized to CBOR (via `ciborium`) and stored under [`K_INFLIGHT`], so the
-/// whole lifecycle is self-describing and read back, not inferred.
+/// The inflight payload in the metadata of a transfer or a holding account.
+/// Serialized to CBOR through `ciborium` and stored under [`K_INFLIGHT`]. So
+/// the whole lifecycle is self-describing, and a reader takes it from recorded
+/// fields rather than an inference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum InflightMeta {
     /// Tags the authorize transfer and carries its leg table.
     Authorize { legs: Vec<InflightLeg> },
     /// Tags a per-destination holding subaccount, with the instant after which
-    /// the hold may be swept. The expiry lives here rather than on the
-    /// authorize transfer because a sweep starts from the open holds, and
-    /// because account metadata is written once and never drifts.
+    /// a sweep can take the hold. The expiry lives here and not on the
+    /// authorize transfer, because a sweep starts from the open holds. Account
+    /// metadata is also written once, so it never drifts.
     Hold {
         destination: AccountId,
         expires_at: Option<i64>,
@@ -76,8 +80,8 @@ pub(super) fn meta_map(meta: &InflightMeta) -> Result<Metadata, LedgerError> {
     Ok(m)
 }
 
-/// Decode the [`InflightMeta`] carried by a metadata map, if any. Absent or
-/// malformed metadata yields `None` rather than an error.
+/// Decode the [`InflightMeta`] a metadata map carries, if it has one. Absent or
+/// malformed metadata gives `None`, and not an error.
 pub(super) fn read_meta(meta: &Metadata) -> Option<InflightMeta> {
     let bytes = meta.get(K_INFLIGHT)?;
     ciborium::from_reader(bytes.as_slice()).ok()
@@ -87,19 +91,20 @@ pub(super) fn read_meta(meta: &Metadata) -> Option<InflightMeta> {
 // Hold grouping: the single "walk the holds of an inflight" traversal
 // ---------------------------------------------------------------------------
 
-/// A holding subaccount of an inflight together with its destination and the
-/// assets it carries. Groups a leg table by hold so the confirm, void, and
-/// status paths share one traversal instead of each re-deriving `holds_of` /
-/// `destination_of` / `assets_of` inline.
+/// A holding subaccount of an inflight, with its destination and the assets it
+/// carries. It groups a leg table by hold, so the confirm, void and status
+/// paths share one traversal. None of them derives `holds_of`, `destination_of`
+/// or `assets_of` inline.
 pub(super) struct HoldGroup {
     pub(super) hold: AccountId,
     pub(super) destination: AccountId,
     pub(super) assets: Vec<AssetId>,
 }
 
-/// Group `legs` by holding subaccount, resolving each hold's destination. This
-/// is the single "walk the holds of an inflight" traversal; it is pure over the
-/// leg table and yields holds in sorted order (each with its assets sorted).
+/// Group `legs` by holding subaccount, and resolve the destination of each
+/// hold. This is the single "walk the holds of an inflight" traversal. It is
+/// pure over the leg table, and it gives the holds in sorted order, each with
+/// its assets sorted.
 pub(super) fn group_holds(
     legs: &[InflightLeg],
     inflight: TransferId,
@@ -127,8 +132,8 @@ fn assets_of(legs: &[InflightLeg], hold: AccountId) -> BTreeSet<AssetId> {
         .collect()
 }
 
-/// The asset definition carried by this hold's legs in `asset`. Every leg of one
-/// hold in one asset carries the same definition, so the first is enough.
+/// The asset definition the legs of this hold carry in `asset`. Every leg of
+/// one hold in one asset carries the same definition, so the first is enough.
 fn leg_asset(legs: &[InflightLeg], hold: AccountId, asset: AssetId) -> Option<&Arc<Asset>> {
     legs.iter()
         .find(|l| l.hold == hold && l.amount.asset_id() == asset)
@@ -150,26 +155,29 @@ fn destination_of(
 // Status derivation
 // ---------------------------------------------------------------------------
 
-/// Pre-loaded state for [`derive_status`], mirroring `PlanInput`: the async
-/// layer fetches the raw records and balances, this struct names exactly what
-/// the projection reads.
+/// Pre-loaded state for [`derive_status`], in the shape of `PlanInput`. The
+/// async layer fetches the raw records and balances, and this struct names
+/// exactly what the projection reads.
 pub(super) struct StatusInput<'a> {
     /// The inflight handle.
     pub(super) inflight: TransferId,
     /// The leg table from the authorize transfer.
     pub(super) legs: &'a [InflightLeg],
-    /// Settle transfers found in each hold's history, tagged with that hold.
+    /// Settle transfers found in the history of each hold, tagged with that
+    /// hold.
     pub(super) hold_history: &'a [(AccountId, Vec<TransferRecord>)],
     /// Live held balance per (hold, asset).
     pub(super) held: &'a BTreeMap<(AccountId, AssetId), Amount>,
 }
 
-/// Fold the leg table, settling transfers, and held balances into an
-/// [`InflightStatus`]. Pure: the caller supplies all state via [`StatusInput`].
+/// Fold the leg table, the settling transfers and the held balances into an
+/// [`InflightStatus`]. Pure: the caller supplies every piece of state through
+/// [`StatusInput`].
 ///
-/// Re-derives its own hold grouping via [`group_holds`] rather than trusting a
-/// caller-supplied grouping, the same way `validate_and_plan` re-derives its
-/// account sets; the loader's grouping is only used to decide what to fetch.
+/// It derives its own hold groups again through [`group_holds`], and does not
+/// take a group from the caller. `validate_and_plan` derives its account sets
+/// the same way. The groups the loader built decide what to fetch, and nothing
+/// else.
 pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, LedgerError> {
     let StatusInput {
         inflight,
@@ -282,9 +290,9 @@ pub(super) struct FunderPayout {
 }
 
 /// Split `remaining` back to the funders of `(hold, asset)` in leg order, each
-/// capped at what it funded. Any co-funding rounding leftover lands on the last
-/// funder (its cap is lifted). Returns only positive payouts; an empty funder
-/// set yields no payouts. Pure arithmetic.
+/// capped at what it funded. Any rounding leftover from a co-funded leg lands
+/// on the last funder, whose cap is lifted. Returns the positive payouts alone,
+/// and an empty funder set gives no payout. Pure arithmetic.
 pub(super) fn distribute_to_funders(
     legs: &[InflightLeg],
     hold: AccountId,

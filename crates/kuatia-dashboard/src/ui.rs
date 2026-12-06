@@ -24,7 +24,7 @@ use crate::data::{
 use crate::seed::account_label;
 
 // ---------------------------------------------------------------------------
-// Tera setup — templates embedded via include_str!.
+// Tera setup: templates embedded via include_str!.
 // ---------------------------------------------------------------------------
 
 /// Build the Tera instance with all templates registered by name.
@@ -99,7 +99,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 // ---------------------------------------------------------------------------
-// View models — DTOs with money and timestamps pre-formatted for display.
+// View models: DTOs with money and timestamps pre-formatted for display.
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -111,7 +111,7 @@ struct MoneyView {
 /// How much of an entry to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
-    /// The movements alone: what the entry did, without the UTXO mechanism
+    /// The movements alone: what the entry did, with none of the UTXO mechanism
     /// that carried it.
     Movements,
     /// Every posting, with the per-asset conservation totals.
@@ -151,19 +151,19 @@ impl Detail {
     }
 }
 
-/// `?details=all`. A `String` rather than a deserialized enum so an
-/// unrecognized value falls back to the default instead of failing the request.
+/// `?details=all`. A `String` rather than a deserialized enum, so an
+/// unrecognized value falls back to the default and does not fail the request.
 #[derive(Deserialize)]
 struct DetailParams {
     details: Option<String>,
 }
 
-/// What a feed page needs to draw its entries and keep the mode across the
-/// htmx poll.
+/// What a feed page needs to draw its entries and keep the mode across the htmx
+/// poll.
 #[derive(Serialize)]
 struct DetailView {
     all: bool,
-    /// The `/ui/*` URL htmx polls, carrying the mode so a swap does not reset
+    /// The `/ui/*` URL htmx polls, with the mode in it so a swap does not reset
     /// it.
     live_url: String,
     /// The same page with the mode flipped.
@@ -195,9 +195,11 @@ struct AccountView {
     /// Raw numeric base id. The display uses `display_id`; routes use `link`.
     id: i64,
     sub: i64,
-    /// The account's IBAN-style code, grouped for display (five blocks of four).
+    /// The account's IBAN-style code, grouped for display (five blocks of
+    /// four).
     display_id: String,
-    /// Full-page detail link, keyed by the machine-format code (`/accounts/<code>`).
+    /// Full-page detail link, keyed by the machine-format code
+    /// (`/accounts/<code>`).
     link: String,
     name: String,
     version: u64,
@@ -214,8 +216,8 @@ struct PostingView {
     money: MoneyView,
 }
 
-/// An account as it appears in a row: a name to read, the full code to hover,
-/// and a link so a counterparty is navigable rather than dead text.
+/// An account as it appears in a row. It holds a name to read, the full code to
+/// hover, and a link, so a counterparty is navigable and not dead text.
 #[derive(Serialize)]
 struct AcctRefView {
     name: String,
@@ -225,14 +227,14 @@ struct AcctRefView {
 
 #[derive(Serialize)]
 struct EntryLineView {
-    /// Also the CSS class on the note, so a kind is styled without the template
-    /// branching on it.
+    /// Also the CSS class on the note, so a kind is styled and the template
+    /// takes no branch on it.
     kind: &'static str,
     note: &'static str,
     posting_short: String,
     account: AcctRefView,
-    /// The funding account of a payer-funded credit, so both accounts on a line
-    /// are navigable.
+    /// The account that funded a payer-funded credit, so both accounts on a
+    /// line are navigable.
     payer: Option<AcctRefView>,
     money: MoneyView,
     /// Marks a line the viewed account owns. False on the ledger-wide feed.
@@ -255,16 +257,16 @@ struct MovementRowView {
 #[derive(Serialize)]
 struct EntryAssetView {
     code: String,
-    /// What the entry did, which is the default reading. Empty for an envelope
-    /// that records no payer anywhere, such as a reversal.
+    /// What the entry did, which is what the default mode shows. Empty for an
+    /// envelope that records no payer at all, such as a reversal.
     movements: Vec<MovementRowView>,
     debits: Vec<EntryLineView>,
     credits: Vec<EntryLineView>,
     debit_total: MoneyView,
     credit_total: MoneyView,
     moved: MoneyView,
-    /// Shown in either mode: a false is a conservation bug in the record, not
-    /// a property of the reading on screen.
+    /// Shown in either mode. A false is a conservation bug in the record, and
+    /// not a property of what the screen shows.
     balanced: bool,
 }
 
@@ -318,12 +320,12 @@ struct IssuedView {
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-/// Render an amount at its own asset's scale and symbol, grouping the integer
-/// part with thousands separators.
+/// Render an amount at the scale and symbol of its own asset, with thousands
+/// separators in the integer part.
 ///
-/// Works from the minor units and the asset's decimals rather than any money
-/// type: the ledger hands out amounts, and the integer behind one is the only
-/// number a presentation layer needs.
+/// Works from the minor units and the decimals of the asset, and not from any
+/// money type. The ledger hands out amounts, and the integer behind one is the
+/// only number a presentation layer needs.
 fn fmt_amount(amount: &Amount) -> MoneyView {
     let decimals = usize::from(amount.asset().decimals);
     let units = amount.minor_units();
@@ -346,8 +348,8 @@ fn fmt_amount(amount: &Amount) -> MoneyView {
     }
 }
 
-/// The magnitude alone. An entry cell's column already carries its direction,
-/// so a minus sign there would read as a second, contradicting one.
+/// The magnitude alone. The column of an entry cell already carries its
+/// direction, so a minus sign there would read as a second one against it.
 fn fmt_magnitude(amount: &Amount) -> MoneyView {
     MoneyView {
         text: fmt_amount(amount).text.trim_start_matches('-').to_string(),
@@ -380,7 +382,7 @@ fn short_hex(hex: &str) -> String {
 /// Longest caller-supplied string shown in a row, in characters.
 const TEXT_DISPLAY_CHARS: usize = 48;
 
-/// Shorten a caller-supplied string for display, keeping the whole of it for
+/// Shorten a caller-supplied string for display, and keep the whole of it for
 /// the `title` attribute. Counts characters, not bytes, so a multi-byte
 /// character is never cut in half.
 fn truncate(text: &str) -> TruncatedView {
@@ -396,8 +398,9 @@ fn truncate(text: &str) -> TruncatedView {
     }
 }
 
-/// A metadata pair as a row: its text when it has any, else its size, with the
-/// hex sample behind the hover so a value that is not text stays inspectable.
+/// A metadata pair as a row. It shows the text when the value has any, and its
+/// size when not. The hex sample sits behind the hover, so a value that is not
+/// text stays inspectable.
 fn metadata_pair_view(dto: &MetadataPairDto) -> MetadataPairView {
     let (value, title) = match &dto.value {
         MetadataValueDto::Text(text) => (truncate(text).short, text.clone()),
@@ -420,7 +423,8 @@ fn fmt_millis(ms: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
-/// Days since the Unix epoch to a civil (year, month, day). Hinnant's algorithm.
+/// Days since the Unix epoch to a civil (year, month, day). Hinnant's
+/// algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -435,7 +439,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 // ---------------------------------------------------------------------------
-// View builders — DTO -> view model.
+// View builders: DTO to view model.
 // ---------------------------------------------------------------------------
 
 /// Display an account id as its IBAN-style code in grouped (spaced) format.
@@ -501,7 +505,7 @@ fn account_view(dto: &AccountDto) -> AccountView {
     }
 }
 
-/// The word after the amount, naming why the line is on its side. A
+/// The word after the amount, which says why the line is on its side. A
 /// payer-funded credit says "from" and names the payer beside it.
 fn line_note(kind: EntryLineKind, side: EntrySide) -> &'static str {
     match kind {
@@ -537,10 +541,10 @@ fn line_view(dto: &EntryLineDto, viewpoint: Option<AccountId>) -> EntryLineView 
 /// The movements of one asset group, each from the payer of a payer-funded
 /// posting to its owner.
 ///
-/// Filtered by kind rather than by column: a `Receive` is a credit in practice,
-/// but the sign is what places a line, and this should not depend on that
-/// holding. A `Receive` without a payer cannot be a movement and is dropped,
-/// which the resolver's contract makes unreachable.
+/// Filtered by kind and not by column. A `Receive` is a credit in practice, but
+/// the sign is what places a line, and this must not depend on that. A
+/// `Receive` with no payer cannot be a movement and is dropped, which the
+/// contract of the resolver makes unreachable.
 fn movement_rows(dto: &EntryAssetDto, viewpoint: Option<AccountId>) -> Vec<MovementRowView> {
     dto.debits
         .iter()
@@ -864,9 +868,9 @@ mod tests {
         }
     }
 
-    /// An asset group holding both readings of the same entry, the way
-    /// `entry_view` builds one. `mechanism` is given as a spec so each column
-    /// gets its own lines without a `Clone` on the view type.
+    /// An asset group with both readings of the same entry, the way
+    /// `entry_view` builds one. `mechanism` is given as a spec, so each column
+    /// gets its own lines and the view type needs no `Clone`.
     fn asset(
         movements: Vec<MovementRowView>,
         mechanism: &[(&'static str, &'static str, &'static str)],

@@ -1,6 +1,7 @@
 //! Generic conformance test suite for [`Store`] implementations.
 //!
-//! Use the [`store_tests!`](crate::store_tests!) macro to generate the full suite for any Store impl.
+//! Use the [`store_tests!`](crate::store_tests!) macro to generate the full
+//! suite for any Store impl.
 //!
 //! ```text
 //! async fn new_store() -> MyStore { MyStore::new() }
@@ -117,13 +118,13 @@ fn make_envelope() -> (Envelope, TransferId) {
             },
         ])
         .build();
-    // Use a fixed TransferId — store tests don't need content-addressing.
+    // Use a fixed TransferId: a store test needs no content address.
     let tid = TransferId([42; 32]);
     (t, tid)
 }
 
-/// Account record for an arbitrary owner, overdraft permitting so a seed can
-/// plant a negative posting without tripping the commit's floor guard.
+/// Account record for an arbitrary owner. It permits overdraft, so a seed can
+/// plant a negative posting and the floor guard of the commit stays quiet.
 fn seed_account(id: AccountId) -> Account {
     Account {
         id,
@@ -134,13 +135,13 @@ fn seed_account(id: AccountId) -> Account {
     }
 }
 
-/// Apply one transfer through `commit_envelope`, the store's only posting write.
-/// Every referenced owner is created first because the commit's freeze/close
-/// guard refuses an unknown account.
+/// Apply one transfer through `commit_envelope`, the store's only posting
+/// write. Every referenced owner is created first because the commit's
+/// freeze/close guard refuses an unknown account.
 ///
-/// Asserts the outcome is `Committed`: a transfer id reused within one test is
-/// an idempotent replay that applies nothing, which would otherwise leave the
-/// test running against an unseeded store.
+/// Asserts the outcome is `Committed`. A transfer id reused within one test is
+/// an idempotent replay that applies nothing. The test would then run against
+/// an unseeded store.
 async fn commit_as(
     store: &(impl Store + 'static),
     tid: TransferId,
@@ -207,7 +208,7 @@ async fn commit_as(
     );
 }
 
-/// Transfer id for a seeding commit, marked so it can never collide with a
+/// Transfer id for a seed commit, marked so it can never collide with a
 /// transfer id a test mints for itself.
 fn seed_tid(marker: u8, tag: u8) -> TransferId {
     let mut bytes = [tag; 32];
@@ -215,11 +216,11 @@ fn seed_tid(marker: u8, tag: u8) -> TransferId {
     TransferId(bytes)
 }
 
-/// Seed `create` as live postings. `tag` distinguishes the seeding transfer, so
-/// two seeds in one test need different tags.
+/// Seed `create` as live postings. `tag` tells one seed transfer from another,
+/// so two seeds in one test need different tags.
 ///
-/// Seeds commit at time zero so they sort before, and stay outside the time
-/// windows of, the transfers a test queries.
+/// A seed commits at time zero. So it sorts before the transfers a test
+/// queries, and it stays outside their time windows.
 pub async fn seed_live(store: &(impl Store + 'static), tag: u8, create: &[Posting]) {
     commit_as(store, seed_tid(0xFE, tag), &[], create, 0, BookId(0)).await;
 }
@@ -235,8 +236,8 @@ pub async fn state_of(store: &(impl Store + 'static), id: PostingId) -> PostingS
     store.get_posting_states(&[id]).await.unwrap()[0]
 }
 
-/// Persist `envelope` as a committed transfer, deriving its created postings the
-/// way the ledger does (`PostingId { transfer: tid, index }`).
+/// Persist `envelope` as a committed transfer, and derive its created postings
+/// the way the ledger does (`PostingId { transfer: tid, index }`).
 async fn commit_record(
     store: &(impl Store + 'static),
     envelope: Envelope,
@@ -353,7 +354,7 @@ pub async fn list_accounts(store: &(impl Store + 'static)) {
 // PostingStore tests
 // ---------------------------------------------------------------------------
 
-/// Committing with empty deactivate creates new postings.
+/// A commit with an empty deactivate creates new postings.
 pub async fn commit_creates_postings(store: &(impl Store + 'static)) {
     let p = make_posting([1; 32], 0, 1, 1, 100);
     seed_live(store, 200, std::slice::from_ref(&p)).await;
@@ -400,7 +401,7 @@ pub async fn get_postings_by_account_filters(store: &(impl Store + 'static)) {
     assert_eq!(active.len(), 2);
 }
 
-/// Postings are segregated by subaccount: reading a base id spans every
+/// Postings are segregated by subaccount. A read of a base id spans every
 /// subaccount, a subaccount filter restricts to one, and no read ever sums
 /// across subaccounts.
 pub async fn get_postings_by_subaccount(store: &(impl Store + 'static)) {
@@ -517,7 +518,7 @@ pub async fn query_postings_pagination(store: &(impl Store + 'static)) {
 }
 
 /// `get_posting_states` reflects live-index membership across every derived
-/// state: active, spent, and missing.
+/// state: active, spent and absent.
 pub async fn get_posting_states_reflect_membership(store: &(impl Store + 'static)) {
     let active = make_posting([9; 32], 0, 1, 1, 100);
     let spent = make_posting([9; 32], 1, 1, 1, 300);
@@ -544,8 +545,8 @@ pub async fn get_posting_states_reflect_membership(store: &(impl Store + 'static
 
 /// `get_posting_states` stays aligned to input order for a larger batch, with
 /// ids interleaved out of insertion order and repeated. This guards the batched
-/// SQL path, which fetches each state table as a set and must reconstruct the
-/// per-id state positionally (duplicates resolve to the same state).
+/// SQL path. That path fetches each state table as a set, and must rebuild the
+/// per-id state by position, where a duplicate resolves to the same state.
 pub async fn get_posting_states_batch_preserves_order(store: &(impl Store + 'static)) {
     let active = make_posting([7; 32], 0, 1, 1, 100);
     let other = make_posting([7; 32], 1, 1, 1, 200);
@@ -588,8 +589,8 @@ pub async fn spent_posting_remains_in_immutable_table(store: &(impl Store + 'sta
     assert_eq!(state_of(store, p.id).await, PostingState::Spent);
 }
 
-/// The `Live` filter returns the balance-bearing postings and excludes spent
-/// ones.
+/// The `Live` filter returns the postings that carry the balance, and excludes
+/// the spent ones.
 pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static)) {
     let first = make_posting([0xB2; 32], 0, 1, 1, 100);
     let second = make_posting([0xB2; 32], 1, 1, 1, 200);
@@ -606,10 +607,11 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
     assert_eq!(ids, vec![first.id, second.id]);
 }
 
-/// `live_balance` agrees with summing the same live postings in Rust, and keeps
-/// assets and subaccounts apart. This is the differential check on the backends
-/// that push the sum into the database (ADR-0024): the oracle is the
-/// `get_postings_by_account` + `Cent::checked_sum` path the ledger used before.
+/// `live_balance` agrees with a sum of the same live postings in Rust, and
+/// keeps assets and subaccounts apart. This is the differential check on the
+/// backends that push the sum into the database (ADR-0024). The oracle is the
+/// `get_postings_by_account` plus `Cent::checked_sum` path the ledger used
+/// before.
 pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
     let account = AccountId::new(70);
     let asset = AssetId::new(1);
@@ -672,9 +674,9 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
 }
 
 /// A commit indexes its transfer under exactly the `involved` set the caller
-/// supplies and derives participation from nowhere else. Account 7 owns no
-/// posting at all, so the transfer can only be found for it if the backend
-/// trusts `involved`; a backend deriving participation from postings would
+/// supplies, and derives participation from nowhere else. Account 7 owns no
+/// posting at all. So the transfer is found for it only if the backend trusts
+/// `involved`, and a backend that derived participation from the postings would
 /// disagree here.
 pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
     let consumed = PostingId {
@@ -722,8 +724,9 @@ pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
     assert_eq!(for_created[0].receipt.transfer_id, tid);
 }
 
-/// `append_event` is idempotent on a transfer's dedup key: re-appending the same
-/// `TransferCommitted` returns the existing seq and does not duplicate the row.
+/// `append_event` is idempotent on the dedup key of a transfer. A second append
+/// of the same `TransferCommitted` returns the seq that is already there, and
+/// duplicates no row.
 pub async fn append_event_idempotent(store: &(impl Store + 'static)) {
     let event = LedgerEvent {
         seq: 0,
@@ -738,10 +741,11 @@ pub async fn append_event_idempotent(store: &(impl Store + 'static)) {
     assert_eq!(store.get_events_since(0, 10).await.unwrap().len(), 1);
 }
 
-/// `append_event` is idempotent on a lifecycle transition's `(account, version)`
-/// key: re-appending the same `AccountFrozen` (the crash-recovery replay) returns
-/// the existing seq and does not duplicate the row, while the same account frozen
-/// at a *different* version is a distinct event.
+/// `append_event` is idempotent on the `(account, version)` key of a lifecycle
+/// transition. A second append of the same `AccountFrozen`, which is the
+/// crash-recovery replay, returns the seq that is already there and duplicates
+/// no row. The same account frozen at a *different* version is a distinct
+/// event.
 pub async fn append_event_transition_idempotent(store: &(impl Store + 'static)) {
     let frozen_v2 = LedgerEvent {
         seq: 0,
@@ -983,8 +987,9 @@ pub async fn commit_atomic_creates_and_returns_receipt(store: &(impl Store + 'st
     assert_eq!(store.get_events_since(0, 10).await.unwrap().len(), 1);
 }
 
-/// Committing the same transfer id twice is idempotent: the second call returns
-/// `AlreadyCommitted` and creates no duplicate posting, transfer, or event.
+/// A commit of the same transfer id twice is idempotent. The second call
+/// returns `AlreadyCommitted`, and creates no duplicate posting, transfer or
+/// event.
 pub async fn commit_atomic_idempotent(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
@@ -1084,7 +1089,7 @@ pub async fn commit_atomic_double_spend_rejects_and_applies_nothing(
     assert_eq!(state_of(store, created2.id).await, PostingState::Missing);
 }
 
-/// A commit touching a frozen account is rejected, and nothing is applied.
+/// A commit that touches a frozen account is rejected, and nothing is applied.
 pub async fn commit_atomic_rejects_frozen(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::FROZEN))
@@ -1115,7 +1120,7 @@ pub async fn commit_atomic_rejects_frozen(store: &(impl Store + 'static)) {
     assert_eq!(state_of(store, create.id).await, PostingState::Missing);
 }
 
-/// A commit touching a closed account is rejected, and nothing is applied.
+/// A commit that touches a closed account is rejected, and nothing is applied.
 pub async fn commit_atomic_rejects_closed(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::CLOSED))
@@ -1145,8 +1150,9 @@ pub async fn commit_atomic_rejects_closed(store: &(impl Store + 'static)) {
     assert!(store.get_transfer(&tid).await.unwrap().is_none());
 }
 
-/// The overdraft floor is strict inside the commit: a projected negative balance
-/// on an overdraft-forbidding account is rejected, and nothing is applied.
+/// The overdraft floor is strict inside the commit. A projected negative
+/// balance on an account that forbids overdraft is rejected, and nothing is
+/// applied.
 pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
@@ -1209,8 +1215,8 @@ pub async fn commit_transition_applies(store: &(impl Store + 'static)) {
     assert_eq!(store.get_events_since(0, 10).await.unwrap().len(), 1);
 }
 
-/// Replaying an already-applied transition is idempotent: `AlreadyApplied`, no
-/// second version, no duplicate event.
+/// A replay of a transition that is already applied is idempotent. It gives
+/// `AlreadyApplied`, no second version and no duplicate event.
 pub async fn commit_transition_idempotent_replay(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::empty()))
@@ -1422,9 +1428,9 @@ fn make_asset(id: u32, code: &str, decimals: u8) -> Asset {
     Asset::new(AssetId::new(id), code, "$", decimals)
 }
 
-/// An asset for a test that only needs one to exist. The code is derived from
-/// the id because a code is unique (ADR-0030), so a fixed one would collide the
-/// moment a test seeds two assets.
+/// An asset for a test that only needs one to exist. The code comes from the id
+/// because a code is unique (ADR-0030). A fixed one would collide the moment a
+/// test seeds two assets.
 fn seed_asset(id: u32) -> Asset {
     make_asset(id, &format!("T{id}"), 2)
 }
@@ -1437,8 +1443,8 @@ pub async fn create_and_get_asset(store: &(impl Store + 'static)) {
     assert_eq!(got, asset);
 }
 
-/// Registering a known id lands nothing and reports 0, so a caller can tell a
-/// fresh registration from a repeat without reading first.
+/// A register of a known id lands nothing and reports 0. So a caller tells a
+/// fresh registration from a repeat, and reads nothing first.
 pub async fn create_duplicate_asset_reports_zero(store: &(impl Store + 'static)) {
     let asset = make_asset(1, "USD", 2);
     assert_eq!(store.create_asset(asset.clone()).await.unwrap(), 1);
@@ -1459,8 +1465,8 @@ pub async fn get_missing_asset_fails(store: &(impl Store + 'static)) {
     assert!(matches!(err, StoreError::NotFound(_)));
 }
 
-/// A code is unique, so a by-code read finds the one row or none. It returns
-/// an Option rather than NotFound because the caller is usually deciding
+/// A code is unique, so a by-code read finds the one row or none. It returns an
+/// Option rather than NotFound, because the caller usually wants to know
 /// whether to register it.
 pub async fn get_asset_by_code(store: &(impl Store + 'static)) {
     assert!(store.get_asset_by_code("USD").await.unwrap().is_none());
@@ -1549,8 +1555,8 @@ pub async fn balance_projection_absent_is_none(store: &(impl Store + 'static)) {
     assert!(got.is_none());
 }
 
-/// An appended cache point round-trips: value and watermark come back intact and
-/// carry a store-minted id.
+/// An appended cache point round-trips: value and watermark come back intact
+/// and carry a store-minted id.
 pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'static)) {
     store.create_asset(seed_asset(1)).await.unwrap();
     store
@@ -1568,9 +1574,9 @@ pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'st
     assert_eq!(got.watermark, 500);
 }
 
-/// Append-only cache points: `get_closest` returns the freshest one at or before
-/// `as_of` (largest watermark), never a cache point covering past `as_of`. Ids
-/// increase across appends.
+/// Append-only cache points. `get_closest` returns the freshest one at or
+/// before `as_of`, which is the largest watermark, and never one that covers
+/// past `as_of`. Ids increase across appends.
 pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store + 'static)) {
     let acc = AccountId::new(1);
     let asset = AssetId::new(1);
@@ -1627,7 +1633,8 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
 
 /// Generate the full Store conformance test suite.
 ///
-/// `$factory` must be an async fn returning a value that implements [`Store`].
+/// `$factory` must be an async fn that returns a value which implements
+/// [`Store`].
 ///
 /// ```text
 /// async fn new_store() -> InMemoryStore { InMemoryStore::new() }

@@ -1,48 +1,56 @@
 # SQL storage schema
 
-Reference for the tables `kuatia-storage-sql` creates. This is the composed
-end-state after replaying every migration in
-`crates/kuatia-storage-sql/src/migrations/` (`001_init` through
-`014_assets`) plus the `_migrations` bookkeeping table created in
-`crates/kuatia-storage-sql/src/migrate.rs`. It is a living reference: update it
-when a migration lands. For *why* the schema looks this way, see the ADRs it
-links to, not this file.
+Reference for the tables that `kuatia-storage-sql` creates. This is the composed
+end-state after a replay of every migration in
+`crates/kuatia-storage-sql/src/migrations/`, from `001_init` through
+`015_asset_code_unique`. It also covers the `_migrations` bookkeeping table,
+which `crates/kuatia-storage-sql/src/migrate.rs` creates.
+
+This reference must stay current, so update it when a migration lands. For the
+*reason* the schema looks this way, read the ADRs it links to and not this file.
 
 Ground rules that keep the catalog terse:
 
-- **The store is a dumb record-keeper, so no foreign keys are declared.** Every
-  cross-table relationship below is logical, enforced in Rust, not by the
-  database. A posting's identity is `transfer_id + idx`; `account_head` points at
-  the current `accounts` version; the account/transfer link is an explicit index
-  table. See [ADR-0003](adr/0003-dumb-storage-saga-recovery.md).
-- **Every payload and hash column is `TEXT`.** Content-addressed ids and opaque
-  saga bytes are lower-case hex; JSON payloads are their `TEXT` serialization.
-  The store never does arithmetic on these.
-- **Money columns are backend-native, and only they may be summed in SQL.** An
-  amount is `NUMERIC(39,0)` on PostgreSQL and a 16-byte `BLOB` on SQLite, always
-  at full `i128` width whatever the `i128` cargo feature selects. Both forms are
-  ordered and compared numerically, and both sum exactly: plain `SUM()` on
-  Postgres, the registered `kuatia_i128_sum` aggregate on SQLite, which raises
-  rather than wrapping. Everything else is still computed in Rust. `AMOUNT` in
-  the diagram below stands for this pair of types. See
+- **The store is a simple record-keeper, so the schema declares no foreign
+  key.** Every cross-table relationship below is logical, and Rust enforces it
+  rather than the database. A posting's identity is `transfer_id + idx`.
+  `account_head` names the current `accounts` version. The link between an
+  account and a transfer is an explicit index table. See
+  [ADR-0003](adr/0003-dumb-storage-saga-recovery.md).
+- **Every payload and hash column is `TEXT`.** A content-addressed id and an
+  opaque saga byte string are lower-case hex. A JSON payload is its `TEXT`
+  serialization. The store never does arithmetic on any of them.
+- **A money column is backend-native, and SQL can sum those columns alone.** An
+  amount is `NUMERIC(39,0)` on PostgreSQL and a 16-byte `BLOB` on SQLite. Both
+  stay at full `i128` width, whichever width the `i128` cargo feature selects.
+  Both forms order and compare numerically, and both sum exactly. Postgres uses
+  plain `SUM()`. SQLite uses the registered `kuatia_i128_sum` aggregate, which
+  raises on overflow rather than a wrap. Rust still computes everything else.
+  `AMOUNT` in the diagram below stands for this pair of types. See
   [ADR-0024](adr/0024-native-money-columns.md).
-- **All ids are Rust-minted `BIGINT`.** No `AUTOINCREMENT` / `SERIAL`; snowflake
-  ids come from `AutoId`. See [ADR-0015](adr/0015-fixed-width-account-code.md).
-- The DDL is identical on SQLite and PostgreSQL (`sqlx::Any`) except for the
-  money columns, whose native types differ; that divergence lives in the
+- **Every id is a Rust-minted `BIGINT`.** There is no `AUTOINCREMENT` and no
+  `SERIAL`. A snowflake id comes from `AutoId`. See
+  [ADR-0015](adr/0015-fixed-width-account-code.md).
+- The DDL is identical on SQLite and PostgreSQL, through `sqlx::Any`, except for
+  the money columns, whose native types differ. That divergence lives in the
   `Dialect` seam and in the per-backend halves of `011_native_amounts`.
 
-Design rationale lives in [ADR-0016 (immutable postings + index
-tables)](adr/0016-immutable-postings-index-tables.md), [ADR-0017 (append-only
-hot indexes)](adr/0017-correctness-first-append-only-hot-indexes.md),
-[ADR-0022 (merged live-postings hot index)](adr/0022-merged-live-postings-hot-index.md),
-[ADR-0019 (cached balance projection)](adr/0019-cached-balance-projection.md),
-and [ADR-0008 (conformance-tested storage)](adr/0008-conformance-tested-storage.md).
+The design rationale lives in five records:
+
+- [ADR-0016 (immutable postings + index
+  tables)](adr/0016-immutable-postings-index-tables.md)
+- [ADR-0017 (append-only hot
+  indexes)](adr/0017-correctness-first-append-only-hot-indexes.md)
+- [ADR-0022 (merged live-postings hot
+  index)](adr/0022-merged-live-postings-hot-index.md)
+- [ADR-0019 (cached balance projection)](adr/0019-cached-balance-projection.md)
+- [ADR-0008 (conformance-tested
+  storage)](adr/0008-conformance-tested-storage.md)
 
 ## Entity relationships
 
-Edges are **logical only** (no `FOREIGN KEY` constraint exists); the labels name
-how the ledger relates the rows in Rust.
+An edge is **logical only**, because no `FOREIGN KEY` constraint exists. The
+labels name how the ledger relates the rows in Rust.
 
 ```mermaid
 erDiagram
@@ -133,7 +141,8 @@ start with an underscore.)
 
 Append-only, versioned accounts with a head pointer. Owned by `account.rs`
 (`AccountStore`). See [ADR-0012 (subaccounts)](adr/0012-subaccounts.md) and
-[ADR-0020 (account transition recovery)](adr/0020-account-transition-recovery.md).
+[ADR-0020 (account transition
+recovery)](adr/0020-account-transition-recovery.md).
 
 ### `accounts`
 
@@ -153,9 +162,9 @@ updated in place. `metadata` is JSON.
 
 ### `account_head`
 
-One row per account pointing at its current version, so a lookup is a single
-indexed join instead of scanning the version chain. Maintained by delete+insert,
-never `UPDATE`.
+One row per account, and it names that account's current version. So a lookup is
+one indexed join rather than a scan of the version chain. The store maintains it
+by a delete and an insert, never by an `UPDATE`.
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -168,33 +177,42 @@ never `UPDATE`.
 ## Postings
 
 A posting is a signed amount of one asset owned by one (sub)account, identified
-by `(transfer_id, idx)`. The immutable `postings` record is the historical source
-of truth; one `live_postings` hot table carries a full row copy of the unspent
-set, so spendable reads never merge back to history. State is *derived* from
-`live_postings` membership: present = Live, in `postings` only = Spent, absent =
-Missing. Owned by `posting.rs` (`PostingStore`). See
-[ADR-0016 (immutable postings + index tables)](adr/0016-immutable-postings-index-tables.md),
-[ADR-0017 (full-row hot copies)](adr/0017-correctness-first-append-only-hot-indexes.md),
-[ADR-0022 (merged hot index)](adr/0022-merged-live-postings-hot-index.md),
-[ADR-0025 (one live set)](adr/0025-one-live-set-no-reservations.md).
+by `(transfer_id, idx)`. The immutable `postings` record is the source of truth
+for history. One `live_postings` hot table holds a full row copy of the unspent
+set, so a read of what is spendable never merges back to history.
 
-**Why one hot table with full-row copies?** The index originally held only ids in
-two tables ([ADR-0016](adr/0016-immutable-postings-index-tables.md));
-[ADR-0017](adr/0017-correctness-first-append-only-hot-indexes.md) switched to
-full-row copies, [ADR-0022](adr/0022-merged-live-postings-hot-index.md) merged the
-active and reserved tables into one `live_postings`, and
-[ADR-0025](adr/0025-one-live-set-no-reservations.md) dropped the `reservation`
-column that had distinguished them. The hot read is "what can this account spend in
-this asset" (`get_postings_by_account`, `query_postings`, and the balance sum):
-carrying the data columns lets `live_postings` hold `idx_live_owner(owner,
-subaccount, asset)`, so a live read is one index scan on a small table with no
-join back to history and no `UNION` (the index *is* the table). The duplication
-is safe because the copied columns are immutable: a `live_postings` row is
-inserted and deleted but never updated, and `postings` rows never change, so a
-copy can never drift from its value row. And it is bounded and disposable: only the live set is duplicated
-(spent postings live in `postings` alone), and `live_postings` is rebuildable from
-`postings` and the transfer log, so a corrupt hot table is a drop-and-rebuild,
-not data loss.
+The ledger *derives* a posting's state from `live_postings` membership. A row
+present there is `Live`. A row in `postings` alone is `Spent`. A row in neither
+is `Missing`. Owned by `posting.rs` (`PostingStore`). See [ADR-0016 (immutable
+postings + index tables)](adr/0016-immutable-postings-index-tables.md),
+[ADR-0017 (full-row hot
+copies)](adr/0017-correctness-first-append-only-hot-indexes.md), [ADR-0022
+(merged hot index)](adr/0022-merged-live-postings-hot-index.md), [ADR-0025 (one
+live set)](adr/0025-one-live-set-no-reservations.md).
+
+**Why one hot table with full-row copies?** The index held only ids in two
+tables at the start ([ADR-0016](adr/0016-immutable-postings-index-tables.md)).
+[ADR-0017](adr/0017-correctness-first-append-only-hot-indexes.md) moved to
+full-row copies. [ADR-0022](adr/0022-merged-live-postings-hot-index.md) merged
+the active and reserved tables into one `live_postings`.
+[ADR-0025](adr/0025-one-live-set-no-reservations.md) then dropped the
+`reservation` column that had told them apart.
+
+The hot read asks what an account can spend in one asset, and
+`get_postings_by_account`, `query_postings` and the balance sum all ask it. The
+data columns sit in `live_postings`, so that table can hold
+`idx_live_owner(owner, subaccount, asset)`. A live read is then one index scan
+over a small table. It needs no join back to history and no `UNION`, because the
+index *is* the table.
+
+The duplication is safe, because the copied columns are immutable. The ledger
+inserts and deletes a `live_postings` row and never updates one, and a
+`postings` row never changes. So a copy cannot drift from its value row.
+
+The duplication is also bounded and disposable. Only the live set has a copy,
+because a spent posting lives in `postings` alone. `live_postings` is
+rebuildable from `postings` plus the transfer log, so a corrupt or stale index
+is a rebuild and not a loss.
 
 ### `postings`
 
@@ -214,9 +232,10 @@ The immutable record. A row here that is absent from `live_postings` is Spent.
 
 ### `live_postings`
 
-The live-set hot copy. A posting is here while it is spendable, and an atomic
-commit deletes the consumed row directly (→ Spent), so membership is the whole of
-its state. Rebuildable from `postings` and the transfer log.
+The live-set hot copy. A posting sits here while it is spendable. An atomic
+commit deletes the consumed row directly, which makes the posting `Spent`. So
+membership is the whole of its state. Rebuildable from `postings` and the
+transfer log.
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -247,7 +266,8 @@ Committed envelope records and the account index that finds them. Owned by
 | `value_date` | `BIGINT` | | Days since 1970-01-01 for the day this entry takes effect; `NULL` means the day it was committed. A filterable projection of `Envelope.value_date`, written at commit and never read back (ADR-0027). |
 
 - **Primary key**: `id`.
-- **Indexes**: `idx_transfers_created_at (created_at)`, `idx_transfers_book (book)`, `idx_transfers_value_date (value_date)`.
+- **Indexes**: `idx_transfers_created_at (created_at)`,
+  `idx_transfers_book (book)`, `idx_transfers_value_date (value_date)`.
 
 ### `transfer_accounts`
 
@@ -265,10 +285,10 @@ does no computation.
 
 ## Ledger plumbing
 
-The `sagas` write-ahead table was dropped in migration `010_drop_sagas`: a
-commit and an account transition are now single atomic store transactions
-(ADR-0023, superseding ADR-0003), so there is no half-applied state for a
-write-ahead record to recover.
+Migration `010_drop_sagas` dropped the `sagas` write-ahead table. A commit and
+an account transition are each one atomic store transaction now (ADR-0023, which
+supersedes ADR-0003). So no half-applied state exists for a write-ahead record
+to recover.
 
 ### `events`
 
@@ -301,32 +321,38 @@ Book definitions (asset/account/flag policy) as JSON. Owned by `book.rs`
 
 ### `assets`
 
-The asset registry: what each `AssetId` means and the decimal places its
-amounts are written at. Owned by `asset.rs` (`AssetStore`). A row is inserted
-once and never updated, which is what lets the ledger cache one for the life of
-the process. See [ADR-0028 (an amount carries its asset)](adr/0028-amount-carries-its-asset.md).
+The asset registry: what each `AssetId` means and the decimal places its amounts
+are written at. Owned by `asset.rs` (`AssetStore`). A row is inserted once and
+never updated, which is what lets the ledger cache one for the life of the
+process. See [ADR-0028 (an amount carries its
+asset)](adr/0028-amount-carries-its-asset.md).
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
-| `id` | `INTEGER` | PK | Asset id, a `u32` supplied by the caller. |
+| `id` | `INTEGER` | PK | Asset id, a `u32` the ledger mints (ADR-0030). |
 | `code` | `TEXT` | | Short code (`USD`), duplicated out of `data` to stay readable in a query. |
 | `data` | `TEXT` | | The `Asset` as JSON. |
 
 - **Primary key**: `id`.
+- **Index**: `idx_assets_code (code)`, unique. A code is how a caller names an
+  asset (ADR-0030), so two rows must not share one. Without the index, a
+  get-or-create keyed on the code could register a second EUR under another id
+  and split every balance in it.
 
 A posting read left-joins this table to rebuild the amount it returns, since a
-posting carries an amount and an amount carries its asset. Left-joined
-deliberately and with no foreign key: an inner join would silently drop a
-posting whose asset is absent, where a left join fails the decode and says so.
-The invariant lives at the commit, which resolves every asset a transfer moves
-value in (ADR-0029).
+posting carries an amount and an amount carries its asset. The join is
+deliberately a left join and there is no foreign key. An inner join would
+quietly drop a posting whose asset is absent. A left join fails the decode
+instead and says so. The invariant lives at the commit, which resolves every
+asset a transfer moves value in (ADR-0029).
 
 ### `balance_projection`
 
-Append-only balance cache points: each row snapshots one `(account, subaccount,
-asset)` balance at a commit-time watermark. Rows are only inserted; a read picks
-the highest-id row at or before a watermark. A derived, rebuildable accelerator,
-never authoritative. Owned by `projection.rs` (`BalanceProjectionStore`). See
+Append-only balance cache points: each row snapshots one
+`(account, subaccount, asset)` balance at a commit-time watermark. Rows are only
+inserted; a read picks the highest-id row at or before a watermark. A derived,
+rebuildable accelerator, never authoritative. Owned by `projection.rs`
+(`BalanceProjectionStore`). See
 [ADR-0019](adr/0019-cached-balance-projection.md).
 
 | Column | Type | Key | Purpose |
@@ -339,12 +365,14 @@ never authoritative. Owned by `projection.rs` (`BalanceProjectionStore`). See
 | `watermark` | `BIGINT` | | Commit-time watermark (unix millis) this snapshot covers. |
 
 - **Primary key**: `id`.
-- **Index**: `idx_balance_projection_closest (account, subaccount, asset, watermark, id)`.
+- **Index**:
+  `idx_balance_projection_closest (account, subaccount, asset, watermark, id)`.
 
 ### `_migrations`
 
 The applied-migration ledger. Created in `migrate.rs` (not a `.sql` file); a
-migration whose `name` is present is skipped, making `migrate()` idempotent.
+migration whose `name` is present is skipped, which makes `migrate()`
+idempotent.
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -356,11 +384,12 @@ migration whose `name` is present is skipped, making `migrate()` idempotent.
 
 SQLite has no 128-bit integer, so an amount is a 16-byte `BLOB` and three
 registered functions do the work the type system would otherwise do. They are
-installed by `kuatia_storage_sql::install_drivers()`, which callers use in place
-of `sqlx::any::install_default_drivers()` and **must call before connecting a
-pool**: registration goes through `sqlite3_auto_extension`, so a connection
-opened earlier does not have them. `migrate()` checks for them on SQLite and
-returns `StoreError::Misconfigured` rather than a bare "no such function".
+installed by `kuatia_storage_sql::install_drivers()`. A caller uses that in
+place of `sqlx::any::install_default_drivers()`, and **must call it before it
+connects a pool**. Registration goes through `sqlite3_auto_extension`, so a
+connection that opened earlier does not have the functions. `migrate()` checks
+for them on SQLite and returns `StoreError::Misconfigured`, rather than a bare
+"no such function".
 
 | Function | Signature | Purpose |
 |---|---|---|
@@ -368,15 +397,16 @@ returns `StoreError::Misconfigured` rather than a bare "no such function".
 | `kuatia_i128_from_text` | `TEXT` → `BLOB` | Decimal string to the stored encoding. Used by `011_native_amounts` to convert the old text columns. |
 | `kuatia_i128_to_text` | `BLOB` → `TEXT` | The stored encoding back to a decimal string, for tooling built on this crate. |
 
-The encoding is two's-complement big-endian with the sign bit flipped, so
-SQLite's byte-wise `BLOB` comparison orders amounts numerically: `i128::MIN` is
-all zeros, `0` is `0x80` followed by zeros, `i128::MAX` is all `0xFF`. It is
-deliberately not the content-addressed hash encoding
-(`Cent::to_canonical_bytes`), so the two cannot be confused.
+The encoding is two's-complement big-endian with the sign bit flipped. So
+SQLite's byte-wise `BLOB` comparison orders amounts numerically. `i128::MIN` is
+all zeros, `0` is `0x80` and then zeros, and `i128::MAX` is all `0xFF`. It is
+deliberately not the content-addressed hash encoding,
+`Cent::to_canonical_bytes`, so nothing can confuse the two.
 
 These functions live in the process that registers them, so a **plain `sqlite3`
-CLI does not have them**: it sees a blob. To read one by hand there, take
-`hex(value)`, subtract `0x80` from the leading byte, and read the result as a
-128-bit big-endian two's-complement integer. This is the one place the schema
-gives up on being legible without tooling, and it is the price of an amount
-column the database can sum and order (ADR-0024).
+CLI does not have them**, and it sees a blob. To read one by hand there, take
+`hex(value)`, subtract `0x80` from the first byte, and read the result as a
+128-bit big-endian two's-complement integer.
+
+This is the one place where the schema is no longer legible without a tool. That
+is the price of an amount column that the database can sum and order (ADR-0024).

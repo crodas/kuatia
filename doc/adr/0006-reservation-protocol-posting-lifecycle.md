@@ -9,31 +9,34 @@
 
 ## Context and Problem Statement
 
-A commit must consume input postings exactly once, even when many commits run
-concurrently and the commit itself is a multi-step saga (ADR-0002) over a dumb
-store (ADR-0003) with no global transaction. Two sagas must never both spend
-the same posting, and a posting reserved by one saga must not be finalized or
-released by another. How is exclusive, recoverable ownership of inputs achieved
-without locking account balances?
+A commit must consume each input posting exactly once. That holds while many
+commits run at the same time. It also holds because the commit itself is a
+multi-step saga (ADR-0002) over a simple store (ADR-0003), with no global
+transaction.
+
+Two sagas must never both spend one posting. A posting that one saga reserved
+must not be finalized or released by another. So how does a commit get
+exclusive, recoverable ownership of its inputs without a lock on an account
+balance?
 
 ## Decision Drivers
 
 * **Double-spend safety:** a posting can be consumed at most once,
   unconditionally.
-* **No hot-row locking:** preserve the UTXO concurrency of ADR-0001; do not
+* **No lock on a hot row:** keep the UTXO concurrency of ADR-0001, and do not
   serialize on an account balance.
-* **Survives the saga's lifetime:** a reservation must hold across reserve →
-  validate → finalize and across a crash + recovery.
-* **Ownership:** only the saga that reserved a posting may finalize or release
-  it.
-* **Fits dumb storage:** expressible as single atomic conditional updates that
-  return affected-row counts (ADR-0003).
+* **It survives the saga's lifetime:** a reservation must hold across
+  `reserve → validate → finalize`, and across a crash and the recovery after it.
+* **Ownership:** only the saga that reserved a posting can finalize it or
+  release it.
+* **It fits simple storage:** one atomic conditional update expresses it, and
+  that update returns an affected-row count (ADR-0003).
 
 ## Considered Options
 
 #### Option 1: Database row locks (`SELECT … FOR UPDATE`) per posting
 
-Lock the posting rows for the duration of the commit.
+Lock the posting rows for as long as the commit runs.
 
 **Pros:**
 
@@ -42,11 +45,12 @@ Lock the posting rows for the duration of the commit.
 
 **Cons:**
 
-* Bad, because it requires a transaction spanning the whole commit, which the
-  saga model deliberately avoids (ADR-0002/0003).
-* Bad, because held locks block other workers and do not survive a crash
-  (the lock is gone, but no record says the posting was claimed).
-* Bad, because it ties the design to a locking, transactional store.
+* Bad, because it needs a transaction that covers the whole commit, and the saga
+  model avoids that deliberately (ADR-0002 and ADR-0003).
+* Bad, because a held lock blocks another worker, and it does not survive a
+  crash. The lock then goes, and no record says that something claimed the
+  posting.
+* Bad, because it ties the design to a transactional store that takes a lock.
 
 #### Option 2: Optimistic balance CAS per account
 
@@ -58,69 +62,75 @@ Guard each commit with a compare-and-set on the account balance.
 
 **Cons:**
 
-* Bad, because it serializes on a per-account balance (the hot row ADR-0001 set
-  out to avoid) and conflates "did this posting get spent" with "did the
-  balance change."
-* Bad, because it does not, by itself, record exclusive ownership of specific
-  inputs for recovery.
+* Bad, because it serializes on a balance per account, which is the hot row that
+  ADR-0001 set out to avoid. It also mixes two questions: did something spend
+  this posting, and did the balance change.
+* Bad, because on its own it records no exclusive ownership of specific inputs
+  for a recovery to read.
 
 #### Option 3: A three-state posting lifecycle with a reservation token
 
-A posting is `Active → PendingInactive → Inactive`.
-`reserve_postings(ids, rid)` flips `Active → PendingInactive` and stamps each
-with a `ReservationId`, as a single atomic conditional update
-(`… WHERE status = Active`). `release_postings` reverts
-`PendingInactive → Active` for the owning `rid`; finalize flips
-`PendingInactive (owned by rid) → Inactive`. The reservation id is durable
-(persisted with the write-ahead record, ADR-0003), and every later mutation is
-conditioned on ownership.
+A posting moves `Active → PendingInactive → Inactive`.
+`reserve_postings(ids, rid)` moves it `Active → PendingInactive` and stamps each
+one with a `ReservationId`. That is one atomic conditional update, with
+`… WHERE status = Active`.
+
+`release_postings` moves a posting `PendingInactive → Active` for the `rid` that
+owns it. A finalize moves it `PendingInactive (owned by rid) → Inactive`. The
+reservation id is durable, because the write-ahead record persists it
+(ADR-0003). Every later mutation takes ownership as its condition.
 
 **Pros:**
 
-* Good, because reservation is a single atomic conditional update. Two sagas
-  cannot both move the same `Active` posting to `PendingInactive`; the loser
-  sees zero rows affected. Double-spend safety is unconditional and lock-free.
-* Good, because the `PendingInactive` state plus `ReservationId` is durable
-  ownership that survives the multi-step saga and a crash, enabling recovery to
-  tell "reserved by us" from "taken by someone else."
-* Good, because it expresses cleanly over dumb storage (counts, not locks) and
-  keeps balances out of the critical section.
-* Good, because compensation is natural: release reverts the reservation.
+* Good, because a reservation is one atomic conditional update. Two sagas cannot
+  both move one `Active` posting to `PendingInactive`. The second one sees zero
+  affected rows. Double-spend safety is then unconditional, and it needs no
+  lock.
+* Good, because the `PendingInactive` state plus the `ReservationId` is durable
+  ownership. It survives the multi-step saga and a crash, so a recovery can tell
+  a posting this saga reserved from a posting that another one took.
+* Good, because it expresses cleanly over simple storage, through a count rather
+  than a lock. It also keeps a balance out of the critical section.
+* Good, because compensation is natural. A release reverts the reservation.
 
 **Cons:**
 
-* Bad, because a posting carries lifecycle state and an optional reservation
-  column (more than an immutable UTXO).
-* Bad, because a reservation orphaned by a crash must be resolved by recovery
-  (roll-forward) rather than by a lock simply being dropped. ADR-0003 handles
-  this.
+* Bad, because a posting carries a lifecycle state and an optional reservation
+  column. That is more than an immutable UTXO holds.
+* Bad, because a crash can orphan a reservation, and then a recovery must
+  resolve it by a roll-forward. A dropped lock would have resolved itself.
+  ADR-0003 handles this.
 
 ## Decision Outcome
 
-Chosen option: **Option 3: the three-state posting lifecycle with a durable
-`ReservationId`**, because it is the only option that gives unconditional,
-lock-free double-spend safety and durable, recoverable ownership across a
-multi-step saga, while expressing as the atomic, count-returning instructions
-the dumb store provides.
+Chosen option: **Option 3, the three-state posting lifecycle with a durable
+`ReservationId`**. It is the only option that gives unconditional double-spend
+safety with no lock, and durable ownership that a recovery can read across a
+multi-step saga.
+
+It also expresses itself as the atomic instructions that the simple store
+offers, and each of those returns a count.
 
 ### Positive Consequences
 
-* `reserve_postings` is the concurrency gate; the saga reads its affected-row
-  count to know it won the reservation (ADR-0003's count interpretation).
-* Recovery distinguishes "reserved by this saga" / "already finalized by us"
-  from "taken by another transfer," which is what makes phase-tracked
-  roll-forward safe (ADR-0003).
-* Balances never enter the critical section. UTXO concurrency is preserved.
+* `reserve_postings` is the concurrency gate. The saga reads its affected-row
+  count to learn that it took the reservation. See how ADR-0003 reads a count.
+* A recovery tells three cases apart: this saga reserved the posting, this saga
+  already finalized it, or another transfer took it. That is what makes a
+  roll-forward with tracked phases safe (ADR-0003).
+* A balance never enters the critical section, so the UTXO concurrency survives.
 
 ### Negative Consequences
 
-* Postings are not pure immutable UTXOs; they carry `status` + `reservation`.
-* Crash-orphaned reservations are resolved by recovery, not by lock release.
+* A posting is not a pure immutable UTXO. It carries a `status` and a
+  `reservation`.
+* A recovery resolves a reservation that a crash orphaned. No lock release does
+  it.
 
 ## Links
 
-* The primitive behind [ADR-0002](0002-saga-commit-pipeline.md) and the
+* The primitive behind [ADR-0002](0002-saga-commit-pipeline.md), and behind the
   recovery in [ADR-0003](0003-dumb-storage-saga-recovery.md).
 * Builds on [ADR-0001](0001-modified-utxo-signed-postings.md).
-* Background: [architecture.md](../architecture.md) ("Posting Lifecycle"),
-  [glossary.md](../glossary.md) ("Reservation protocol").
+* Background: [architecture.md](../architecture.md), under "Posting Lifecycle",
+  and [glossary.md](../glossary.md), under "Reservation protocol".

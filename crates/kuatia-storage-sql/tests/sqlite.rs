@@ -43,9 +43,11 @@ kuatia_storage::store_tests!(new_store);
 
 /// The point of the schema: no identifier or payload column holds opaque
 /// binary. A content-addressed id is stored as lower-case hex text, and a
-/// structured payload as readable JSON text, so a row can be audited in a plain
-/// SQL client. Amounts are the one exception, stored natively so the database
-/// can sum and order them (ADR-0024); `kuatia_i128_to_text` is how a client that
+/// structured payload as readable JSON text. So an audit can read a row in a
+/// plain SQL client.
+///
+/// Amounts are the one exception. They are stored natively, so the database can
+/// sum and order them (ADR-0024). `kuatia_i128_to_text` is how a client that
 /// registered the money functions reads one back.
 #[tokio::test]
 async fn columns_store_hex_ids_and_json_text() {
@@ -102,8 +104,9 @@ async fn columns_store_hex_ids_and_json_text() {
     assert_eq!(row.try_get::<String, _>("v").unwrap(), "100");
 }
 
-/// The 002 migration adds the subaccount column and a subaccount account/posting
-/// round-trips through the schema, kept distinct from the main account.
+/// The 002 migration adds the subaccount column. A subaccount account and
+/// posting round-trip through the schema, and stay distinct from the main
+/// account.
 #[tokio::test]
 async fn subaccount_columns_round_trip() {
     let store = new_store().await;
@@ -146,9 +149,9 @@ async fn subaccount_columns_round_trip() {
     assert!(by_main.is_empty());
 }
 
-/// A database created under 001 (no subaccount column) upgrades in place: the
-/// 002 migration rebuilds the tables and existing rows default to subaccount 0,
-/// the main account.
+/// A database created under 001, with no subaccount column, upgrades in place.
+/// The 002 migration rebuilds the tables, and a row already stored defaults to
+/// subaccount 0, the main account.
 #[tokio::test]
 async fn migration_upgrades_existing_rows_to_main_account() {
     let pool = new_pool().await;
@@ -228,9 +231,10 @@ async fn migration_upgrades_existing_rows_to_main_account() {
 }
 
 /// The 004 migration splits lifecycle state out of `postings` into the two
-/// id-only index tables: an active (status 0) posting is backfilled into
-/// `active_postings`, a reserved (status 1) posting into `reserved_postings`
-/// with its token, and the `status` column is dropped from `postings`.
+/// id-only index tables. An active posting, status 0, is backfilled into
+/// `active_postings`. A reserved posting, status 1, goes into
+/// `reserved_postings` with its token. The `status` column is dropped from
+/// `postings`.
 #[tokio::test]
 async fn migration_004_backfills_index_tables() {
     let pool = new_pool().await;
@@ -332,9 +336,9 @@ async fn migration_004_backfills_index_tables() {
     );
 }
 
-/// The 005 migration backfills `account_head` with the current (highest)
-/// version of each account, so a subsequent read hits one row per account
-/// without scanning the version history.
+/// The 005 migration backfills `account_head` with the current version of each
+/// account, which is the highest one. So a later read hits one row per account,
+/// and scans no version history.
 #[tokio::test]
 async fn migration_005_backfills_account_head() {
     let pool = new_pool().await;
@@ -404,9 +408,9 @@ async fn migration_005_backfills_account_head() {
 }
 
 /// The 008 migration merges the two index tables into one `live_postings`
-/// table: an active row is backfilled with `reservation` NULL, a reserved row
-/// keeps its token, and the old `active_postings`/`reserved_postings` tables are
-/// dropped.
+/// table. An active row is backfilled with `reservation` NULL, and a reserved
+/// row keeps its token. The old `active_postings` and `reserved_postings`
+/// tables are dropped.
 #[tokio::test]
 async fn migration_008_merges_live_postings() {
     let pool = new_pool().await;
@@ -497,7 +501,7 @@ async fn migration_008_merges_live_postings() {
     );
 }
 
-/// migrate() is idempotent: running it repeatedly on the same DB is a no-op.
+/// migrate() is idempotent, so a second run on the same database is a no-op.
 #[tokio::test]
 async fn migrate_is_idempotent() {
     kuatia_storage_sql::install_drivers().expect("install sqlite money functions");
@@ -512,11 +516,11 @@ async fn migrate_is_idempotent() {
     store.migrate().await.unwrap();
 }
 
-/// The id-batch primitives chunk a large id set so it never exceeds the
-/// backend's bind-parameter limit (SQLite caps a statement at 32766 variables).
-/// A batch larger than one chunk must be created, read, and spent exactly as a
-/// small one is. The commit's consume SELECT and DELETE are the chunked writes
-/// this guards.
+/// The id-batch primitives chunk a large id set, so it never exceeds the
+/// bind-parameter limit of the backend. SQLite caps a statement at 32766
+/// variables. A batch larger than one chunk must be created, read and spent
+/// exactly as a small one is. The consume SELECT and DELETE of the commit are
+/// the chunked writes this guards.
 #[tokio::test]
 async fn id_batches_chunk_across_reads_and_commit() {
     const N: u16 = 9000;
@@ -580,8 +584,8 @@ async fn money_scalars_round_trip() {
     }
 }
 
-/// The aggregate folds mixed signs exactly, and an empty group sums to zero
-/// rather than to SQL NULL, so a caller can decode the result unconditionally.
+/// The aggregate folds mixed signs exactly. An empty group sums to zero rather
+/// than to SQL NULL, so a caller can decode the result unconditionally.
 #[tokio::test]
 async fn i128_sum_folds_and_handles_empty_group() {
     let pool = new_pool().await;
@@ -614,8 +618,8 @@ async fn i128_sum_folds_and_handles_empty_group() {
     assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 0);
 }
 
-/// The aggregate raises rather than wrapping. This is the property that makes
-/// summing in SQL as safe as `Cent::checked_sum`.
+/// The aggregate raises instead of a wrap. That property is what makes a sum in
+/// SQL as safe as `Cent::checked_sum`.
 #[tokio::test]
 async fn i128_sum_overflows_loudly() {
     let pool = new_pool().await;
@@ -640,8 +644,8 @@ async fn i128_sum_overflows_loudly() {
     assert!(err.contains("i128"), "{err}");
 }
 
-/// A value that is not a 16-byte amount fails the statement instead of being
-/// skipped, so a corrupt row can never silently change a balance.
+/// A value that is not a 16-byte amount fails the statement, and the aggregate
+/// skips none. So a corrupt row can never silently change a balance.
 #[tokio::test]
 async fn i128_sum_rejects_non_amount() {
     let pool = new_pool().await;
@@ -655,9 +659,9 @@ async fn i128_sum_rejects_non_amount() {
     assert!(err.contains("16-byte"), "{err}");
 }
 
-/// The storage encoding is order-preserving, so SQLite's byte-wise BLOB
-/// comparison orders amounts numerically. This is what the text columns could
-/// not do (ADR-0011) and the reason the encoding flips the sign bit.
+/// The storage encoding is order-preserving, so the byte-wise BLOB comparison
+/// of SQLite orders amounts numerically. The text columns could not do that
+/// (ADR-0011), and it is the reason the encoding flips the sign bit.
 #[tokio::test]
 async fn blob_order_matches_numeric_order() {
     let pool = new_pool().await;
@@ -719,8 +723,9 @@ async fn value_beyond_i64_round_trips() {
     );
 }
 
-/// The 013 migration adds the value-date column, and an existing row gets NULL:
-/// an entry booked before the column existed was valued the day it was booked.
+/// The 013 migration adds the value-date column, and a row that is already
+/// there gets NULL. An entry booked before the column existed was valued on the
+/// day it was booked.
 #[tokio::test]
 async fn migration_013_adds_value_date_as_null_for_existing_rows() {
     let pool = new_pool().await;
@@ -774,9 +779,9 @@ async fn migration_013_adds_value_date_as_null_for_existing_rows() {
     );
 }
 
-/// The value-date window is a SQL predicate, not a filter applied after loading,
-/// so it has to behave the same as the in-memory backend: an entry with no value
-/// date sits outside an explicit window rather than inside every one.
+/// The value-date window is a SQL predicate, and not a filter applied after the
+/// load. So it has to behave the same as the in-memory backend. An entry with
+/// no value date sits outside an explicit window, and not inside every one.
 #[tokio::test]
 async fn value_date_window_filters_in_sql() {
     let pool = new_pool().await;
@@ -855,8 +860,8 @@ async fn value_date_window_filters_in_sql() {
 }
 
 /// The 012 migration drops the reservation column and leaves every live row
-/// live, including one that still carried a token: it was never consumed, so it
-/// must stay spendable and keep counting toward the balance.
+/// live. That covers a row that still carried a token. It was never consumed,
+/// so it must stay spendable and it must still count toward the balance.
 #[tokio::test]
 async fn migration_012_drops_reservation_and_keeps_rows_live() {
     let pool = new_pool().await;
@@ -924,8 +929,9 @@ async fn migration_012_drops_reservation_and_keeps_rows_live() {
     assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 350);
 }
 
-/// The 011 migration rewrites the existing text amounts into the native blob
-/// encoding, keeping their values (including negatives) and the rest of the row.
+/// The 011 migration rewrites the text amounts already stored into the native
+/// blob encoding. It keeps their values, a negative one too, and the rest of
+/// the row.
 #[tokio::test]
 async fn migration_011_converts_text_amounts() {
     let pool = new_pool().await;

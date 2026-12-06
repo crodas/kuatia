@@ -1,12 +1,14 @@
 //! The commit engine: resolve, validate, apply atomically, reverse.
 //!
 //! This is the deep core of the ledger. Every commit resolves a [`Transfer`]
-//! intent into a concrete [`Envelope`], validates it against loaded state in the
-//! pure core, and hands the validated effects to the store's atomic
-//! [`commit_envelope`](kuatia_storage::store::CommitStore::commit_envelope). The
-//! store applies them in one transaction and re-checks the stateful guards
-//! inside it, so there is no half-applied state and nothing to recover after a
-//! crash (ADR-0023, superseding the write-ahead saga of ADR-0003).
+//! intent into a concrete [`Envelope`], and validates it against loaded state
+//! in the pure core. It then hands the validated effects to the atomic
+//! [`commit_envelope`](kuatia_storage::store::CommitStore::commit_envelope) of
+//! the store.
+//!
+//! The store applies them in one transaction, and re-checks the stateful guards
+//! inside it. So there is no half-applied state, and nothing to recover after a
+//! crash (ADR-0023, which supersedes the write-ahead saga of ADR-0003).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -30,13 +32,14 @@ use crate::error::LedgerError;
 
 /// State loaded in phase 1, passed to the pure validation in phase 2.
 struct LoadedState {
-    /// Postings being consumed by the envelope.
+    /// The postings the envelope consumes.
     consumed_postings: Vec<Posting>,
-    /// Accounts referenced by the envelope.
+    /// The accounts the envelope refers to.
     accounts: HashMap<AccountId, Account>,
-    /// Current balances for all referenced (account, asset) pairs.
+    /// Current balances for every (account, asset) pair named.
     balances: HashMap<(AccountId, AssetId), Cent>,
-    /// The book gating this transfer, if one is loaded (`None` = unrestricted default).
+    /// The book that gates this transfer, if one is loaded. `None` is the
+    /// unrestricted default.
     book: Option<Book>,
 }
 
@@ -45,7 +48,7 @@ impl Ledger {
     // Validation phases: load (read state) -> plan (pure validate)
     // -----------------------------------------------------------------------
 
-    /// Load all state needed for validation.
+    /// Load every piece of state validation needs.
     #[instrument(skip(self, envelope), name = "ledger.load")]
     async fn load(&self, envelope: &Envelope) -> Result<LoadedState, LedgerError> {
         let consumed_postings = if envelope.consumes().is_empty() {
@@ -119,15 +122,15 @@ impl Ledger {
     // Resolve: Transfer (intent) -> Envelope (concrete postings)
     // -----------------------------------------------------------------------
 
-    /// Convert a [`Transfer`] intent into a concrete [`Envelope`] by selecting
-    /// postings for each movement and computing change.
+    /// Convert a [`Transfer`] intent into a concrete [`Envelope`]. It selects
+    /// postings for each movement and computes the change.
     ///
-    /// The decision is pure ([`kuatia_core::draft_movements`] +
-    /// [`kuatia_core::resolve_envelope`]); this method only loads the state those
-    /// functions need. Pass 1 aggregates net debits and tells us which postings
-    /// and accounts to load; pass 2 selects postings, computes change, and covers
-    /// any overdraft shortfall (reading each account's own flag, the same one
-    /// validation reads).
+    /// The decision is pure ([`kuatia_core::draft_movements`] plus
+    /// [`kuatia_core::resolve_envelope`]), and this method loads the state
+    /// those functions need and nothing else. Pass 1 aggregates net debits, and
+    /// it names the postings and accounts to load. Pass 2 selects postings,
+    /// computes change, and covers any overdraft shortfall. It reads the own
+    /// flag of each account, which is the flag validation reads.
     #[instrument(skip(self, transfer), name = "ledger.resolve")]
     pub async fn resolve(&self, transfer: &Transfer) -> Result<Envelope, LedgerError> {
         let draft = draft_movements(transfer)?;
@@ -173,23 +176,28 @@ impl Ledger {
     // Commit: resolve (read-only) then apply atomically
     // -----------------------------------------------------------------------
 
-    /// Commit a [`Transfer`] intent. Resolves it into a concrete envelope, then
-    /// validates and applies it atomically. Resolution is read-only, and the
-    /// apply is one store transaction, so a crash leaves no partial state.
+    /// Commit a [`Transfer`] intent. It resolves the transfer into a concrete
+    /// envelope, then validates and applies it atomically. Resolution is
+    /// read-only, and the apply is one store transaction, so a crash leaves no
+    /// partial state.
     #[instrument(skip(self, transfer), fields(book = transfer.book.0), name = "ledger.commit")]
     pub async fn commit(&self, transfer: Transfer) -> Result<Receipt, LedgerError> {
         let envelope = self.resolve(&transfer).await?;
         self.commit_envelope(envelope).await
     }
 
-    /// Commit a pre-resolved [`Envelope`]. Validates it against loaded state,
-    /// then applies the validated effects through the store's atomic
-    /// [`commit_envelope`](kuatia_storage::store::CommitStore::commit_envelope):
-    /// one transaction that spends the consumed postings, creates the new ones,
-    /// stores the transfer, and appends the committed event, re-checking
-    /// double-spend, freeze/close, and the overdraft floor inside it. This is the
-    /// single commit path; `commit()` and `reverse()` both funnel through it, and
-    /// it is idempotent on the content-addressed transfer id.
+    /// Commit a pre-resolved [`Envelope`]. It validates the envelope against
+    /// loaded state, then applies the validated effects through the atomic
+    /// [`commit_envelope`](kuatia_storage::store::CommitStore::commit_envelope)
+    /// of the store.
+    ///
+    /// That is one transaction. It spends the consumed postings, creates the
+    /// new ones, stores the transfer, and appends the committed event. It also
+    /// re-checks double-spend, freeze/close and the overdraft floor inside
+    /// itself.
+    ///
+    /// This is the single commit path. `commit()` and `reverse()` both funnel
+    /// through it, and it is idempotent on the content-addressed transfer id.
     #[instrument(skip(self, envelope), name = "ledger.commit_envelope")]
     pub async fn commit_envelope(&self, mut envelope: Envelope) -> Result<Receipt, LedgerError> {
         if envelope.account_snapshots().is_empty() {
@@ -328,9 +336,9 @@ impl Ledger {
     }
 }
 
-/// Map a store-side [`CommitRejection`] to the typed ledger error callers match
-/// on, so a strict in-transaction guard surfaces the same error a snapshot-time
-/// validation would.
+/// Map a store-side [`CommitRejection`] to the typed ledger error a caller
+/// matches on. So a strict in-transaction guard surfaces the same error a
+/// snapshot-time validation would.
 fn map_rejection(reason: CommitRejection) -> LedgerError {
     match reason {
         CommitRejection::DoubleSpend(id) => LedgerError::DoubleSpend(id),
@@ -360,7 +368,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     /// An amount of `asset` in minor units. An amount compares by asset id, so
-    /// building the row here is equivalent to reading it back from the registry.
+    /// a row built here is equivalent to one read back from the registry.
     fn money<V>(asset: AssetId, value: V) -> Amount
     where
         Amount: From<(V, std::sync::Arc<Asset>)>,
@@ -441,7 +449,7 @@ mod tests {
         );
     }
 
-    /// Committing into a frozen payer is rejected atomically: nothing moves.
+    /// A commit into a frozen payer is rejected atomically, and nothing moves.
     #[tokio::test]
     async fn commit_into_frozen_account_is_rejected() {
         let ledger = funded_ledger().await;
@@ -462,9 +470,9 @@ mod tests {
     }
 
     /// If the loader under-fetches a balance key validation reads, `plan` fails
-    /// loudly rather than letting the missing key default to zero and silently
-    /// approve an overdraft. This guards the async-loader / pure-core seam in
-    /// every build, not just debug.
+    /// loudly. An absent key would otherwise default to zero and silently
+    /// approve an overdraft. This guards the async-loader and pure-core seam in
+    /// every build, and not in a debug build alone.
     #[tokio::test]
     async fn plan_rejects_under_fetched_balance() -> Result<(), LedgerError> {
         let ledger = funded_ledger().await;

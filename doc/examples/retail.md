@@ -1,7 +1,8 @@
 # Retail point of sale
 
-A supermarket tracks inventory as product assets, records sales with COGS, and
-manages cash and bank accounts.
+A supermarket tracks inventory as product assets. It records a sale with the
+cost of goods sold, which this chapter calls COGS. It also manages cash accounts
+and bank accounts.
 
 **Setup:**
 
@@ -113,7 +114,7 @@ let total_cogs = ledger.balance(&cogs.id, &gs).await?;
 // 20,000 Gs gross profit = revenue - cogs = 10,000 Gs
 ```
 
-**Why books matter here:** The `sales` book prevents a bug where a bank
-transfer accidentally credits the revenue account. The `banking` book ensures
-only cash and bank accounts participate in deposits. Each flow is isolated by
-scope while sharing the same global balances.
+**Why books matter here:** The `sales` book prevents a bug where a bank transfer
+credits the revenue account by accident. The `banking` book makes sure that only
+a cash account or a bank account participates in a deposit. Scope isolates each
+flow, and every flow shares the same global balances.

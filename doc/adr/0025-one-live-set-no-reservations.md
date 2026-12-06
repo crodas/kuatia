@@ -10,24 +10,46 @@
 
 ## Context and Problem Statement
 
-ADR-0023 made a commit one store transaction and deleted the write-ahead saga, but left the data model that saga had needed. A posting could be `Active`, `Reserved` by a `ReservationId`, or `Spent`, and six `Store` methods (`reserve_postings`, `release_postings`, `deactivate_postings`, `insert_postings`, `append_account_version`, `store_transfer`) remained as single-update primitives whose work the commit transaction now does inline.
+ADR-0023 made a commit one store transaction and deleted the write-ahead saga.
+It left behind the data model that the saga had needed. A posting could be
+`Active`, or `Reserved` by a `ReservationId`, or `Spent`.
 
-Nothing called them. Both backends hard-coded the unreserved side of the column in every commit statement, so `Reserved` was unreachable: the only way to observe one was for a test to reach through `Ledger::store()` and create it. ADR-0023 said as much and deferred the removal to a follow-up.
+Six `Store` methods also stayed as single-update primitives: `reserve_postings`,
+`release_postings`, `deactivate_postings`, `insert_postings`,
+`append_account_version` and `store_transfer`. The commit transaction now does
+their work inline.
 
-That leftover had three costs. `Ledger::store()` returns the whole trait, so the primitives were a public route to spend a posting or append an account version while skipping the double-spend, freeze/close and overdraft guards the commit transaction enforces. Each cost two backend implementations plus a block of conformance tests that pinned a contract with no caller. And `Live` (`Active ∪ Reserved`) and `Active` had become two names for the same rows, so code chose between them by habit rather than meaning.
+Nothing called them. Both backends wrote the unreserved side of the column into
+every commit statement, so nothing could reach `Reserved`. One route remained: a
+test could reach through `Ledger::store()` and create one. ADR-0023 said as much
+and left the removal to a later record.
+
+That leftover had three costs.
+
+`Ledger::store()` returns the whole trait, so the primitives were a public route
+to spend a posting or to append an account version. That route skipped the
+guards the commit transaction enforces, which are double-spend, freeze and
+close, and overdraft.
+
+Each primitive cost two backend implementations, plus a block of conformance
+tests that pinned a contract with no caller.
+
+And `Live`, which was `Active ∪ Reserved`, and `Active` had become two names for
+the same rows. So code chose between them by habit and not by what they say.
 
 ## Decision Drivers
 
-* A guard that can be bypassed by a public API is not a guard.
-* One concept should have one name. The `live_postings` table, the `live_balance` aggregate and `has_live_postings` all already said "live".
-* A backend author should have to implement only what the ledger calls.
+* A guard is not a guard when a public API can go around it.
+* One concept must have one name. The `live_postings` table, the `live_balance`
+  aggregate and `has_live_postings` all said "live" already.
+* A backend author must implement only what the ledger calls.
 * Conformance tests are worth more when they exercise the path production takes.
 
 ## Considered Options
 
 #### Keep the reservation vocabulary as dead but harmless
 
-Leave the types and primitives in place and only fix the documentation.
+Leave the types and the primitives in place, and fix the documentation alone.
 
 **Pros:**
 
@@ -36,59 +58,93 @@ Leave the types and primitives in place and only fix the documentation.
 **Cons:**
 
 * Bad, because the bypass through `Ledger::store()` stays open.
-* Bad, because the next reader has to discover empirically that `Reserved` cannot happen, and the schema keeps a column that nothing writes.
+* Bad, because the next reader has to find out by experiment that `Reserved`
+  cannot happen. The schema also keeps a column that nothing writes.
 
 #### Keep `PostingState::Reserved` for a future hold feature
 
-Retain the state on the theory that durable holds will want it.
+Keep the state, on the theory that a durable hold will want it.
 
 **Pros:**
 
-* Good, because a later hold feature would not need a new migration.
+* Good, because a later hold feature then needs no new migration.
 
 **Cons:**
 
-* Bad, because holds already exist and do not use it. ADR-0014 implements them as per-destination holding subaccounts, precisely so a hold is an ordinary balance rather than a lifecycle state.
-* Bad, because it keeps an unreachable variant in a public enum that every backend and every reader must account for.
+* Bad, because a hold exists already and does not use the state. ADR-0014
+  implements a hold as a per-destination holding subaccount, exactly so that a
+  hold is an ordinary balance rather than a lifecycle state.
+* Bad, because it keeps a variant that nothing can reach, inside a public enum.
+  Every backend and every reader must still account for it.
 
 #### Retire the reservation protocol entirely (chosen)
 
-Collapse `PostingState` to `Live | Spent | Missing` and `PostingFilter` to `Live | All`, delete `ReservationId`, `TransitionId` and the id generator behind them, delete the six primitives, drop `live_postings.reservation`, and seed the conformance suite through `commit_envelope`.
+Collapse `PostingState` to `Live | Spent | Missing`, and `PostingFilter` to
+`Live | All`. Delete `ReservationId`, `TransitionId` and the id generator behind
+them. Delete the six primitives. Drop `live_postings.reservation`. Seed the
+conformance suite through `commit_envelope`.
 
 **Pros:**
 
-* Good, because a posting's liveness becomes one fact: it is in `live_postings` or it is spent.
-* Good, because the atomic commit is the only posting write a backend has, so no caller can leave half a transfer applied.
-* Good, because the conformance suite now proves the commit path rather than a hand-rolled imitation of it.
+* Good, because the liveness of a posting becomes one fact. It is in
+  `live_postings`, or it is spent.
+* Good, because the atomic commit is the only posting write that a backend has.
+  So no caller can leave half a transfer applied.
+* Good, because the conformance suite now proves the commit path, and not an
+  imitation of it that someone wrote by hand.
 
 **Cons:**
 
-* Bad, because it breaks `Store` for any out-of-tree backend, and changes the serde representation of `PostingState`.
-* Bad, because the suite's seeds now require the accounts they reference to exist, which the removed `insert_postings` did not.
+* Bad, because it breaks `Store` for any backend outside this tree. It also
+  changes the serde representation of `PostingState`.
+* Bad, because a seed in the suite now needs the accounts it references to
+  exist. The `insert_postings` that this record removes did not need them.
 
 ## Decision Outcome
 
-Chosen option: retire the reservation protocol entirely. The middle state had no producer, no consumer and no feature waiting on it, and keeping it left a documented bypass of the commit guards.
+Chosen option: retire the reservation protocol entirely. The middle state had no
+producer and no consumer, and no feature waited on it. To keep it was to keep a
+documented route around the commit guards.
 
-`TransitionId` went with it, having never been referenced outside its own definition.
+`TransitionId` went with it. Nothing outside its own definition had ever
+referenced it.
 
-The `kuatia::saga` module is renamed to `kuatia::workflow` and `run_movements` to `run_transfers`, taking the transfers themselves. The cross-transfer LIFO unwind it performs is real behaviour that single-transfer atomicity does not provide, so only the name and the inputs change; its own `Movement` type had shadowed `kuatia_types::Movement`, which means something else.
+The `kuatia::saga` module becomes `kuatia::workflow`, and `run_movements`
+becomes `run_transfers`, which takes the transfers themselves. The unwind it
+performs across transfers, in last-in-first-out order, is real behaviour.
+Atomicity of one transfer does not give that. So only the name and the inputs
+change.
+
+Its own `Movement` type had shadowed `kuatia_types::Movement`, and that type
+means something else.
 
 ### Positive Consequences
 
-* `PostingState` has no unreachable variant, and the SQL state probe reads one column fewer.
-* The in-memory backend holds one live map instead of two, so its commit has no cross-map claim to keep atomic.
-* Migration `012_drop_reservation` releases any row that still carried a token. That row was never consumed, so it always counted toward the balance, and the saga that owned the token no longer exists to finalize or release it.
+* `PostingState` has no variant that nothing can reach, and the SQL state probe
+  reads one column fewer.
+* The in-memory backend holds one live map rather than two. So its commit has no
+  claim across two maps to keep atomic.
+* Migration `012_drop_reservation` releases any row that still carried a token.
+  Nothing ever consumed that row, so it always counted toward the balance. The
+  saga that owned the token no longer exists to finalize it or release it.
 
 ### Negative Consequences
 
-* Breaking for out-of-tree `Store` implementors and for anyone matching on `PostingState::Active` or persisting its serde form.
-* `close_rejects_reserved_postings` asserted a state that is no longer representable and is gone. It is replaced by the half of the close guard that was untested: an account whose postings have all been spent can be closed.
+* This breaks an out-of-tree `Store` implementation. It also breaks any code
+  that matches on `PostingState::Active`, or that persists its serde form.
+* `close_rejects_reserved_postings` asserted a state that has no representation
+  now, so it is gone. In its place is the half of the close guard that no test
+  covered: an account whose postings are all spent can close.
 
 ## Links
 
-* Follows [ADR-0023](0023-atomic-storage-commit.md), which made the commit atomic and deferred this removal.
-* Supersedes [ADR-0006](0006-reservation-protocol-posting-lifecycle.md), the reservation protocol itself.
-* Supersedes the `reservation` column of [ADR-0022](0022-merged-live-postings-hot-index.md).
-* Amends [ADR-0008](0008-conformance-tested-storage.md): the suite seeds through the commit path, not through write primitives.
-* Holds are unaffected: [ADR-0014](0014-inflight-holds-via-holding-accounts.md) uses holding subaccounts, never reserved postings.
+* Follows [ADR-0023](0023-atomic-storage-commit.md), which made the commit
+  atomic and deferred this removal.
+* Supersedes [ADR-0006](0006-reservation-protocol-posting-lifecycle.md), the
+  reservation protocol itself.
+* Supersedes the `reservation` column of
+  [ADR-0022](0022-merged-live-postings-hot-index.md).
+* Amends [ADR-0008](0008-conformance-tested-storage.md). The suite seeds through
+  the commit path and not through a write primitive.
+* A hold is unaffected. [ADR-0014](0014-inflight-holds-via-holding-accounts.md)
+  uses a holding subaccount and never a reserved posting.

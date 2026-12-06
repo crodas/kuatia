@@ -1,9 +1,9 @@
 //! Read-only queries and book CRUD.
 //!
 //! These methods delegate to the [`Store`] and relabel `StoreError` as
-//! [`LedgerError`] so callers get one error type across the whole API. The
-//! underlying store is reachable via [`Ledger::store`] for callers that want the
-//! raw storage error instead.
+//! [`LedgerError`], so a caller gets one error type across the whole API. The
+//! store itself is reachable through [`Ledger::store`], for a caller that wants
+//! the raw storage error instead.
 
 use kuatia_core::{
     Account, AccountId, Book, BookId, Posting, PostingFilter, PostingId, PostingState,
@@ -28,7 +28,8 @@ impl Ledger {
             .map_err(|_| LedgerError::AccountNotFound(*id))
     }
 
-    /// Return all transfers involving the given account (exact subaccount).
+    /// Return every transfer the given account takes part in (exact
+    /// subaccount).
     pub async fn history(&self, account: &AccountId) -> Result<Vec<TransferRecord>, LedgerError> {
         Ok(self
             .store
@@ -36,7 +37,7 @@ impl Ledger {
             .await?)
     }
 
-    /// Query transfers with filtering and pagination.
+    /// Query transfers, with the filters and the page window applied.
     pub async fn query_transfers(
         &self,
         query: &TransferQuery,
@@ -53,8 +54,8 @@ impl Ledger {
     }
 
     /// Postings by id from the immutable record. A consumed posting still
-    /// resolves here, which is what lets a reader show the debit side of a
-    /// committed envelope; the envelope stores consumed ids alone.
+    /// resolves here. That is what lets a reader show the debit side of a
+    /// committed envelope, which stores consumed ids alone.
     pub async fn get_postings(&self, ids: &[PostingId]) -> Result<Vec<Posting>, LedgerError> {
         Ok(self.store.get_postings(ids).await?)
     }
@@ -71,7 +72,7 @@ impl Ledger {
         Ok(postings.into_iter().zip(states).collect())
     }
 
-    /// Query postings with filtering and pagination.
+    /// Query postings, with the filters and the page window applied.
     pub async fn query_postings(&self, query: &PostingQuery) -> Result<Page<Posting>, LedgerError> {
         Ok(self.store.query_postings(query).await?)
     }

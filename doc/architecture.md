@@ -2,17 +2,17 @@
 
 ## UTXO (Unspent Transaction Output)-Style Postings
 
-Value is stored as **postings**: signed amounts of a single asset owned by
-exactly one account. A positive posting is value controlled by the account; a
-negative posting is an offset position (issuance, external flow, or system
-balancing).
+The ledger stores value as **postings**, which are signed amounts of a single
+asset. Exactly one account owns each posting. A positive posting is value that
+the account controls. A negative posting is an offset position, and it covers
+issuance, an external flow, or a system balance.
 
-Account balance = sum of the live (unspent) postings
-for that (account, asset) pair. There is no mutable balance field to drift out
-of sync.
+An account balance is the sum of the live, unspent postings for that (account,
+asset) pair. There is no mutable balance field, so nothing can drift out of
+step.
 
-Consumed postings are marked inactive but never deleted, preserving a full
-audit trail.
+The ledger marks a consumed posting as inactive and never deletes it. So the
+audit trail stays complete.
 
 ## Pure Core / Async Layer Separation
 
@@ -35,25 +35,25 @@ graph LR
     W --> L
 ```
 
-**kuatia-core** contains all validation logic with no IO, no async runtime, and
-near-zero dependencies. It can be tested with golden vectors, replayed
-deterministically, and embedded in `no_std` environments.
+**kuatia-core** holds all the validation logic. It has no IO, no async runtime
+and almost no dependency. Golden vectors can test it, a replay is deterministic,
+and it embeds in a `no_std` environment.
 
-**kuatia** adds the async `Store` trait (used as `dyn Store` via trait objects)
-and the commit engine. The `Ledger` struct is non-generic: it holds an
-`Arc<dyn Store>`.
+**kuatia** adds the async `Store` trait, which it uses as `dyn Store` through a
+trait object, and the commit engine. The `Ledger` struct is non-generic and
+holds an `Arc<dyn Store>`.
 
-This separation keeps the auditable heart of the system deterministic and
-independently testable.
+This separation keeps the auditable heart of the system deterministic, and a
+test can reach it on its own.
 
 ## Store Sub-Trait Architecture
 
-The `Store` trait is a composite of focused sub-traits, each responsible for a
-single domain. A transfer is committed atomically through `CommitStore`
-(`commit_envelope` / `commit_transition`); the remaining posting/account write
-methods are **dumb instructions** used by reads and setup: each applies one
-update and returns the number of affected rows (or an I/O error), never
-interpreting the count.
+The `Store` trait is a composite of focused sub-traits, and each one owns a
+single domain. A transfer commits atomically through `CommitStore`, by
+`commit_envelope` or `commit_transition`. The other posting and account write
+methods are **simple instructions** that a read or a setup step uses. Each one
+applies one update and returns the number of affected rows, or an IO error. No
+method interprets that count.
 
 ```mermaid
 classDiagram
@@ -105,19 +105,22 @@ classDiagram
     Store --|> BalanceProjectionStore
 ```
 
-A whole transfer is committed atomically by `CommitStore::commit_envelope`, so
-there is a single atomic commit boundary. The store enforces the stateful guards
-(double-spend, freeze/close, overdraft floor) inside that transaction; the pure
-core validates everything else first. Validation and the resolve decision live
-in the Ledger and `kuatia-core`. Summing an account's live postings is the one
-thing a backend may do itself, through `PostingStore::live_balance`, because the
-amount columns are native and the sum is exact either way (ADR-0024).
+`CommitStore::commit_envelope` commits a whole transfer atomically, so there is
+one atomic commit boundary. The store enforces the stateful guards inside that
+transaction, which are double-spend, freeze and close, and the overdraft floor.
+The pure core validates everything else first.
+
+Validation and the resolve decision live in the Ledger and in `kuatia-core`. A
+sum of an account's live postings is the one thing a backend can do itself,
+through `PostingStore::live_balance`. The amount columns are native, so the sum
+is exact either way (ADR-0024).
 
 ## Atomic Commit
 
-`commit(transfer)` resolves the intent into a concrete envelope (read-only),
-validates it against loaded state in the pure core, then hands the validated
-effects to `store.commit_envelope(..)`, which applies them in one transaction.
+`commit(transfer)` resolves the intent into a concrete envelope, and that step
+is read-only. It validates the envelope against the loaded state in the pure
+core. It then hands the validated effects to `store.commit_envelope(..)`, which
+applies them in one transaction.
 
 ```mermaid
 sequenceDiagram
@@ -134,79 +137,88 @@ sequenceDiagram
     L-->>C: Receipt (or mapped error)
 ```
 
-Inside the transaction the store checks idempotency (an already-stored transfer
-returns its receipt), then re-checks the three stateful guards strictly: the
-consumed postings must still be live (the delete-affected-count is the atomic
-single-winner claim), the involved accounts must not be frozen or closed, and an
-overdraft-forbidding account's projected balance must stay non-negative (summed
-in Rust from the live rows). A domain rejection is a typed `CommitRejection` the
-ledger maps to a `LedgerError`; nothing is applied on a rejection.
+Inside the transaction the store first checks idempotency, and a transfer that
+is already stored returns its receipt. The store then re-checks the three
+stateful guards strictly:
 
-Because the write is all-or-nothing, a crash either applied the whole commit or
-none of it. There is no write-ahead record and no `recover()` step. An account
-transition (freeze/unfreeze/close) is the same shape: `commit_transition`
-appends the new version and its lifecycle event in one transaction.
+- The consumed postings must still be live. The delete-affected-count is the
+  atomic single-winner claim.
+- The involved accounts must not be frozen and must not be closed.
+- The projected balance of an account that forbids overdraft must stay at zero
+  or above. Rust sums it from the live rows.
 
-This replaced an earlier saga pipeline. A saga is the right tool when a workflow
-spans resources that cannot share a transaction (multiple services or a sharded
-store); here every step lived behind one transactional store, so one ACID
-transaction was the simpler, stricter primitive. If a backend ever shards its
-data, the saga returns *inside* that backend's `commit_envelope`, not in the
-ledger core. See
-[ADR-0023](adr/0023-atomic-storage-commit.md) ("When a saga is the right tool").
+A domain rejection is a typed `CommitRejection`, and the ledger maps it to a
+`LedgerError`. The store applies nothing on a rejection.
+
+The write is all-or-nothing, so a crash either applied the whole commit or none
+of it. There is no write-ahead record and no `recover()` step. An account
+transition has the same shape, whether it is a freeze, an unfreeze or a close.
+`commit_transition` appends the new version and its lifecycle event in one
+transaction.
+
+This design replaced an earlier saga pipeline. A saga is the right tool for a
+workflow that spans resources which cannot share a transaction, such as several
+services or a sharded store. Here every step sat behind one transactional store,
+so one ACID transaction was the simpler and stricter primitive. If a backend
+ever shards its data, the saga returns *inside* that backend's `commit_envelope`
+and not in the ledger core. See [ADR-0023](adr/0023-atomic-storage-commit.md),
+under "When a saga is the right tool".
 
 `reverse()` builds a reversal envelope and runs the same `commit_envelope` path.
-Multiple transfers compose into an all-or-nothing workflow through
-`workflow::run_transfers`, which commits them in order and reverses the committed
-ones LIFO on failure.
+Several transfers compose into an all-or-nothing workflow through
+`workflow::run_transfers`. That runner commits them in order, and on a failure
+it reverses the committed ones in last-in-first-out order.
 
 ## Content-Addressed Transfers
 
 `TransferId` is the double-SHA-256 of a transfer's canonical binary
 serialization. This serves two purposes:
 
-- **Idempotency**: committing the same transfer twice returns the cached
-  receipt instead of applying it again.
-- **Tamper evidence**: any modification to a transfer's data changes its ID.
+- **Idempotency**: a second commit of the same transfer returns the cached
+  receipt rather than a second apply.
+- **Tamper evidence**: any change to a transfer's data changes its ID.
 
-All domain types implement deterministic binary serialization (`ToBytes` trait)
-using big-endian encoding with a version prefix (`CANONICAL_VERSION = 4`).
+Every domain type implements deterministic binary serialization through the
+`ToBytes` trait. The encoding is big-endian with a version prefix,
+`CANONICAL_VERSION = 6`.
 
 ## Append-Only Account Versioning
 
-Accounts are never modified in place. Each account mutation (freeze, unfreeze,
-close, or a flags change) appends a new snapshot with an incremented
-`version` field (starts at 1 on creation). Note that transfers do **not** bump
-account versions: balances are derived from postings, not stored on the
-account.
+The ledger never modifies an account in place. Each account mutation appends a
+new snapshot with a `version` field one higher than the last, and the version
+starts at 1 on creation. A freeze, an unfreeze, a close and a flags change are
+all such mutations.
 
-The store enforces that each new version is exactly `current + 1`, preventing
-gaps or overwrites. The full version history is queryable via
-`account_history()`.
+Note that a transfer does **not** bump an account version. The ledger derives a
+balance from the postings and does not store it on the account.
+
+The store enforces that each new version is exactly `current + 1`, which
+prevents a gap and prevents an overwrite. `account_history()` queries the full
+version history.
 
 ## Account Snapshot Pinning
 
-Transfers can carry `AccountSnapshotId` values: pairs of
-`(AccountId, snapshot_hash)` recording which account versions the transfer was
-validated against.
+A transfer can carry `AccountSnapshotId` values. Each one is a pair of
+`(AccountId, snapshot_hash)`, and it records the account version that the
+transfer validated against.
 
-During validation, if snapshots are provided, the current account state is
-hashed and compared. A mismatch produces `AccountVersionMismatch`, preventing
-TOCTOU (Time-Of-Check to Time-Of-Use) races where an account is mutated between
-load and apply.
+During validation, when a caller provides snapshots, the ledger hashes the
+current account state and compares the two. A mismatch produces
+`AccountVersionMismatch`. This prevents a TOCTOU race, which is Time-Of-Check to
+Time-Of-Use, where something mutates an account between the load and the apply.
 
-The `commit()` convenience method auto-populates snapshots when none are
-provided.
+The `commit()` convenience method fills in the snapshots when a caller provides
+none.
 
 ## Per-Asset Conservation
 
-The conservation invariant is: for each asset, the sum of consumed posting
-values must equal the sum of created posting values.
+Here is the conservation invariant. For each asset, the sum of the consumed
+posting values must equal the sum of the created posting values.
 
-Conservation boundaries are **per-asset only**. The `book` field on transfers
-and accounts is a transfer policy scope (which accounts/assets may
-participate). It does not affect conservation enforcement, it does not
-partition balances, and it is not a tenancy boundary
+A conservation boundary is **per asset only**. The `book` field on a transfer
+and on an account is a transfer policy scope, and it names which accounts and
+assets can participate. It does not affect conservation enforcement. It does not
+partition balances. It is not a tenancy boundary
 ([glossary](glossary.md#books-are-not-a-tenancy-boundary)).
 
 ## Account Balance Constraint
@@ -216,81 +228,88 @@ The single per-account balance constraint is the `AccountFlags` bit
 
 | Flag | Balance | Negative postings |
 |------|---------|-------------------|
-| unset (default) | may go negative, unbounded | Yes (unbounded) |
+| unset (default) | can go negative, unbounded | Yes (unbounded) |
 | `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | No |
 
-By default overdraft is allowed. An overdraft is a **negative posting** assigned
-to the account to cover a shortfall; a debit short of the account's positive
-postings is covered by a negative offset posting, and the transfer is recorded
-as long as it conserves value per asset. Credit-line limits are an application
-concern, not ledger-enforced.
+By default the ledger allows overdraft. An overdraft is a **negative posting**
+that the ledger assigns to the account to cover a shortfall. A debit short of
+the account's positive postings takes a negative offset posting to cover it. The
+ledger then records the transfer, if it conserves value per asset. A credit-line
+limit is an application concern, and the ledger does not enforce one.
 
-With the flag set the account's debits may not exceed its credits: its balance
-may not go negative and it may not hold a negative posting. Validation rejects a
-negative posting on such an account. Use
-`Account::debit_must_not_exceed_credit(id)` to set it and
+With the flag set, the account's debits must not exceed its credits. Its balance
+must not go negative, and it must not hold a negative posting. Validation
+rejects a negative posting on such an account. Use
+`Account::debit_must_not_exceed_credit(id)` to set the flag and
 `Account::forbids_overdraft()` to query it.
 
 ## The Debit-Must-Not-Exceed-Credit Constraint Under Concurrency
 
-An account that forbids overdraft has a balance floor at zero that is not backed
-by the UTXO model alone: two concurrent transfers could each pass a snapshot
-validation but together push the balance negative (write-skew).
+An account that forbids overdraft has a balance floor at zero, and the UTXO
+model alone does not back that floor. Two concurrent transfers could each pass a
+snapshot validation and together push the balance negative, which is write-skew.
 
-Under the atomic-commit model (ADR-0023) the floor and the freeze/close checks
-are re-run **inside the commit transaction**, after the consumed postings are
-deleted and the created ones inserted, so they see the true post-commit state. A
-projected-negative balance on an overdraft-forbidding account aborts the whole
-transaction. On PostgreSQL the involved account-head rows are taken `FOR UPDATE`
-before the live-posting writes, serializing concurrent commits that touch the
-same account; on SQLite the single write transaction serializes writers. The
-floor is therefore **strict**, not best-effort. Double-spend safety comes from
-the same transaction: deleting a consumed live row is the atomic single-winner
-claim, so two commits cannot both spend it. This supersedes the best-effort
-tradeoff recorded in
-[doc/adr/0003-dumb-storage-saga-recovery.md](adr/0003-dumb-storage-saga-recovery.md);
-see [doc/adr/0023-atomic-storage-commit.md](adr/0023-atomic-storage-commit.md).
+Under the atomic-commit model (ADR-0023) the transaction re-runs the floor check
+and the freeze and close checks **inside itself**. It runs them after the delete
+of the consumed postings and the insert of the created ones, so they see the
+true post-commit state. A projected negative balance on an account that forbids
+overdraft aborts the whole transaction.
 
-An overdraft-permitting account has no floor to violate.
+On PostgreSQL the transaction takes the involved account-head rows `FOR UPDATE`
+before the live-posting writes. That serializes concurrent commits which touch
+the same account. On SQLite the single write transaction serializes the writers.
+So the floor is **strict** and not best-effort.
+
+Double-spend safety comes from the same transaction. The delete of a consumed
+live row is the atomic single-winner claim, so two commits cannot both spend it.
+This supersedes the best-effort tradeoff that
+[doc/adr/0003-dumb-storage-saga-recovery.md](adr/0003-dumb-storage-saga-recovery.md)
+records. See
+[doc/adr/0023-atomic-storage-commit.md](adr/0023-atomic-storage-commit.md).
+
+An account that permits overdraft has no floor to violate.
 
 ## No Sequential Hash Chain
 
-An earlier design linked each transfer to its predecessor via a hash chain,
-enforcing total ordering. This was removed because:
+An earlier design linked each transfer to the one before it through a hash
+chain, which enforced a total order. The design dropped the chain for these
+reasons:
 
-- UTXO double-spend prevention already prevents reordering attacks (a posting
-  can only be consumed once).
-- Content-addressed transfer IDs provide tamper evidence without chaining.
-- Append-only account versioning prevents account state manipulation.
-- The chain was a **concurrency bottleneck**: every transfer had to wait for
-  its predecessor's hash.
+- UTXO double-spend prevention already stops a reorder attack, because nothing
+  can consume a posting twice.
+- A content-addressed transfer ID gives tamper evidence and needs no chain.
+- Append-only account versioning stops the manipulation of an account state.
+- The chain was a **concurrency bottleneck**, because every transfer had to wait
+  for the hash of the one before it.
 
 ## Posting Selection
 
-The intent layer hides UTXO complexity from callers. Every operation is
-expressed as one or more movements, each an [`Amount`](glossary.md#amount)
-moving from one account to another, which the builder splits into the
-`Movement { from, to, asset, amount }` the resolve step reads. The
-resolve step aggregates net debits per (account, asset) across all movements,
-then for each pair with a positive net debit, the `select_postings` function
-uses a **greedy largest-first** algorithm:
+The intent layer hides the UTXO complexity from a caller. Every operation is one
+or more movements, and each one is an [`Amount`](glossary.md#amount) that moves
+from one account to another. The builder splits each movement into the
+`Movement { from, to, asset, amount }` that the resolve step reads.
 
-1. Filter to active, positive postings of the target asset.
-2. Sort by value descending.
-3. Accumulate until the sum meets or exceeds the target.
+The resolve step aggregates the net debit per (account, asset) pair across all
+the movements. Then, for each pair with a positive net debit, the
+`select_postings` function runs a **greedy largest-first** algorithm:
 
-If the selected sum exceeds the target, the resolve step creates a **change
-posting** returning the remainder to the sender, exactly like Bitcoin's change
-outputs.
+1. Filter to the live, positive postings of the target asset.
+2. Sort by value, highest first.
+3. Add values until the sum meets or passes the target.
 
-Aggregating before selection means multiple movements debiting the same account
-share one selection pass, avoiding double-selection of the same postings.
+If the selected sum passes the target, the resolve step creates a **change
+posting** that returns the remainder to the sender. This is exactly like a
+change output in Bitcoin.
+
+Aggregation before selection means that several movements which debit the same
+account share one selection pass. So the resolver cannot select the same posting
+twice.
 
 ## Posting Lifecycle
 
-A posting is live while the live index holds it and spent once the atomic commit
-deletes it, so its state is derived from one membership question and never stored
-on the posting:
+A posting is live while the live index holds it. It is spent once the atomic
+commit deletes it from that index. So its state follows from one membership
+question, and the posting never stores it:
 
 ```mermaid
 stateDiagram-v2
@@ -303,19 +322,21 @@ stateDiagram-v2
 | **Live** | Yes | Yes | Available for consumption |
 | **Spent** | No | No | Consumed. Kept for audit trail (void) |
 
-A consumed posting is deleted from the live index, never from the immutable
-record, so history stays complete. There is no intermediate reserved state: the
-commit transaction's own delete is the single-winner claim, which is why nothing
-needs to hold a posting between a check and a write. See
-[ADR-0025](adr/0025-one-live-set-no-reservations.md).
+The ledger deletes a consumed posting from the live index and never from the
+immutable record, so the history stays complete. There is no intermediate
+reserved state. The commit transaction's own delete is the single-winner claim,
+which is the reason nothing needs to hold a posting between a check and a write.
+See [ADR-0025](adr/0025-one-live-set-no-reservations.md).
 
 ## Multi-Transfer Composition
 
-A single commit is already atomic in the store, so composing several transfers
-into one all-or-nothing workflow (an FX trade, a multi-leg settlement) needs only
-a thin runner, not a saga VM. `workflow::run_transfers` commits the transfers in
-order and, on the first failure, reverses the already-committed receipts LIFO via
-`ledger.reverse(..)`:
+One commit is already atomic in the store. So a composition of several transfers
+into one all-or-nothing workflow needs only a thin runner, and not a saga
+machine. An FX trade and a multi-leg settlement are both such a workflow.
+
+`workflow::run_transfers` commits the transfers in order. On the first failure
+it reverses the receipts it already committed, in last-in-first-out order,
+through `ledger.reverse(..)`:
 
 ```rust
 use kuatia::workflow::run_transfers;
@@ -328,11 +349,11 @@ let receipts = run_transfers(&ledger, &[
 .await?;
 ```
 
-If the pay fails, the deposit is reversed and the original error is returned; a
-failing reversal surfaces as `LedgerError::CompensationFailed`.
+If the pay fails, the runner reverses the deposit and returns the original
+error. A reversal that fails surfaces as `LedgerError::CompensationFailed`.
 
 ### Reversal
 
-`reverse()` creates a compensating transfer that consumes the original's
-created postings and recreates its consumed postings, undoing the operation
-while preserving the full audit trail.
+`reverse()` creates a compensating transfer. It consumes the postings that the
+original created and recreates the postings that the original consumed. So it
+undoes the operation and keeps the full audit trail.

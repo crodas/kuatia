@@ -14,24 +14,26 @@
 
 ## Context and Problem Statement
 
-ADR-0001 makes value *signable*: a posting may be negative ("offset
-position"). But "may be negative" is not a per-account truth. A customer
-wallet must never go negative, a credit line may go negative down to a
-limit, and a system/boundary account is unbounded by design. Something
-must decide, per account, whether a negative posting is allowed and how
-far. Where does that rule live, and what shape does it take?
+ADR-0001 makes value *signable*, so a posting can be negative, which is an
+"offset position". But "can be negative" is not one truth for every account. A
+customer wallet must never go negative. A credit line can go negative down to a
+limit. A system or boundary account is unbounded by design.
+
+Something must decide, per account, whether that account can hold a negative
+posting, and how far it can go. So where does that rule live, and what shape
+does it take?
 
 ## Decision Drivers
 
-* **Per-account semantics**: overdraft permission and floor differ by
-  account kind, not globally.
-* **Validation, not storage**: the rule belongs in the pure validator,
-  checked on every transfer.
-* **Closed, legible taxonomy**: a small set of named intents is easier to
-  reason about and audit than free-form flags.
-* **Boundary/system accounts**: deposits and withdrawals need an account
-  that may be arbitrarily negative (value entering or leaving the ledger)
-  without being a "bug."
+* **Per-account semantics**: the overdraft permission and the floor differ by
+  the kind of account, not across the whole ledger.
+* **Validation, not storage**: the rule belongs in the pure validator, which
+  checks it on every transfer.
+* **A closed, legible taxonomy**: a small set of named intents is easier to
+  reason about and to audit than a free-form flag.
+* **A boundary or system account**: a deposit and a withdrawal need an account
+  that can go negative without limit. Value enters or leaves the ledger there.
+  That must not read as a bug.
 
 ## Considered Options
 
@@ -47,10 +49,10 @@ Two fields on the account control negativity and bound.
 
 * Bad, because illegal combinations are representable (`allow_negative = false`
   with a non-zero floor) and must be guarded.
-* Bad, because intent is implicit. A reader cannot tell a "customer
-  wallet" from a "boundary account" from the fields alone.
-* Bad, because future kinds (e.g. distinct system vs. external semantics)
-  have no natural home.
+* Bad, because the intent stays implicit. A reader cannot tell a "customer
+  wallet" from a "boundary account" by the fields alone.
+* Bad, because a later kind has no natural home, and separate semantics for a
+  system account and an external account are one such kind.
 
 #### Option 2: Per-asset policy on each account
 
@@ -58,68 +60,73 @@ Policy varies by `(account, asset)`.
 
 **Pros:**
 
-* Good, because it allows an account to be NoOverdraft in one asset and a
-  credit line in another.
+* Good, because it lets one account be `NoOverdraft` in one asset and a credit
+  line in another.
 
 **Cons:**
 
-* Bad, because it multiplies configuration and validation surface for a
-  need the domain rarely has.
-* Bad, because it complicates the account model (policy is no longer an
-  account property but an account×asset matrix).
+* Bad, because it multiplies the configuration surface and the validation
+  surface, for a need that the domain has rarely.
+* Bad, because it complicates the account model. The policy is no longer a
+  property of an account and becomes a matrix of account against asset.
 
 #### Option 3: A closed `AccountPolicy` enum per account
 
-`NoOverdraft`, `CappedOverdraft { floor }`, `UncappedOverdraft`,
-`SystemAccount`, `ExternalAccount`. Only `NoOverdraft` forbids negative
-postings; the other four permit them; `CappedOverdraft` bounds them at
-`floor`; the rest are unbounded.
+The variants are `NoOverdraft`, `CappedOverdraft { floor }`,
+`UncappedOverdraft`, `SystemAccount` and `ExternalAccount`. Only `NoOverdraft`
+forbids a negative posting, and the other four permit one. `CappedOverdraft`
+bounds it at `floor`, and the rest are unbounded.
 
 **Pros:**
 
-* Good, because each variant names an intent (customer wallet, credit line, fee
-  pool, value boundary), making accounts self-documenting and auditable.
-* Good, because illegal states are unrepresentable (a floor only exists on
-  `CappedOverdraft`).
-* Good, because validation maps cleanly: reject a negative posting on
-  `NoOverdraft`; enforce `floor` on `CappedOverdraft`; allow the rest.
+* Good, because each variant names an intent: a customer wallet, a credit line,
+  a fee pool, a value boundary. An account then documents itself, and an audit
+  can read it.
+* Good, because an illegal state has no representation. A floor exists on
+  `CappedOverdraft` alone.
+* Good, because validation maps onto it cleanly. Reject a negative posting on
+  `NoOverdraft`. Enforce `floor` on `CappedOverdraft`. Allow the rest.
 
 **Cons:**
 
-* Bad, because adding a new policy is an enum change (a deliberate,
-  reviewed event rather than a config tweak).
-* Bad, because per-asset variation is not expressible without modeling it
-  separately.
+* Bad, because a new policy means a change to the enum. That is a deliberate
+  event that someone reviews, rather than a change to a configuration file.
+* Bad, because the model cannot express a per-asset variation. Something must
+  model that on its own.
 
 ## Decision Outcome
 
-Chosen option: **Option 3, a closed `AccountPolicy` enum per account**,
-because it makes account intent explicit and auditable, keeps illegal
-states unrepresentable, and maps directly onto the two validation rules
-(negative-posting permission and floor). `SystemAccount` and
-`ExternalAccount` give deposits and withdrawals a principled home (value
-boundaries that may run arbitrarily negative), rather than treating an
-unbounded negative as an exception.
+Chosen option: **Option 3, a closed `AccountPolicy` enum per account**. It makes
+the intent of an account explicit, and an audit can read it. It leaves an
+illegal state with no representation. It maps directly onto the two validation
+rules, which are the permission for a negative posting and the floor.
+
+`SystemAccount` and `ExternalAccount` give a deposit and a withdrawal a
+principled home. They are value boundaries that can go negative without limit.
+So an unbounded negative is not an exception here.
 
 ### Positive Consequences
 
-* Validation is a small match on the policy: `validate_and_plan` rejects a
-  negative posting on `NoOverdraft` and enforces the `CappedOverdraft` floor;
-  other policies skip the floor check.
-* Accounts document their own risk posture; an audit can read intent from
-  the type.
+* Validation is a small match on the policy. `validate_and_plan` rejects a
+  negative posting on `NoOverdraft` and enforces the `CappedOverdraft` floor.
+  Another policy skips the floor check.
+* An account documents its own risk posture, and an audit can read the intent
+  from the type.
 
 ### Negative Consequences
 
-* New account kinds require an enum (and validation) change. This is
-  intentional, but not a runtime or config change.
-* Per-asset overdraft, if ever needed, must be modeled on top of this
-  rather than for free.
-* The `CappedOverdraft` floor is only *best-effort* under concurrency, see
+* A new kind of account needs a change to the enum and to the validation. That
+  is deliberate. It is not a change at runtime and not a change to a
+  configuration file.
+* A per-asset overdraft, if anything ever needs one, must sit on top of this
+  model. It does not come free.
+* The `CappedOverdraft` floor is *best-effort* alone under concurrency. See
   [ADR-0003](0003-dumb-storage-saga-recovery.md).
 
 ## Links
 
-* Refines [ADR-0001](0001-modified-utxo-signed-postings.md) (signed postings).
-* Floor-under-concurrency tradeoff: [ADR-0003](0003-dumb-storage-saga-recovery.md).
+* Refines [ADR-0001](0001-modified-utxo-signed-postings.md), which gives the
+  signed postings.
+* The tradeoff for the floor under concurrency:
+  [ADR-0003](0003-dumb-storage-saga-recovery.md).
 * Background: [accounts.md](../accounts.md).

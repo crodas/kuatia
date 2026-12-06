@@ -8,138 +8,136 @@
 
 ## Context and Problem Statement
 
-A ledger must record value movements so that the result is auditable,
-supports multiple assets, behaves well under concurrency, and can
-represent overdraft or credit lines. How should value be represented at
-rest? The naïve answer, a mutable balance field per `(account, asset)`,
-throws away history and turns every account into a write-contended hot
-row. We want double-entry *safety* (`Σ debits = Σ credits`) without the
-brittleness of mutable running totals.
+A ledger must record value movements. The result must be auditable, must support
+many assets, must behave well under concurrency, and must represent an overdraft
+or a credit line. So how does a ledger hold value at rest?
+
+The naive answer is a mutable balance field per `(account, asset)`. That answer
+throws away history. It also turns every account into a hot row that writers
+contend on. We want double-entry *safety*, `Σ debits = Σ credits`, and we do not
+want the brittleness of a total that the ledger updates in place.
 
 ## Decision Drivers
 
-* **Auditability**: the full financial state should be reconstructible
-  by replaying recorded events, with no "trust me" mutable totals.
-* **Multi-asset**: one model for many assets, not a balance column per
-  asset.
-* **Concurrency**: avoid a single hot balance row that serializes all
-  activity on an account.
-* **Conservation as a structural property**: make "nothing is created
-  or destroyed" a checkable invariant, not a convention.
-* **Overdraft / credit**: represent a negative position naturally,
-  bounded by an account policy.
-* **Embeddability**: pure, deterministic core logic with no database
-  arithmetic.
+* **Auditability**: a replay of the recorded events must reconstruct the full
+  financial state. No mutable total asks a reader to trust it.
+* **Multi-asset**: one model for many assets, not a balance column per asset.
+* **Concurrency**: avoid a single hot balance row that serializes all activity
+  on an account.
+* **Conservation as a structural property**: make "nothing is created or
+  destroyed" a checkable invariant rather than a convention.
+* **Overdraft and credit**: represent a negative position naturally, with an
+  account policy as its bound.
+* **Embeddability**: pure, deterministic core logic with no database arithmetic.
 
 ## Considered Options
 
 #### Option 1: Mutable balance fields per `(account, asset)`
 
-A row holds the current balance; each transfer reads, mutates, and
-writes it.
+A row holds the current balance. Each transfer reads it, mutates it and writes
+it back.
 
 **Pros:**
 
-* Good, because balance reads are O(1): just read the column.
+* Good, because a balance read is O(1). It reads one column.
 * Good, because it is the most familiar model.
 
 **Cons:**
 
-* Bad, because history is lost: you cannot audit how a balance was
-  reached without a separate, independently-trusted journal.
-* Bad, because the balance row is a concurrency hot spot; every transfer
-  on an account contends on it.
-* Bad, because conservation is a convention enforced by application
-  code, not a property of the data.
+* Bad, because the model loses history. You cannot audit how a balance arrived
+  at its value, unless a separate journal that you trust on its own records it.
+* Bad, because the balance row is a concurrency hot spot. Every transfer on an
+  account contends on it.
+* Bad, because conservation is a convention that application code enforces. The
+  data does not hold it as a property.
 
 #### Option 2: Classic (Bitcoin-style) UTXO, non-negative outputs
 
-Value is held as immutable outputs that are consumed and created;
-outputs cannot be negative.
+The model holds value as immutable outputs. A transfer consumes them and creates
+them. An output cannot be negative.
 
 **Pros:**
 
-* Good, because it is auditable (consume/create history) and avoids a
-  hot row.
-* Good, because conservation is naturally expressible
-  (`sum in == sum out`).
+* Good, because it is auditable, through the history of what it consumed and
+  created, and it avoids a hot row.
+* Good, because the model expresses conservation naturally, as
+  `sum in == sum out`.
 
 **Cons:**
 
-* Bad, because non-negative outputs cannot represent overdraft or credit
-  lines.
-* Bad, because the Bitcoin model carries scripting/locking machinery
-  irrelevant to an accounting ledger.
+* Bad, because a non-negative output cannot represent an overdraft or a credit
+  line.
+* Bad, because the Bitcoin model carries script and lock machinery that an
+  accounting ledger does not need.
 
 #### Option 3: Signed postings ("modified UTXO")
 
-Value is held as **signed postings**: an immutable, signed amount of one
-asset owned by one account, with a lifecycle
-(`Active → PendingInactive → Inactive`). A transfer **consumes**
-postings and **creates** postings; a posting may be **negative** (an
-"offset position") to represent an overdraft.
+The model holds value as **signed postings**. A posting is an immutable, signed
+amount of one asset, and one account owns it. It has a lifecycle:
+`Active → PendingInactive → Inactive`. A transfer **consumes** postings and
+**creates** postings. A posting can be **negative**, which is an "offset
+position", and that represents an overdraft.
 
 **Pros:**
 
-* Good, because it keeps full history and is auditable by replaying the
-  transfer log; balances are *projections* over `Active` postings and
-  are never stored.
-* Good, because conservation is enforced directly:
-  `sum(consumed) == sum(created)` per asset on every committed transfer
-  (`validate_and_plan`, `ConservationViolation`).
-* Good, because it is multi-asset by construction (a posting names its
-  asset).
-* Good, because there is no hot balance row: different postings of the
-  same account can be touched independently, enabling UTXO-style
-  concurrency and future sharding.
-* Good, because overdraft is just a negative posting, bounded by account
-  policy (`NoOverdraft`, `CappedOverdraft { floor }`,
-  `UncappedOverdraft`, and so on).
+* Good, because it keeps the full history. A replay of the transfer log audits
+  it. A balance is a *projection* over the `Active` postings, and the ledger
+  never stores one.
+* Good, because the model enforces conservation directly. Every committed
+  transfer satisfies `sum(consumed) == sum(created)` per asset, through
+  `validate_and_plan` and `ConservationViolation`.
+* Good, because it is multi-asset by construction, since a posting names its
+  asset.
+* Good, because there is no hot balance row. Two postings of one account can
+  move on their own, which allows UTXO-style concurrency and a later sharding.
+* Good, because an overdraft is only a negative posting, and an account policy
+  bounds it: `NoOverdraft`, `CappedOverdraft { floor }`, `UncappedOverdraft`,
+  and so on.
 
 **Cons:**
 
-* Bad, because a balance is computed (sum over `Active` postings), not
-  read: a read cost the store must support efficiently.
-* Bad, because the word *posting* (a noun: a value fragment) collides
-  with the accounting verb "to post", a documented source of confusion.
-* Bad, because spending requires **posting selection** and change-making
-  (greedy largest-first), machinery a mutable-balance model would not
-  need.
+* Bad, because the ledger computes a balance as a sum over the `Active` postings
+  and does not read one. That is a read cost the store must carry efficiently.
+* Bad, because the word *posting* is a noun here, a value fragment, and it
+  collides with the accounting verb "to post". The documents record that source
+  of confusion.
+* Bad, because a spend needs **posting selection**, and it must make change, by
+  greedy largest-first. A mutable-balance model needs neither.
 
 ## Decision Outcome
 
-Chosen option: **Option 3, signed postings ("modified UTXO")**, because
-it is the only option that delivers auditability, a hot-row-free
-concurrency model, and natural overdraft, while making per-asset
-conservation a structural, checkable invariant. The "modification" over
-classic UTXO is precisely that postings may be negative (offset
-positions) and there is no scripting layer.
+Chosen option: **Option 3, signed postings ("modified UTXO")**. It is the only
+option that delivers auditability, a concurrency model with no hot row, and
+natural overdraft. It also makes per-asset conservation a structural, checkable
+invariant.
+
+The "modification" over classic UTXO is exactly this: a posting can be negative,
+which is an offset position, and there is no script layer.
 
 ### Positive Consequences
 
-* The transfer log (`TransferStore` of `EnvelopeRecord`s) is the
-  append-only source of truth; balances are derived, so they cannot
-  silently diverge.
-* Double-entry safety is enforced in the pure core and testable with
-  golden vectors, independent of any storage backend.
-* The posting lifecycle (Active/PendingInactive/Inactive) gives the saga
-  a place to reserve inputs without mutating balances. See ADR-0002 and
+* The transfer log, a `TransferStore` of `EnvelopeRecord`s, is the append-only
+  source of truth. A balance is derived, so it cannot diverge quietly.
+* The pure core enforces double-entry safety, and golden vectors can test it,
+  apart from any storage backend.
+* The posting lifecycle, `Active`, `PendingInactive` and `Inactive`, gives the
+  saga a place to reserve inputs with no mutation of a balance. See ADR-0002 and
   ADR-0003.
 
 ### Negative Consequences
 
-* Balance queries sum over `Active` postings; the store indexes
-  `(owner, asset, status)` to keep this cheap, and all such arithmetic
-  is done in Rust with checked operations (never in SQL).
-* Posting selection / change-making is required on the spend path.
-* Terminology must be taught: see
-  [accounting-mapping.md](../accounting-mapping.md) for the
-  classical-accounting to Kuatia mapping and the noun/verb caveat.
+* A balance query sums over the `Active` postings. The store indexes
+  `(owner, asset, status)` to keep that cheap. Rust does all of that arithmetic
+  with checked operations, and SQL does none of it.
+* The spend path needs posting selection, and it must make change.
+* A reader must learn the terminology. See
+  [accounting-mapping.md](../accounting-mapping.md) for the mapping from
+  classical accounting onto Kuatia, and for the noun and verb caveat.
 
 ## Links
 
-* Refined by [ADR-0002](0002-saga-commit-pipeline.md) (how postings are
-  committed) and [ADR-0003](0003-dumb-storage-saga-recovery.md) (the
-  storage/commit contract).
+* Refined by [ADR-0002](0002-saga-commit-pipeline.md), which says how the ledger
+  commits a posting, and by [ADR-0003](0003-dumb-storage-saga-recovery.md),
+  which gives the storage and commit contract.
 * Background: [accounting-mapping.md](../accounting-mapping.md),
   [glossary.md](../glossary.md), [accounts.md](../accounts.md).

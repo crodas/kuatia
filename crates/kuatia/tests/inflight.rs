@@ -1,7 +1,7 @@
 //! Integration tests for inflight holds (authorize / confirm / void).
 //!
-//! The running example is the ADR's confirmed trade between A and B with a fee
-//! account, spanning two assets:
+//! The example here is the confirmed trade of the record, between A and B with
+//! a fee account, over two assets:
 //!
 //! ```text
 //! A -> B   -> 100 EUR
@@ -10,8 +10,8 @@
 //! B -> fee ->   1 EUR
 //! ```
 //!
-//! Authorized, the funds park in per-destination holding accounts; `fee`'s hold
-//! collects EUR from B and BTC from A.
+//! Once authorized, the funds park in per-destination holding accounts. The
+//! hold of `fee` collects EUR from B and BTC from A.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,8 +19,8 @@ use std::sync::Arc;
 use kuatia::prelude::*;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
-/// tests register these same ids, so building the row here is equivalent to
-/// reading it back from the registry.
+/// tests register these same ids. So a row built here is equivalent to one read
+/// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
     Amount: From<(V, Arc<Asset>)>,
@@ -65,8 +65,8 @@ async fn deposit(ledger: &Arc<Ledger>, to: AccountId, asset: AssetId, amount: i6
     ledger.commit(t).await.unwrap();
 }
 
-/// A ledger with accounts A, B, fee, external; A holds 100 EUR + 1 BTC, B holds
-/// 10 BTC + 1 EUR.
+/// A ledger with accounts A, B, fee and external. A holds 100 EUR plus 1 BTC,
+/// and B holds 10 BTC plus 1 EUR.
 async fn setup() -> Arc<Ledger> {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
     for id in [1, 2, 3] {
@@ -113,7 +113,7 @@ async fn bal(ledger: &Arc<Ledger>, account: AccountId, asset: AssetId) -> i128 {
 }
 
 /// A one-movement confirm set, built with the same `.pay()` interface as a
-/// transfer: `from` is the leg's funder, `to` its destination.
+/// transfer. `from` is the funder of the leg, and `to` is its destination.
 fn confirm_one(from: AccountId, to: AccountId, asset: AssetId, amount: i64) -> Transfer {
     TransferBuilder::new()
         .pay(from, to, money(asset, amount))
@@ -121,8 +121,8 @@ fn confirm_one(from: AccountId, to: AccountId, asset: AssetId, amount: i64) -> T
         .unwrap()
 }
 
-/// After authorize, funds leave the payers and sit in the holds; the payers'
-/// balances drop to zero and nothing has reached the destinations yet.
+/// After an authorize, funds leave the payers and sit in the holds. The
+/// balances of the payers drop to zero, and the destinations have nothing yet.
 #[tokio::test]
 async fn authorize_parks_funds_in_holds() {
     let ledger = setup().await;
@@ -155,7 +155,7 @@ async fn authorize_parks_funds_in_holds() {
     assert_eq!(total_held, total_auth);
 }
 
-/// Confirming the whole transaction settles every leg to its destination and
+/// A confirm of the whole transaction settles every leg to its destination and
 /// closes the holds. The net result equals the original trade.
 #[tokio::test]
 async fn confirm_all_settles_to_destinations() {
@@ -175,8 +175,8 @@ async fn confirm_all_settles_to_destinations() {
     assert_eq!(status.state, InflightState::Confirmed);
 }
 
-/// Voiding returns every held posting to the funder recorded in the leg table,
-/// including the multi-asset fee hold funded by two different accounts.
+/// A void returns every held posting to the funder the leg table records. That
+/// covers the multi-asset fee hold, which two different accounts funded.
 #[tokio::test]
 async fn void_returns_funds_to_funders() {
     let ledger = setup().await;
@@ -197,7 +197,7 @@ async fn void_returns_funds_to_funders() {
     assert_eq!(status.state, InflightState::Voided);
 }
 
-/// A partial confirm delivers a slice and leaves the remainder held. Confirming
+/// A partial confirm delivers a slice and leaves the rest held. A confirm of
 /// the rest drains and closes the hold.
 #[tokio::test]
 async fn partial_confirm_then_confirm_remainder() {
@@ -238,8 +238,8 @@ async fn partial_confirm_then_confirm_remainder() {
     );
 }
 
-/// A partial confirm followed by a void: the slice reaches the destination and
-/// the remainder returns to the funder.
+/// A partial confirm and then a void. The slice reaches the destination, and
+/// the rest returns to the funder.
 #[tokio::test]
 async fn partial_confirm_then_void_remainder() {
     let ledger = setup().await;
@@ -269,7 +269,7 @@ async fn partial_confirm_then_void_remainder() {
     assert_eq!(status.state, InflightState::Mixed);
 }
 
-/// Confirming more than is held is rejected. The `NoOverdraft` hold makes
+/// A confirm of more than is held is rejected. The `NoOverdraft` hold makes
 /// over-confirmation impossible.
 #[tokio::test]
 async fn over_confirm_is_rejected() {
@@ -312,7 +312,7 @@ async fn batch_confirm_multiple_legs() {
     assert_eq!(status.state, InflightState::PartiallyConfirmed);
 }
 
-/// Confirming a movement whose `(from, to, asset)` matches no leg is rejected.
+/// A confirm of a movement whose `(from, to, asset)` has no leg is rejected.
 #[tokio::test]
 async fn confirm_unknown_leg_is_rejected() {
     let ledger = setup().await;
@@ -326,9 +326,9 @@ async fn confirm_unknown_leg_is_rejected() {
     assert!(matches!(err, LedgerError::InflightLegNotFound { .. }));
 }
 
-/// A destination can hold several concurrent inflights (one per distinct trade,
-/// each under its own subaccount), but the *same* trade cannot be authorized
-/// twice while open (its holds already exist).
+/// A destination can hold several inflights at once, one per distinct trade,
+/// each under its own subaccount. The *same* trade cannot be authorized twice
+/// while it is open, because its holds are already there.
 #[tokio::test]
 async fn concurrent_inflights_per_account() {
     let ledger = setup().await;
@@ -378,7 +378,8 @@ async fn reauthorize_after_settlement() {
     assert_eq!(bal(&ledger, fee(), eur()).await, 31);
 }
 
-/// Operating on a non-inflight or unknown transfer id is a clean error.
+/// A call against a transfer id that is unknown, or not an inflight, is a clean
+/// error.
 #[tokio::test]
 async fn unknown_inflight_is_an_error() {
     let ledger = setup().await;
@@ -389,8 +390,8 @@ async fn unknown_inflight_is_an_error() {
     ));
 }
 
-/// Balances are always segregated by subaccount: the account query lists the
-/// main subaccount and each open hold separately, never summed.
+/// Balances are always segregated by subaccount. The account query lists the
+/// main subaccount and each open hold separately, and never sums them.
 #[tokio::test]
 async fn balances_are_segregated_by_subaccount() {
     let ledger = setup().await;
@@ -431,8 +432,8 @@ async fn a_hold_without_an_expiry_is_never_swept() {
     assert_eq!(bal(&ledger, a(), eur()).await, 0, "funds are still held");
 }
 
-/// An expiry in the future is a permission, not a schedule: nothing moves until
-/// the sweep runs with a clock past it.
+/// An expiry in the future is a permission and not a schedule. Nothing moves
+/// until the sweep runs with a clock past it.
 #[tokio::test]
 async fn a_hold_is_swept_only_once_its_expiry_has_passed() {
     let ledger = setup().await;
@@ -481,8 +482,8 @@ async fn expiry_returns_the_remainder_and_leaves_confirmations() {
     );
 }
 
-/// Sweeping twice is not an error and moves nothing the second time: the holds
-/// are drained and closed, so there is no inflight left to find.
+/// A second sweep is not an error, and it moves nothing. The holds are drained
+/// and closed, so no inflight is left to find.
 #[tokio::test]
 async fn sweeping_twice_moves_nothing_the_second_time() {
     let ledger = setup().await;

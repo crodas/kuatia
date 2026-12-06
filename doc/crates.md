@@ -40,7 +40,7 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `Envelope::reference()` | The caller's reference bytes from the reserved key, or `None`. Bytes, not a string: a caller writing the metadata map directly is not held to UTF-8 |
 | `ValueDate` | The day an entry takes effect, as days since 1970-01-01. A calendar day rather than an instant, so no timezone shifts it. `ValueDate::new(y, m, d)` rejects a date that does not exist |
 | `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` allows overdraft by default; `Account::debit_must_not_exceed_credit(id)` forbids it; `Account::forbids_overdraft()` queries the constraint |
-| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (when set, the account's debits may not exceed its credits: balance stays `>= 0`, no negative postings) |
+| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (when set, the account's debits must not exceed its credits: the balance stays `>= 0` and the account holds no negative posting) |
 | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form key-value data |
 | `Receipt` | Confirmation of a committed transfer (contains `transfer_id`) |
 | `AutoId` | Snowflake-inspired i64 ID generator: `[0][40-bit ms][23-bit CRC32 or counter]`. The ms field counts from `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), giving ~34.8 years forward. Lives in `kuatia-types::autoid` |
@@ -66,32 +66,33 @@ graph TD
 
 1. **Non-empty**: transfer must consume or create at least one posting
 2. **No duplicate consumes**: each posting consumed at most once
-3. **Posting existence**: every consumed posting exists in the immutable table
-   (a `Posting` carries no state, so double-spend safety is enforced by the
-   commit transaction's own delete, not here)
-4. **Account existence & lifecycle**: all referenced accounts exist, not
-   frozen, not closed
+3. **Posting existence**: every consumed posting exists in the immutable table.
+   A `Posting` carries no state, so the commit transaction's own delete gives
+   double-spend safety, and this step does not
+4. **Account existence & lifecycle**: all referenced accounts exist, not frozen,
+   not closed
 5. **Snapshot pinning**: account snapshots (if provided) must match current
    state
-6. **Book policy**: when a book is loaded, referenced assets/accounts/flags
-   must be allowed by the book
+6. **Book policy**: when a book is loaded, referenced assets/accounts/flags must
+   be allowed by the book
 7. **Per-asset conservation**: `sum(consumed) == sum(created)` for each asset
-8. **Negative posting restriction**: negative postings forbidden only on
-   accounts that forbid overdraft (the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag is
-   set); allowed on overdraft-permitting accounts
+8. **Negative posting restriction**: negative postings forbidden only on an
+   account that forbids overdraft, which is an account with the
+   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that permits overdraft can
+   hold one
 9. **Balance-constraint enforcement**: for an account that forbids overdraft,
-    the projected balance stays `>= 0`
+   the projected balance stays `>= 0`
 
-Output is a `Plan` containing `transfer_id`, `postings_to_deactivate`, and
+The output is a `Plan`. It holds `transfer_id`, `postings_to_deactivate` and
 `postings_to_create`.
 
 ---
 
 ## kuatia
 
-Async resource layer, and the only crate an application depends on: it
-re-exports `kuatia-core`, `kuatia-types` and `kuatia-storage`, so the crates
-below it are reachable without being named in a manifest.
+The async resource layer, and the only crate that an application depends on. It
+re-exports `kuatia-core`, `kuatia-types` and `kuatia-storage`. So a caller
+reaches the crates below it, and names none of them in a manifest.
 
 ### Features
 
@@ -125,16 +126,18 @@ let ledger = Ledger::connect("postgres://user:pass@host/db").await?;
 ```
 
 `Ledger::connect` installs the driver, connects a one-connection pool and
-applies the schema. Pass a `SqlStore` built from your own pool to `Ledger::new`
-to size it yourself; `SqlStore::connect` documents the two traps that costs you.
+applies the schema. To size the pool yourself, build a `SqlStore` from your own
+pool and pass it to `Ledger::new`. `SqlStore::connect` documents the two traps
+that you then take on.
 
 ### Ledger API
 
 #### Commit (atomic)
 
-`commit(transfer)` resolves the intent into an envelope (read-only), validates it
-in the pure core, then applies the effects through `store.commit_envelope(..)` in
-one transaction. The store re-checks the stateful guards inside it:
+`commit(transfer)` resolves the intent into an envelope (read-only), validates
+it in the pure core, then applies the effects through
+`store.commit_envelope(..)` in one transaction. The store re-checks the stateful
+guards inside it:
 
 ```mermaid
 graph LR
@@ -156,12 +159,11 @@ A crash leaves no half-applied state, so there is no recovery step.
 
 #### Intent Layer
 
-Transfers are built via `TransferBuilder` and committed with
-`ledger.commit(transfer)`:
+`TransferBuilder` builds a transfer, and `ledger.commit(transfer)` commits it:
 
 | Builder method | Description |
 |---------------|-------------|
-| `.pay(from, to, amount)` | Single movement between accounts. `amount` is anything convertible into an [`Amount`](#amount) |
+| `.pay(from, to, amount)` | Single movement between accounts. `amount` is anything convertible into an [`Amount`](glossary.md#amount) |
 | `.deposit(to, amount, external)` | Two movements: offset on external + credit on target |
 | `.withdraw(from, amount, external)` | Single movement from account to external |
 | `.movement(from, to, amount)` | Raw movement for custom operations |
@@ -199,9 +201,9 @@ Transfers are built via `TransferBuilder` and committed with
 ### Store Trait
 
 The `Store` trait is a composite of focused sub-traits. A transfer commits
-atomically through `CommitStore`; the remaining posting/account write methods are
-dumb instructions returning the number of affected rows (`u64`), used by reads
-and setup.
+atomically through `CommitStore`. The other posting and account write methods
+are simple instructions that return the number of affected rows, as a `u64`. A
+read and a setup step use them.
 
 ```mermaid
 graph TB
@@ -218,10 +220,11 @@ graph TB
   `get_account_history`, `list_accounts`; a version is appended only by
   `CommitStore::commit_transition`
 - **`PostingStore`**: `get_postings`, `get_posting_states`,
-  `get_postings_by_account(account, sub?, asset?, filter)`, `query_postings(query)`,
-  `live_balance(account, asset) -> Amount` (the one read a backend may compute
-  itself, because it can do so exactly, ADR-0024). All reads: a posting is
-  written only by `CommitStore`
+  `get_postings_by_account(account, sub?, asset?, filter)`,
+  `query_postings(query)`, `live_balance(account, asset) -> Amount`. That last
+  one is the single read a backend can compute itself, because it can do so
+  exactly (ADR-0024). These are all reads, because only `CommitStore` writes a
+  posting
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
   `query_transfers`
 - **`CommitStore`**: `commit_envelope(request) -> CommitOutcome`,
@@ -229,18 +232,24 @@ graph TB
   boundary (ADR-0023)
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`
-- **`AssetStore`**: `create_asset`, `get_asset`, `get_asset_by_code`, `list_assets`
+- **`AssetStore`**: `create_asset`, `get_asset`, `get_asset_by_code`,
+  `list_assets`
 - **`BookStore`**: `create_book`, `get_book`, `list_books`
 
-A commit is one `commit_envelope` transaction, not a sequence of primitives, so
-crash-safety comes from the transaction rather than write-ahead recovery, and it
-is the only way a posting is ever written.
+A commit is one `commit_envelope` transaction and not a sequence of primitives.
+So crash-safety comes from the transaction rather than from write-ahead
+recovery. It is also the only way the ledger ever writes a posting.
 
 #### Derived posting state
 
-State is live-index membership: in it, the posting is `Live`; in the immutable
-table only, `Spent`; in neither, `Missing`. The posting row itself never
-changes, and only a commit moves one between the two tables.
+A posting's state is its live-index membership:
+
+- In the live index, the posting is `Live`.
+- In the immutable table alone, it is `Spent`.
+- In neither table, it is `Missing`.
+
+The posting row itself never changes, and only a commit moves one between the
+two tables.
 
 ```mermaid
 stateDiagram-v2
@@ -248,16 +257,18 @@ stateDiagram-v2
     Live --> Spent: commit consumes it
 ```
 
-Deleting the consumed live row inside the commit transaction is the atomic
-single-winner claim, so two commits cannot both spend a posting: the one whose
-delete affects no row is refused with `CommitRejection::DoubleSpend`. See
+The delete of the consumed live row inside the commit transaction is the atomic
+single-winner claim. So two commits cannot both spend a posting. The commit
+whose delete affects no row is refused with `CommitRejection::DoubleSpend`. See
 [ADR-0025](adr/0025-one-live-set-no-reservations.md).
 
-Balance computation lives in the Ledger, not the Store: `balance_exact` asks the
-store for one exact aggregate (`PostingStore::live_balance`, ADR-0024) and
-`balance` folds a tail on top of a cache point. Cache maintenance sits apart on
-`ledger.projection()`, and `ProjectionConfig` tunes it; neither affects what a
-balance says, only how fast it is read (ADR-0019).
+Balance computation lives in the Ledger and not in the Store. `balance_exact`
+asks the store for one exact aggregate, which is `PostingStore::live_balance`
+(ADR-0024). `balance` folds a tail on top of a cache point.
+
+Cache maintenance sits apart, on `ledger.projection()`, and `ProjectionConfig`
+tunes it. Neither one affects what a balance says. They affect only the speed of
+the read (ADR-0019).
 
 ### Error Hierarchy
 
@@ -284,18 +295,21 @@ StoreError
 └── Misconfigured(String)   // backend setup missing, retrying will not fix it
 ```
 
-`StoreError` is IO-only (`NotFound`, `Internal`). The atomic `commit_envelope`
-reports a domain refusal as an `Ok(CommitOutcome::Rejected(CommitRejection))`
-value (double-spend, frozen, closed, overdraft) that the ledger maps to a
-`LedgerError`; the remaining count-returning writes (`create_account`,
-`create_book`) report a count and the caller derives meaning from it.
+`StoreError` carries IO only, as `NotFound` and `Internal`. The atomic
+`commit_envelope` reports a domain refusal as an
+`Ok(CommitOutcome::Rejected(CommitRejection))` value. The refusal is a
+double-spend, a frozen account, a closed account or an overdraft. The ledger
+maps that value to a `LedgerError`.
+
+The other writes return a count, and those are `create_account` and
+`create_book`. The caller reads what the count says.
 
 ### Multi-Transfer Composition
 
-`workflow::run_transfers(ledger, transfers)` commits the transfers in order and,
-on the first failure, reverses the already-committed receipts LIFO via
-`ledger.reverse(..)`. Each single commit is already atomic in the store, so this
-is a plain runner, not a saga VM.
+`workflow::run_transfers(ledger, transfers)` commits the transfers in order. On
+the first failure it reverses the receipts it already committed, in
+last-in-first-out order, through `ledger.reverse(..)`. Each single commit is
+already atomic in the store, so this is a plain runner and not a saga machine.
 
 ```rust
 use kuatia::workflow::run_transfers;
@@ -307,5 +321,6 @@ let receipts = run_transfers(&ledger, &[
 .await?;
 ```
 
-If a transfer fails, the committed ones are reversed and the original error is
-returned; a failing reversal surfaces as `LedgerError::CompensationFailed`.
+If a transfer fails, the runner reverses the committed ones and returns the
+original error. A reversal that fails surfaces as
+`LedgerError::CompensationFailed`.

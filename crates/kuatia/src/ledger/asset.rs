@@ -11,8 +11,8 @@ use kuatia_storage::error::StoreError;
 use super::Ledger;
 use crate::error::LedgerError;
 
-/// Tries before a minted id is given up on. Each attempt is one read, and a
-/// clash needs a fresh millisecond or counter step, so a handful is plenty.
+/// Tries before a minted id is given up on. Each try is one read, and a clash
+/// needs a fresh millisecond or counter step, so a handful is plenty.
 const MINT_ATTEMPTS: usize = 8;
 
 /// Ids for assets come from the same generator accounts and books use, folded
@@ -20,10 +20,10 @@ const MINT_ATTEMPTS: usize = 8;
 /// low timestamp bits, which is what makes two registrations in one process
 /// differ.
 ///
-/// Masked to 31 bits because the `asset` columns are a 4-byte signed integer:
-/// an id above that range still round-trips, since the bind and the read cast
-/// the same way, but it sits in the table as a negative number, which is a trap
-/// for anything that later reads the column as a magnitude.
+/// Masked to 31 bits because the `asset` columns are a 4-byte signed integer.
+/// An id above that range still round-trips, because the bind and the read cast
+/// the same way. It sits in the table as a negative number, which is a trap for
+/// anything that later reads the column as a magnitude.
 fn next_asset_id() -> u32 {
     static IDS: AutoId = AutoId::new();
     (IDS.next() as u32) & 0x7fff_ffff
@@ -39,17 +39,17 @@ impl Ledger {
         Ok(())
     }
 
-    /// The asset with this code, registering it if the ledger has not seen it
-    /// before: `ledger.asset("EUR", "\u{20ac}", 2)`.
+    /// The asset with this code. It registers the asset if the ledger has not
+    /// seen it before: `ledger.asset("EUR", "\u{20ac}", 2)`.
     ///
     /// Idempotent, so setup code calls it unconditionally. A code already
-    /// registered with other metadata is [`LedgerError::AssetRedefined`] rather
-    /// than either definition quietly winning: the stored precision is what
-    /// every amount recorded against the asset was written at, and a row is
+    /// registered with other metadata is [`LedgerError::AssetRedefined`], and
+    /// neither definition quietly wins. The stored precision is what every
+    /// amount recorded against the asset was written at, and a row is
     /// immutable.
     ///
-    /// The id is minted here, the way an account's or a book's is, because the
-    /// code is what a caller names and the id is what storage carries
+    /// The id is minted here, the way the id of an account or a book is. The
+    /// code is what a caller names, and the id is what storage carries
     /// (ADR-0030). Pass an id instead through
     /// [`create_asset`](Self::create_asset) to choose it.
     pub async fn asset(
@@ -113,8 +113,8 @@ impl Ledger {
     /// Fetch a registered asset, cached for the life of the process.
     ///
     /// A registry row never changes, so a hit is always current. A miss is
-    /// never cached: an asset registered after a failed lookup would otherwise
-    /// stay missing.
+    /// never cached. An asset registered after a failed lookup would otherwise
+    /// stay absent.
     pub async fn asset_by_id(&self, id: impl Into<AssetId>) -> Result<Arc<Asset>, LedgerError> {
         let id = &id.into();
         if let Some(asset) = self.assets.read().await.get(id) {

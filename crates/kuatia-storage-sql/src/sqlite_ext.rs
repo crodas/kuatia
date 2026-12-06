@@ -1,18 +1,19 @@
 //! The SQLite money functions, registered as an auto-extension.
 //!
-//! SQLite has no 128-bit integer, so a money column stores the 16-byte
-//! order-preserving encoding from `kuatia-money` and this module teaches the
-//! engine to fold and print it. `kuatia_i128_sum` is what lets the overdraft
-//! floor be one aggregate row instead of one row per posting, and it is exact:
-//! it accumulates with `i128::checked_add` and raises rather than wrapping.
+//! SQLite has no 128-bit integer. So a money column stores the 16-byte
+//! order-preserving encoding from `kuatia-money`, and this module teaches the
+//! engine to fold and print it. `kuatia_i128_sum` is what makes the overdraft
+//! floor one aggregate row instead of one row per posting. It is also exact: it
+//! accumulates with `i128::checked_add`, and it raises instead of a wrap.
 //!
 //! Registration goes through `sqlite3_auto_extension` because `sqlx::Any` never
-//! exposes the underlying `sqlite3*` handle, so there is nowhere to hook a
-//! per-connection callback. That makes it process-global and one-way: every
-//! SQLite connection opened afterwards, by anyone in the process, sees these
+//! exposes the `sqlite3*` handle below it, so there is nowhere to hook a
+//! per-connection callback. That makes it process-global and one-way. Every
+//! SQLite connection opened after it, by anyone in the process, sees these
 //! functions, which is why the names are prefixed. It also has to happen before
-//! the first connection is opened; [`SqlStore::migrate`](crate::SqlStore::migrate)
-//! probes for the functions and reports a typed error if it did not.
+//! the first connection is opened;
+//! [`SqlStore::migrate`](crate::SqlStore::migrate) probes for the functions and
+//! reports a typed error if it did not.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Once;
@@ -32,9 +33,9 @@ static INSTALL_RC: AtomicI32 = AtomicI32::new(ffi::SQLITE_OK);
 /// Register the money functions with every SQLite connection this process opens
 /// from now on. Idempotent, and cheap to call again.
 ///
-/// Must run before the first connection is opened: a connection established
-/// earlier does not get the functions, and any statement naming one fails to
-/// prepare.
+/// Must run before the first connection is opened. A connection established
+/// earlier does not get the functions, and any statement that names one fails
+/// to prepare.
 pub fn install() -> Result<(), StoreError> {
     INSTALL.call_once(|| {
         let rc = unsafe { ffi::sqlite3_auto_extension(Some(entry_point)) };
@@ -112,13 +113,15 @@ unsafe extern "C" fn entry_point(
 
 /// The `kuatia_i128_sum` accumulator.
 ///
-/// The sum is held as raw bytes rather than an `i128` field on purpose:
-/// `sqlite3_aggregate_context` returns memory aligned for 8 bytes, not the 16 an
-/// `i128` wants, so a struct carrying one could not be read through the returned
-/// pointer on every target. They are *native* bytes, not the storage encoding,
-/// because SQLite hands back the allocation zeroed and zeroed native bytes are
-/// the zero this fold has to start from. The same 16 zero bytes read as a
-/// storage encoding would be `i128::MIN`.
+/// The sum is held as raw bytes rather than an `i128` field on purpose.
+/// `sqlite3_aggregate_context` returns memory aligned for 8 bytes, and not the
+/// 16 an `i128` wants. A struct with an `i128` field in it could then not be
+/// read through the returned pointer on every target.
+///
+/// They are *native* bytes, and not the storage encoding. SQLite hands back the
+/// allocation zeroed, and zeroed native bytes are the zero this fold has to
+/// start from. The same 16 zero bytes read as a storage encoding would be
+/// `i128::MIN`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Accumulator {
@@ -126,11 +129,11 @@ struct Accumulator {
     failed: c_int,
 }
 
-/// Report `message` as the failure of the running SQL statement.
+/// Report `message` as the failure of the SQL statement in progress.
 ///
 /// # Safety
 ///
-/// `ctx` must be the context SQLite passed to the enclosing callback.
+/// `ctx` must be the context SQLite passed to the callback around this call.
 unsafe fn fail(ctx: *mut ffi::sqlite3_context, message: &CStr) {
     unsafe { ffi::sqlite3_result_error(ctx, message.as_ptr(), -1) }
 }
@@ -140,7 +143,7 @@ unsafe fn fail(ctx: *mut ffi::sqlite3_context, message: &CStr) {
 ///
 /// # Safety
 ///
-/// `value` must be an argument SQLite passed to the enclosing callback.
+/// `value` must be an argument SQLite passed to the callback around this call.
 unsafe fn amount_arg(value: *mut ffi::sqlite3_value) -> Option<i128> {
     if unsafe { ffi::sqlite3_value_type(value) } != ffi::SQLITE_BLOB {
         return None;
@@ -157,12 +160,12 @@ unsafe fn amount_arg(value: *mut ffi::sqlite3_value) -> Option<i128> {
     Some(decode_storage_i128(&bytes))
 }
 
-/// Return a 16-byte amount as the result of the current call. `SQLITE_TRANSIENT`
-/// makes SQLite copy the buffer before this frame goes away.
+/// Return a 16-byte amount as the result of the current call.
+/// `SQLITE_TRANSIENT` makes SQLite copy the buffer before this frame goes away.
 ///
 /// # Safety
 ///
-/// `ctx` must be the context SQLite passed to the enclosing callback.
+/// `ctx` must be the context SQLite passed to the callback around this call.
 unsafe fn result_amount(ctx: *mut ffi::sqlite3_context, value: i128) {
     let bytes = encode_storage_i128(value);
     unsafe {
@@ -175,7 +178,7 @@ unsafe fn result_amount(ctx: *mut ffi::sqlite3_context, value: i128) {
     }
 }
 
-/// Fold one row into the running sum.
+/// Fold one row into the sum so far.
 ///
 /// # Safety
 ///
@@ -212,10 +215,10 @@ unsafe extern "C" fn sum_step(
     unsafe { std::ptr::write_unaligned(raw, acc) };
 }
 
-/// Produce the aggregate's result: the summed amount, or an error if any row
-/// was not a 16-byte amount or the running total left the `i128` range. An
-/// empty group sums to zero rather than to SQL `NULL`, so a caller can decode
-/// the result unconditionally.
+/// Produce the result of the aggregate, which is the summed amount. It is an
+/// error instead if any row was not a 16-byte amount, or if the total so far
+/// left the `i128` range. An empty group sums to zero rather than to SQL
+/// `NULL`, so a caller can decode the result unconditionally.
 ///
 /// # Safety
 ///
@@ -241,7 +244,7 @@ unsafe extern "C" fn sum_final(ctx: *mut ffi::sqlite3_context) {
 
 /// `kuatia_i128_from_text(TEXT) -> BLOB`: the decimal form of an amount to its
 /// stored encoding. Used by the migration that converts the old text columns,
-/// which is also what makes a missing installation fail at prepare time.
+/// which is also what makes an absent installation fail at prepare time.
 ///
 /// # Safety
 ///

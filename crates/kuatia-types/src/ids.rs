@@ -18,12 +18,13 @@ use std::fmt;
 /// subaccount of the same base id. Each `(id, sub)` is a full account record
 /// with its own flags and lifecycle. See ADR-0012 and ADR-0015.
 ///
-/// Both legs are stored as `i64` (they hash and persist as full `i64`), but the
-/// IBAN-style string form ([`Display`](fmt::Display) / [`FromStr`](std::str::FromStr))
-/// encodes only the low `ID_BITS` of `id` (a 63-bit snowflake never sets the
-/// sign bit) and the low `SUB_BITS` of `sub`. That is what lets the code fit in
-/// a fixed 20 characters. Values outside those ranges still hash, persist, and
-/// compare correctly, but do not round-trip through the string form.
+/// Both legs are stored as `i64`, and they hash and persist as a full `i64`.
+/// The IBAN-style string form ([`Display`](fmt::Display) /
+/// [`FromStr`](std::str::FromStr)) encodes the low `ID_BITS` of `id` and the
+/// low `SUB_BITS` of `sub` alone. A 63-bit snowflake never sets the sign bit.
+/// That is what lets the code fit in a fixed 20 characters. A value outside
+/// those ranges still hashes, persists and compares correctly, and it does not
+/// round-trip through the string form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AccountId {
     /// Base account id (a 63-bit snowflake; the sign bit is always 0).
@@ -34,15 +35,15 @@ pub struct AccountId {
     pub sub: i64,
 }
 
-/// Pairs an [`AccountId`] with a snapshot hash — the double-SHA256 of the
-/// account's state at a point in time. Stored on [`Transfer`](crate::Transfer)
-/// to record which account versions a transfer was executed against. Internal
-/// type — the public API uses [`AccountId`].
+/// Pairs an [`AccountId`] with a snapshot hash, which is the double-SHA256 of
+/// the state of that account at a point in time. Stored on
+/// [`Transfer`](crate::Transfer), to record the account versions a transfer ran
+/// against. An internal type: the public API uses [`AccountId`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSnapshotId {
     /// The account (subaccount) this snapshot belongs to.
     pub account: AccountId,
-    /// Double-SHA256 of the account's state at the time of the snapshot.
+    /// Double-SHA256 of the state of the account when the snapshot was taken.
     pub snapshot_id: [u8; 32],
 }
 
@@ -51,24 +52,24 @@ pub struct AccountSnapshotId {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AssetId(pub u32);
 
-/// Content-addressed transfer identifier — the double-SHA256 of the canonical
-/// serialization. This makes the id both the idempotency key and the
+/// Content-addressed transfer identifier: the double-SHA256 of the canonical
+/// serialization. That makes the id both the idempotency key and the
 /// tamper-evidence artifact.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TransferId(pub [u8; 32]);
 
-/// Uniquely identifies a posting within the ledger. The `(transfer, index)` pair
-/// ties every posting back to the transfer that created it, which is the basis
-/// of the provenance graph.
+/// Uniquely identifies a posting within the ledger. The `(transfer, index)`
+/// pair ties every posting back to the transfer that created it, which is what
+/// the provenance graph is built on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PostingId {
     /// The transfer that created this posting.
     pub transfer: TransferId,
-    /// Zero-based position within the transfer's created postings.
+    /// Zero-based position among the postings the transfer created.
     pub index: u16,
 }
 
-/// Identifies a book — a named scope for transfers.
+/// Identifies a book, which is a named scope for transfers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BookId(pub i64);
 
@@ -171,14 +172,14 @@ impl AssetId {
     }
 }
 
-/// The implicit book used when a transfer does not name one. Fixed so that two
-/// otherwise-identical transfers hash to the same [`TransferId`] — a random
+/// The implicit book a transfer takes when it names none. Fixed, so that two
+/// otherwise-identical transfers hash to the same [`TransferId`]. A random
 /// default would break content-addressed idempotency.
 pub const DEFAULT_BOOK: BookId = BookId(0);
 
 impl Default for BookId {
-    /// Deterministic: returns [`DEFAULT_BOOK`]. Use [`BookId::generate`] to mint
-    /// a fresh unique id for a real book.
+    /// Deterministic: returns [`DEFAULT_BOOK`]. Use [`BookId::generate`] to
+    /// mint a fresh unique id for a real book.
     fn default() -> Self {
         DEFAULT_BOOK
     }
@@ -190,9 +191,9 @@ impl BookId {
         Self(id)
     }
 
-    /// Mint a fresh, process-unique book id. Unlike [`Default`], this is not
-    /// stable across calls — use it when creating a new [`Book`](crate::Book),
-    /// never for the implicit book of a transfer.
+    /// Mint a fresh, process-unique book id. This is not stable across calls,
+    /// where [`Default`] is. Use it for a new [`Book`](crate::Book), and never
+    /// for the implicit book of a transfer.
     pub fn generate() -> Self {
         // Process-global so the "process-unique" contract holds across threads;
         // a per-thread generator can repeat an id on another thread.

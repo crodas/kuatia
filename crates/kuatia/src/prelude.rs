@@ -1,7 +1,7 @@
-//! Common imports for building on the ledger.
+//! The common imports an application needs to build on the ledger.
 //!
-//! `use kuatia::prelude::*;` brings the domain types and intent builders from
-//! [`kuatia_core`] into scope, along with the [`Ledger`] resource, the
+//! `use kuatia::prelude::*;` brings the domain types and the intent builders
+//! from [`kuatia_core`] into scope. It also brings the [`Ledger`] resource, the
 //! [`Store`] trait, the [`InMemoryStore`] and, with the `sql` feature, the
 //! [`SqlStore`]. Reach for [`kuatia_core`] or [`crate::sql`] when you need a
 //! type the prelude does not surface.

@@ -1,9 +1,9 @@
 //! Concurrency tests for `InMemoryStore`.
 //!
 //! The generated conformance suite drives the store through a single `&store`,
-//! so it never exercises two callers racing on the same rows. The atomic commit
-//! is the single-winner claim: of many commits consuming one posting, exactly
-//! one may apply.
+//! so it never puts two callers in a race on the same rows. The atomic commit
+//! is the single-winner claim: of many commits that consume one posting,
+//! exactly one can apply.
 
 #![allow(missing_docs)]
 
@@ -41,10 +41,10 @@ fn account(id: i64) -> Account {
     }
 }
 
-/// The posting every racing commit tries to spend. Its transfer id is marked so
-/// it cannot equal a racing task's own transfer id: a commit that consumed and
-/// re-created the same posting id would leave it spendable again, and a second
-/// task could then legitimately win too.
+/// The posting every commit in the race tries to spend. Its transfer id is
+/// marked, so it cannot equal the own transfer id of a task in that race. A
+/// commit that consumed and re-created the same posting id would leave it
+/// spendable again, and a second task could then win as well.
 fn funded() -> Posting {
     Posting::new(
         PostingId {
@@ -56,9 +56,9 @@ fn funded() -> Posting {
     )
 }
 
-/// Many tasks concurrently commit transfers that all consume the same posting.
-/// The commit's delete is the atomic claim, so exactly one task may apply and
-/// every other must be refused as a double spend.
+/// Many tasks commit transfers at once, and all of them consume the same
+/// posting. The delete inside the commit is the atomic claim, so exactly one
+/// task can apply, and every other must be refused as a double spend.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_commits_spend_a_posting_once() {
     const TASKS: u8 = 8;
@@ -125,9 +125,9 @@ async fn concurrent_commits_spend_a_posting_once() {
 }
 
 /// Commits and account transitions race on the same account. Both take the
-/// account guard before any other, so the two atomic writers must not deadlock,
-/// and whichever order they take, the commit either applied before the freeze or
-/// was refused by it: a half-applied state is not reachable.
+/// account guard before any other, so the two atomic writers must not deadlock.
+/// Whichever order they take, the commit either applied before the freeze, or
+/// the freeze refused it. A half-applied state is not reachable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_commit_and_transition_do_not_deadlock() {
     let store = Arc::new(InMemoryStore::new());

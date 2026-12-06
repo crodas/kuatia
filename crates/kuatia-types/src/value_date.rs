@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 /// The day an entry takes effect, held as days since 1970-01-01.
 ///
-/// A calendar day rather than an instant, because a value date is a business
-/// fact that no timezone should be able to shift: an entry valued 20 November
-/// is valued 20 November wherever it is read.
+/// A calendar day and not an instant, because a value date is a business fact
+/// that no timezone must be able to shift. An entry valued 20 November is
+/// valued 20 November wherever a reader reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ValueDate(i64);
 
@@ -48,7 +48,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 impl ValueDate {
-    /// Build a value date from a calendar date, rejecting one that does not
+    /// Build a value date from a calendar date, and reject one that does not
     /// exist.
     pub fn new(year: i32, month: u32, day: u32) -> Result<Self, InvalidDate> {
         if !(1..=12).contains(&month) {
@@ -90,9 +90,9 @@ impl fmt::Debug for ValueDate {
     }
 }
 
-/// Days from 1970-01-01 to a calendar date, by Howard Hinnant's `days_from_civil`.
-/// Shifting the era to start in March puts the leap day last, so the month-length
-/// pattern repeats and needs no table.
+/// Days from 1970-01-01 to a calendar date, by the `days_from_civil` of Howard
+/// Hinnant. An era that starts in March puts the leap day last, so the
+/// month-length pattern repeats and needs no table.
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;

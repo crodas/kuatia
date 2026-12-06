@@ -6,14 +6,15 @@
 //! 1. [`draft_movements`] aggregates movements into output postings and
 //!    per-(account, asset) net debits. It tells the async layer exactly which
 //!    postings to load and which accounts to fetch.
-//! 2. [`resolve_envelope`] selects postings for each debit, computes change, and
-//!    covers an overdraft shortfall with a negative offset posting. Whether an
-//!    account may overdraw is read straight from its [`Account::forbids_overdraft`]
-//!    flag, the same accessor validation reads, so the two passes cannot disagree.
+//! 2. [`resolve_envelope`] selects postings for each debit, computes change,
+//!    and covers an overdraft shortfall with a negative offset posting. The
+//!    [`Account::forbids_overdraft`] flag says whether an account can overdraw,
+//!    and validation reads the same accessor, so the two passes cannot
+//!    disagree.
 //!
-//! The async ledger loads state; this module decides. The change-making and
-//! shortfall branches are the parts most worth property-testing, and living here
-//! they are reachable without standing up a store.
+//! The async ledger loads state; this module decides. The change branch and the
+//! shortfall branch are the parts a property test is most worth on. Here a test
+//! reaches them with no store at all.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -36,8 +37,8 @@ use kuatia_types::{
 /// When a caller uses `pay` or `withdraw` they specify an amount, not which
 /// postings to consume. Selection picks the postings; when a non-overdraft
 /// account cannot cover the amount it fails with this. Selection has this one
-/// failure mode, so it is a struct, not an enum; overflow is reported separately
-/// by [`ResolveError`].
+/// failure mode, so it is a struct, not an enum; overflow is reported
+/// separately by [`ResolveError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsufficientFunds {
     /// What the eligible postings came to. Carries the asset, so the pair below
@@ -62,9 +63,10 @@ impl Error for InsufficientFunds {}
 /// Failure from resolution pass 2 ([`resolve_envelope`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
-    /// Posting selection failed: insufficient funds for a non-overdraft account.
+    /// Posting selection failed: insufficient funds for a non-overdraft
+    /// account.
     Selection(InsufficientFunds),
-    /// Monetary arithmetic overflowed while computing change or a shortfall.
+    /// Monetary arithmetic overflowed on change or on a shortfall.
     Overflow,
 }
 
@@ -96,13 +98,13 @@ impl From<OverflowError> for ResolveError {
 // Pass 1: draft
 // ---------------------------------------------------------------------------
 
-/// A positive net debit on one (account, asset) that pass 2 must cover by
-/// selecting postings.
+/// A positive net debit on one (account, asset). Pass 2 must cover it with
+/// selected postings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Debit {
-    /// The account (subaccount) being debited.
+    /// The account (subaccount) to debit.
     pub account: AccountId,
-    /// The positive amount owed, carrying the asset it is owed in.
+    /// The positive amount owed, with the asset it is owed in.
     pub amount: Amount,
 }
 
@@ -119,7 +121,8 @@ impl Debit {
 pub struct MovementDraft {
     /// Postings credited to movement destinations.
     pub creates: Vec<NewPosting>,
-    /// Positive net debits, one per (account, asset), each needing selection.
+    /// Positive net debits, one per (account, asset), each in need of
+    /// selection.
     pub debits: Vec<Debit>,
 }
 
@@ -166,26 +169,28 @@ pub fn draft_movements(transfer: &Transfer) -> Result<MovementDraft, AmountError
 /// and `accounts` for the debits produced by [`draft_movements`]; this pass is
 /// pure.
 pub struct ResolveInput<'a> {
-    /// The transfer being resolved (for its book and metadata).
+    /// The transfer to resolve (for its book and metadata).
     pub transfer: &'a Transfer,
     /// Pass 1 output. Consumed here: its `creates` seed the envelope and its
     /// `debits` drive selection.
     pub draft: MovementDraft,
-    /// Active postings available for each debit's (account, asset). A missing or
-    /// empty entry means no positive postings to draw on.
+    /// Active postings available for the (account, asset) of each debit. An
+    /// absent or empty entry means no positive postings to draw on.
     pub available: &'a HashMap<(AccountId, AssetId), Vec<Posting>>,
-    /// The debit accounts, keyed by id. A debit short of positive postings gets a
-    /// negative offset posting only if its account permits overdraft (does *not*
-    /// carry `DEBIT_MUST_NOT_EXCEED_CREDIT`, read via
-    /// [`Account::forbids_overdraft`]); otherwise it fails with
-    /// [`InsufficientFunds`]. This is the same flag validation reads, so resolve
-    /// and validate cannot disagree. A missing account is treated as forbidding
-    /// overdraft, so an unknown account never gets an offset posting.
+    /// The debit accounts, keyed by id. A debit short of positive postings gets
+    /// a negative offset posting only if its account permits overdraft. Such an
+    /// account does *not* carry `DEBIT_MUST_NOT_EXCEED_CREDIT`, read through
+    /// [`Account::forbids_overdraft`]. An account that forbids overdraft fails
+    /// with [`InsufficientFunds`] instead.
+    ///
+    /// This is the same flag validation reads, so resolve and validate cannot
+    /// disagree. An absent account counts as one that forbids overdraft, so an
+    /// unknown account never gets an offset posting.
     pub accounts: &'a HashMap<AccountId, Account>,
 }
 
-/// Pass 2: for each debit, either select postings and compute change, or (for an
-/// overdraft account short of funds) consume every positive posting and create a
+/// Pass 2: for each debit, select postings and compute change. For an overdraft
+/// account short of funds, consume every positive posting instead, and create a
 /// negative offset posting for the shortfall. The floor is enforced later, in
 /// validation. Returns the concrete envelope with no account snapshots pinned;
 /// the caller pins them.
@@ -294,7 +299,7 @@ mod tests {
     use std::sync::Arc;
 
     /// An amount of `asset` in minor units. An amount compares by asset id, so
-    /// building the row here is equivalent to reading it back from a registry.
+    /// a row built here is equivalent to one read back from a registry.
     fn money<V>(asset: AssetId, value: V) -> Amount
     where
         Amount: From<(V, Arc<Asset>)>,
@@ -328,7 +333,8 @@ mod tests {
         list.into_iter().map(|a| (a.id, a)).collect()
     }
 
-    /// An account that forbids overdraft (carries `DEBIT_MUST_NOT_EXCEED_CREDIT`).
+    /// An account that forbids overdraft (carries
+    /// `DEBIT_MUST_NOT_EXCEED_CREDIT`).
     fn no_overdraft(id: AccountId) -> Account {
         Account::debit_must_not_exceed_credit(id)
     }
@@ -382,7 +388,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(env.consumes().len(), 2);
-        // Only the destination posting is created — no change.
+        // Only the destination posting is created, with no change.
         assert_eq!(env.creates().len(), 1);
         assert_eq!(env.creates()[0].owner, acct(2));
     }
@@ -415,7 +421,7 @@ mod tests {
     #[test]
     fn selects_largest_first_to_minimise_consumed() {
         // With 10, 90 and 50 available, a debit of 80 is covered by the single
-        // 90 posting rather than several smaller ones — one consumed, 10 change.
+        // 90 posting rather than several smaller ones: one consumed, 10 change.
         let transfer = pay(acct(1), acct(2), 80);
         let draft = draft_movements(&transfer).unwrap();
         let available = HashMap::from([(

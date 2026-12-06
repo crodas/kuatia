@@ -1,15 +1,18 @@
-//! [`Book`] — the transfer-policy scope gating account and asset participation.
+//! [`Book`]: the transfer-policy scope that gates which accounts and assets
+//! take part.
 
 use crate::account::AccountFlags;
 use crate::ids::{AccountId, AssetId, BookId};
 use serde::{Deserialize, Serialize};
 
-/// A Book is a transfer policy scope: it gates which accounts and assets may
-/// participate in a transfer. It is not the chronological entry log (the
-/// transfer log plays that role), it does not partition balances, and it is not
-/// a tenancy boundary: balances are global, no read is restricted by book, and a
-/// transfer naming [`DEFAULT_BOOK`](crate::DEFAULT_BOOK) with no such book
-/// stored commits with no policy applied.
+/// A Book is a transfer policy scope. It gates which accounts and assets can
+/// take part in a transfer.
+///
+/// It is not the chronological entry log, because the transfer log plays that
+/// role. It does not partition balances, and it is not a tenancy boundary.
+/// Balances are global, and no book restricts a read. A transfer that names
+/// [`DEFAULT_BOOK`](crate::DEFAULT_BOOK) with no such book stored commits with
+/// no policy applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
     /// Stable identity for this book.
@@ -20,18 +23,19 @@ pub struct Book {
     pub policy: BookPolicy,
 }
 
-/// The participation rules for a [`Book`]. An empty field means "no restriction".
+/// The rules a [`Book`] applies. An empty field means "no restriction".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookPolicy {
-    /// If non-empty, only these assets may appear in movements.
+    /// If non-empty, these assets alone can appear in a movement.
     pub allowed_assets: Vec<AssetId>,
-    /// If non-empty, accounts with ANY of these flags may participate.
+    /// If non-empty, an account with ANY of these flags can take part.
     pub allowed_flags: AccountFlags,
-    /// If non-empty, these specific accounts may participate (in addition to flag matches).
+    /// If non-empty, these specific accounts can take part, on top of the ones
+    /// the flags admit.
     pub allowed_accounts: Vec<AccountId>,
 }
 
-/// Builder for constructing [`Book`] values.
+/// The builder that assembles a [`Book`].
 pub struct BookBuilder {
     book: Book,
 }
@@ -64,7 +68,8 @@ impl BookBuilder {
         self
     }
 
-    /// Set allowed account flags — accounts with ANY of these flags may participate.
+    /// Set the allowed account flags. An account with ANY of them can take
+    /// part.
     pub fn allow_flags(mut self, flags: AccountFlags) -> Self {
         self.book.policy.allowed_flags = flags;
         self

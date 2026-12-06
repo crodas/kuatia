@@ -1,4 +1,4 @@
-//! Hashing and tamper-evidence for the ledger.
+//! Content addresses and tamper-evidence for the ledger.
 //!
 //! Every transfer gets a content-addressed [`TransferId`] (double-SHA256 of its
 //! canonical serialization), which serves as both the idempotency key and the
@@ -12,8 +12,8 @@ use kuatia_types::{Account, AccountSnapshotId, Envelope, ToBytes, TransferId};
 // Double-SHA256
 // ---------------------------------------------------------------------------
 
-/// Double-SHA256 — the standard hash used throughout the ledger.
-/// Prevents length-extension attacks.
+/// Double-SHA256: the standard hash used throughout the ledger. Prevents
+/// length-extension attacks.
 pub fn double_sha256(data: &[u8]) -> [u8; 32] {
     let first = Sha256::digest(data);
     let second = Sha256::digest(first);
@@ -81,9 +81,9 @@ mod tests {
             .build()
     }
 
-    /// A frozen vector, so a change to how an envelope is built or stored shows
-    /// up here rather than silently re-identifying every transfer in a database.
-    /// Only a deliberate `CANONICAL_VERSION` bump may move it.
+    /// A frozen vector. A change to how an envelope is built or stored shows up
+    /// here. It does not silently give every transfer in a database a new id.
+    /// Only a deliberate `CANONICAL_VERSION` bump can move it.
     #[test]
     fn content_hash_matches_its_golden_vector() {
         assert_eq!(

@@ -1,10 +1,11 @@
 //! REST API over a `Ledger`. Everything is read-only: the dashboard observes
 //! the ledger, it does not mutate it. All monetary values are emitted as
-//! minor-unit strings (the native `Cent` serialization); clients format them
-//! using the asset registry from `/api/assets`.
+//! minor-unit strings (the native `Cent` serialization); a client formats them
+//! with the asset registry from `/api/assets`.
 //!
-//! These handlers are thin wrappers over the shared builders in [`crate::data`];
-//! the server-rendered HTML views in [`crate::ui`] read from the same builders.
+//! These handlers are thin wrappers over the shared builders in
+//! [`crate::data`]; the server-rendered HTML views in [`crate::ui`] read from
+//! the same builders.
 
 use axum::{
     Json, Router,

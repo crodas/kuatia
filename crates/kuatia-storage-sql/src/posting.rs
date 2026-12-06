@@ -1,10 +1,10 @@
 //! [`PostingStore`]: the immutable posting record plus one `live_postings` hot
 //! table whose membership is each posting's state.
 //!
-//! A posting is in `live_postings` while it is spendable. Once consumed the row
-//! is deleted, leaving the posting only in the immutable `postings` table, so
-//! the two tables never disagree about what is spent. See ADR-0022 (merged hot
-//! index) and ADR-0016.
+//! A posting is in `live_postings` while it is spendable. Once consumed, the
+//! row is deleted and the posting stays only in the immutable `postings` table.
+//! So the two tables never disagree about what is spent. See ADR-0022 (merged
+//! hot index) and ADR-0016.
 
 use std::collections::HashMap;
 
@@ -24,8 +24,8 @@ use crate::dialect::Dialect;
 use crate::row::{row_to_cent, row_to_posting, transfer_id_to_hex};
 
 /// The live-balance aggregate, shared by [`PostingStore::live_balance`] and the
-/// in-transaction overdraft floor in `commit`, so both read the balance the same
-/// way. The sum happens in the database and is exact on both backends
+/// in-transaction overdraft floor in `commit`, so both read the balance the
+/// same way. The sum happens in the database and is exact on both backends
 /// (ADR-0024).
 pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
     format!(
@@ -36,7 +36,7 @@ pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
 }
 
 /// The source table a posting read of the given filter targets. No UNION and no
-/// predicate: the live set is exactly one table's rows.
+/// predicate: the live set is exactly the rows of one table.
 fn filter_source(filter: PostingFilter) -> &'static str {
     match filter {
         PostingFilter::Live => "live_postings",
@@ -48,31 +48,31 @@ fn filter_source(filter: PostingFilter) -> &'static str {
 /// amount and an amount carries its asset.
 ///
 /// Left-joined deliberately. An inner join would silently drop a posting whose
-/// asset is missing from the registry, which is the one outcome worse than an
-/// error; this way the decode fails loudly and says what is wrong. Writing such
-/// a posting is already refused a layer up, where a commit resolves every asset
-/// it names.
+/// asset is absent from the registry, which is the one outcome worse than an
+/// error. This way the decode fails loudly and says what is wrong. A write of
+/// such a posting is already refused a layer up, where a commit resolves every
+/// asset it names.
 pub(crate) fn joined(table: &str) -> String {
     format!("{table} LEFT JOIN assets ON assets.id = {table}.asset")
 }
 
 /// Maximum posting ids matched by a single statement. `id_predicate` expands to
-/// an `OR` of `n` equality pairs, so the binding constraint is SQLite's
-/// expression-tree depth limit (`SQLITE_MAX_EXPR_DEPTH`, default 1000), which a
-/// chain of `n` `OR`s reaches at roughly `n` deep. It caps well before the
-/// bind-parameter limits (SQLite 32766, PostgreSQL 65535) that `2 * n (+1)`
-/// parameters would hit. `500` stays comfortably under the expression-depth
-/// limit; callers that pass more ids are chunked, so the id-batch primitives
-/// have no practical ceiling on batch size.
+/// an `OR` of `n` equality pairs. So the constraint that binds is the
+/// expression-tree depth limit of SQLite (`SQLITE_MAX_EXPR_DEPTH`, default
+/// 1000). A chain of `n` `OR`s reaches that at roughly `n` deep. It caps well
+/// before the bind-parameter limits (SQLite 32766, PostgreSQL 65535) that
+/// `2 * n (+1)` parameters would hit. `500` stays comfortably under the
+/// expression-depth limit; callers that pass more ids are chunked, so the
+/// id-batch primitives have no practical ceiling on batch size.
 pub(crate) const MAX_IDS_PER_QUERY: usize = 500;
 
-/// Build a portable predicate matching a set of posting ids:
+/// Build a portable predicate for a set of posting ids:
 /// `(transfer_id = $s AND idx = $s+1) OR (transfer_id = $s+2 AND idx = $s+3) ...`
-/// starting at placeholder `$start`. Row-value `IN ((a, b), ...)` is not
-/// portable across SQLite and PostgreSQL; an `OR` of equality pairs is. The
-/// caller binds each id as `(hex(transfer), idx as i16)` in order, matching the
-/// placeholder sequence. `ids` must be non-empty and no longer than
-/// [`MAX_IDS_PER_QUERY`]; larger sets are split into chunks by the caller.
+/// from placeholder `$start` on. Row-value `IN ((a, b), ...)` is not portable
+/// across SQLite and PostgreSQL; an `OR` of equality pairs is. The caller binds
+/// each id as `(hex(transfer), idx as i16)` in order, to match the placeholder
+/// sequence. `ids` must be non-empty and no longer than [`MAX_IDS_PER_QUERY`];
+/// larger sets are split into chunks by the caller.
 pub(crate) fn id_predicate(count: usize, start: u32) -> String {
     (0..count)
         .map(|i| {

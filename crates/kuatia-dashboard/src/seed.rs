@@ -1,6 +1,6 @@
-//! Demo data. Builds an in-memory ledger with a handful of accounts, funds
-//! them from an external boundary account, then runs payments and a
-//! multi-asset trade so the dashboard has something to visualize.
+//! Demo data. Builds an in-memory ledger with a handful of accounts, and funds
+//! them from an external boundary account. It then runs payments and a
+//! multi-asset trade, so the dashboard has something to show.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -20,8 +20,8 @@ pub const CAROL: AccountId = AccountId::new(102);
 pub const MERCHANT: AccountId = AccountId::new(103);
 
 /// Human-readable labels for the seeded accounts, surfaced by the API so the
-/// frontend can show names instead of raw ids. Labels are per base account;
-/// a subaccount (an inflight hold) shares its base account's label.
+/// frontend can show names instead of raw ids. Labels are per base account; a
+/// subaccount (an inflight hold) shares its base account's label.
 pub fn account_label(id: AccountId) -> Option<&'static str> {
     Some(match id.base() {
         TREASURY => "Treasury",
@@ -36,16 +36,16 @@ pub fn account_label(id: AccountId) -> Option<&'static str> {
 }
 
 /// Connect to the ledger database at `db_url` and create the schema. The URL
-/// scheme selects the backend (e.g. `sqlite::memory:`,
-/// `sqlite://kuatia.db`, `postgres://user:pass@host/db`).
+/// scheme selects the backend (e.g. `sqlite::memory:`, `sqlite://kuatia.db`,
+/// `postgres://user:pass@host/db`).
 pub async fn connect(db_url: &str) -> Result<Arc<Ledger>, Box<dyn Error>> {
     Ok(Arc::new(Ledger::connect(db_url).await?))
 }
 
 /// Seed the demo data only if the ledger has no accounts yet. Returns `true` if
-/// it seeded, `false` if the ledger was already populated (so re-running with
-/// `--seed` against a persistent database is a safe no-op rather than a
-/// duplicate-id error).
+/// it seeded, and `false` if the ledger was already populated. So a second run
+/// with `--seed` against a persistent database is a safe no-op, and not a
+/// duplicate-id error.
 pub async fn seed_if_empty(ledger: &Arc<Ledger>) -> Result<bool, Box<dyn Error>> {
     if !ledger.list_accounts().await?.is_empty() {
         return Ok(false);

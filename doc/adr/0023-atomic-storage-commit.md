@@ -9,36 +9,44 @@
 
 ## Context and Problem Statement
 
-ADR-0003 made storage a set of dumb single-update primitives and moved
-crash-safety into a phase-tracked write-ahead record (`PendingSaga` /
-`PendingTransition`) plus roll-forward recovery (`Ledger::recover`). A commit was
-a sequence of primitives (`reserve → deactivate → insert → store_transfer →
-append_event`) with no shared transaction, so the write-ahead log was the only
-thing protecting against a half-applied commit. That design also left the
-overdraft floor and the freeze/close guards **best-effort** under concurrency,
-re-checked just before the writes but not atomic with them.
+ADR-0003 made storage a set of simple single-update primitives. It moved
+crash-safety into a write-ahead record with tracked phases, which is
+`PendingSaga` or `PendingTransition`, plus a roll-forward recovery in
+`Ledger::recover`.
 
-Two things prompted revisiting it. The `legend` saga VM had already been reduced
-to two thin adapters used only by tests: the single-commit path was a linear
-method, not a saga. And the whole write-ahead machinery existed only because the
-store could not commit a transfer atomically. If it can, the reservation
-two-step, the write-ahead record, and recovery all become unnecessary.
+A commit was a sequence of primitives,
+`reserve → deactivate → insert → store_transfer → append_event`, and they shared
+no transaction. So the write-ahead log was the only protection against a
+half-applied commit.
 
-Should the store apply a whole transfer atomically, reversing ADR-0003's dumb
-per-primitive model?
+That design also left the overdraft floor and the freeze and close guards
+**best-effort** under concurrency. It re-checked them just before the writes,
+and not atomically with them.
+
+Two things brought that design back up for review.
+
+First, the `legend` saga machine had already shrunk to two thin adapters that
+only a test used. The path for one commit was a linear method and not a saga.
+
+Second, the whole write-ahead machinery existed because the store could not
+commit a transfer atomically. If it can, then the two-step reservation, the
+write-ahead record and the recovery are all unnecessary.
+
+So must the store apply a whole transfer atomically, and reverse the
+per-primitive model of ADR-0003?
 
 ## Decision Drivers
 
 * **Simplicity where it is safe.** Kuatia targets a single transactional
-  database (SQLite or PostgreSQL) or an in-process store. On each, a whole-commit
-  transaction is available and is the simplest correct primitive.
-* **Strict guards.** The overdraft floor and freeze/close checks should be
-  enforced atomically with the write, not best-effort.
+  database (SQLite or PostgreSQL) or an in-process store. On each, a
+  whole-commit transaction is available and is the simplest correct primitive.
+* **Strict guards.** The overdraft floor and the freeze and close checks must
+  hold atomically with the write, and not as a best effort.
 * **No orphaned state.** An all-or-nothing commit leaves nothing for recovery to
   reconcile.
-* **One place for correctness.** Validation stays in the pure core; the store
-  enforces the stateful guards inside its transaction. There is no third home
-  (the saga's count-contract) to keep in sync.
+* **One place for correctness.** Validation stays in the pure core. The store
+  enforces the stateful guards inside its transaction. There is no third home to
+  keep in step, and the saga's count contract was that third home.
 
 ## Considered Options
 
@@ -46,92 +54,109 @@ per-primitive model?
 
 **Pros:**
 
-* Composes across multiple resources/shards without a database transaction.
+* Good, because it composes across several resources and several shards, and it
+  needs no database transaction.
 
 **Cons:**
 
-* The write-ahead record, phase tracking, and roll-forward recovery are a large
-  surface that exists solely to stitch non-atomic primitives together.
-* The floor and freeze/close guards stay best-effort under concurrency.
+* Bad, because the write-ahead record, the tracked phases and the roll-forward
+  recovery are a large surface. That surface exists only to join primitives that
+  are not atomic.
+* Bad, because the floor, the freeze guard and the close guard all stay
+  best-effort under concurrency.
 
 #### Option 2: Atomic storage commit (chosen)
 
-Add one `CommitStore` sub-trait with `commit_envelope` and `commit_transition`,
-each applied in a single store transaction (SQL: one `BEGIN..COMMIT`; in-memory:
-all relevant locks held across the apply). The pure core still validates first;
-the transaction re-checks the three stateful guards inside it: double-spend
-(the delete-affected-count is the atomic single-winner claim), freeze/close, and
-the overdraft floor (summed in Rust from the live rows, never in SQL).
+Add one `CommitStore` sub-trait, with `commit_envelope` and `commit_transition`.
+Each one applies in one store transaction. On SQL that is one `BEGIN..COMMIT`.
+In memory it holds every relevant lock across the apply.
+
+The pure core still validates first. The transaction then re-checks the three
+stateful guards inside itself:
+
+* Double-spend. The delete-affected-count is the atomic single-winner claim.
+* Freeze and close.
+* The overdraft floor. Rust sums it from the live rows, and SQL never does.
 
 **Pros:**
 
-* Deletes the reservation two-step, `PendingSaga`/`PendingTransition`,
-  `Ledger::recover`, and the `SagaStore` keyspace. A crash cannot half-apply a
-  commit, so there is nothing to recover.
-* The floor and freeze/close guards become strict, removing the ADR-0003
-  best-effort consequence.
-* `legend` and the count-contract helpers are removed; multi-transfer
-  composition is a plain LIFO runner (`run_movements`) over `commit` / `reverse`.
+* Good, because it deletes the two-step reservation, `PendingSaga`,
+  `PendingTransition`, `Ledger::recover` and the `SagaStore` keyspace. A crash
+  cannot half-apply a commit, so there is nothing to recover.
+* Good, because the floor, the freeze guard and the close guard all become
+  strict. That removes the best-effort consequence of ADR-0003.
+* Good, because `legend` and the count-contract helpers go. A composition of
+  several transfers is then a plain runner, `run_movements`, over `commit` and
+  `reverse`, which unwinds in last-in-first-out order.
 
 **Cons:**
 
-* Crash-safety is pinned to a per-backend transaction: it does not compose across
-  shards or multiple databases. This forecloses the cross-shard UTXO ambition
-  ADR-0002/0003 kept open, which is an accepted trade for a single-database
-  library.
-* On SQLite, `pool.begin()` is a deferred transaction; the delete-affected-count
-  remains the double-spend backstop, the same property the prior design relied
-  on.
+* Bad, because crash-safety now rests on a transaction inside one backend. It
+  composes across neither a shard nor a second database. That closes the
+  cross-shard UTXO ambition that ADR-0002 and ADR-0003 kept open, and this
+  record accepts that trade for a single-database library.
+* Bad, because `pool.begin()` on SQLite is a deferred transaction. The
+  delete-affected-count stays the backstop against a double-spend, which is the
+  same property the earlier design depended on.
 
 ## Decision Outcome
 
-Chosen: **Option 2.** The store owns the atomic commit boundary; the reservation
-index, write-ahead recovery, `SagaStore`, and `legend` are removed. This
-supersedes ADR-0003 and refines ADR-0002 (there is no longer a saga pipeline for
-a single commit). ADR-0020's transition recovery is subsumed by the atomic
-`commit_transition`, and ADR-0021's commit-safety map moves the double-spend,
-floor, and freeze/close guards into `commit_envelope`.
+Chosen: **Option 2.** The store owns the atomic commit boundary. The reservation
+index, the write-ahead recovery, `SagaStore` and `legend` all go.
+
+This supersedes ADR-0003. It refines ADR-0002, because there is no saga pipeline
+for one commit any more. The atomic `commit_transition` takes over the
+transition recovery of ADR-0020. The commit-safety map of ADR-0021 moves the
+double-spend guard, the floor and the freeze and close guards into
+`commit_envelope`.
 
 ### Positive Consequences
 
-* Fewer moving parts: no write-ahead log, no recovery, no saga VM.
-* Strict floor and freeze/close guards.
-* One validation home (pure core) plus one enforcement home (the store
-  transaction).
+* Fewer parts. There is no write-ahead log, no recovery and no saga machine.
+* The floor, the freeze guard and the close guard are all strict.
+* One home for validation, the pure core, plus one home for enforcement, the
+  store transaction.
 
 ### Negative Consequences
 
-* No cross-shard / multi-resource commit. If that is ever needed, it is a new
-  design, not a tweak to this one (see the next section for where it would live).
-* The generic `reserve_postings` / `release_postings` posting primitives are now
-  unused by the commit path; they remain as conformance-tested plumbing and can
-  be removed in a follow-up.
+* There is no commit across a shard and none across several resources. If
+  anything ever needs one, that is a new design and not a change to this one.
+  The next section says where it belongs.
+* The commit path no longer uses the general `reserve_postings` and
+  `release_postings` primitives. They stay as code that the conformance suite
+  tests, and a later change can remove them.
 
 ## When a saga is the right tool (and why not here)
 
-Removing the saga is not a verdict against the pattern. A saga earns its keep
-when a workflow spans **moving pieces that cannot share one transaction**:
-multiple services, multiple databases, or a sharded store where a single commit
-cannot reach every partition. There it sequences local steps and compensates the
-completed ones on failure, buying atomicity the underlying resources cannot
-provide on their own, and it pays for that with write-ahead records, phase
-tracking, and compensation logic.
+The removal of the saga is not a verdict against the pattern. A saga earns its
+keep when a workflow spans **separate pieces that cannot share one
+transaction**. Several services are such pieces, and so are several databases,
+and so is a sharded store where one commit cannot reach every partition.
 
-Kuatia was not that case. Every primitive the commit saga orchestrated
-(`reserve`, `deactivate`, `insert`, `store_transfer`, `append_event`) lived in
-**one** store behind **one** transactional boundary. The saga was coordinating
-pieces that were already coupled, so it reimplemented in application code the
-atomicity the database already provides for free. When a single ACID transaction
-is available, that transaction is the simpler and stricter primitive, and the
-saga is ceremony around it.
+There a saga sequences the local steps, and on a failure it compensates the
+steps that finished. It buys atomicity that the resources underneath cannot give
+on their own. It pays for that with a write-ahead record, tracked phases and
+compensation logic.
 
-The escape hatch stays open, but it belongs one layer down. If a storage backend
-ever shards its data so that a transfer's postings span partitions no single
-transaction can cover, **that backend** implements
-`CommitStore::commit_envelope` with an internal saga (two-phase commit, per-shard
-local transactions plus compensation, or similar). The `CommitStore` contract,
-apply the whole envelope atomically or reject it, says nothing about *how* a
-backend achieves atomicity. The saga would then live where the moving pieces
-actually are, and the ledger core stays oblivious: it still just calls
-`commit_envelope` and maps the outcome. The pattern moves to the layer that has
-the distribution problem, instead of sitting in the core that does not.
+Kuatia was not that case. Every primitive that the commit saga drove lived in
+**one** store, behind **one** transactional boundary, and those primitives were
+`reserve`, `deactivate`, `insert`, `store_transfer` and `append_event`.
+
+So the saga coordinated pieces that were coupled already. It re-implemented in
+application code the atomicity that the database gives for free. Where one ACID
+transaction is available, that transaction is the simpler and the stricter
+primitive, and a saga around it is ceremony.
+
+The escape route stays open, and it belongs one layer down. A storage backend
+can one day shard its data, so that the postings of a transfer span partitions
+that no single transaction covers. **That backend** then implements
+`CommitStore::commit_envelope` with a saga inside itself. A two-phase commit is
+one way, and a local transaction per shard plus compensation is another.
+
+The `CommitStore` contract says to apply the whole envelope atomically or to
+reject it. It says nothing about *how* a backend reaches that atomicity.
+
+So the saga then lives where those separate pieces are. The ledger core knows
+nothing of it, and still calls `commit_envelope` and maps the outcome. The
+pattern moves to the layer that has the distribution problem, and it leaves the
+core, which does not have one.

@@ -1,6 +1,6 @@
-//! Auto ID generator — snowflake-inspired i64 ID scheme.
+//! The auto id generator: a snowflake-inspired i64 id scheme.
 //!
-//! Inspired by Twitter's Snowflake ID format (2010), adapted for
+//! Based on the Snowflake id format of Twitter (2010), adapted for
 //! single-process embedded use with CRC32-based disambiguation.
 //!
 //! Bit layout:
@@ -10,15 +10,16 @@
 //! ```
 //!
 //! - Bit 63: always 0 (keeps i64 positive)
-//! - Bits 62–23: milliseconds since [`KUATIA_EPOCH_MS`] (40 bits ≈ 34.8 years)
-//! - Bits 22–0: lower 23 bits of CRC32 of context data, or an internal
-//!   counter that wraps on overflow when no data is provided.
+//! - Bits 62-23: milliseconds since [`KUATIA_EPOCH_MS`] (40 bits is about 34.8
+//!   years)
+//! - Bits 22-0: lower 23 bits of CRC32 of context data, or an internal counter
+//!   that wraps on overflow when no data is provided.
 //!
-//! The millisecond field counts from a fixed recent epoch
-//! ([`KUATIA_EPOCH_MS`] = 2026-01-01T00:00:00Z) rather than the Unix epoch, so
-//! the 40-bit window gives ~34.8 years of range *going forward* (until ~2060)
-//! instead of a window already partly elapsed since 1970. Collision resistance
-//! within a millisecond comes from the CRC32 tail (for content-keyed ids).
+//! The millisecond field counts from a fixed recent epoch, which is
+//! [`KUATIA_EPOCH_MS`] = 2026-01-01T00:00:00Z, and not from the Unix epoch. So
+//! the 40-bit window gives about 34.8 years of range *ahead*, until about 2060.
+//! A window from 1970 would already be partly spent. Resistance to a collision
+//! inside one millisecond comes from the CRC32 tail, for a content-keyed id.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,24 +41,24 @@ pub struct AutoId {
 }
 
 impl AutoId {
-    /// Create a new generator with counter starting at zero.
+    /// Create a new generator whose counter starts at zero.
     ///
-    /// `const` so a single generator can back a process-global `static`, giving
-    /// ids that are unique across threads rather than per-thread.
+    /// `const`, so a single generator can back a process-global `static`. The
+    /// ids are then unique across threads, and not per thread.
     pub const fn new() -> Self {
         Self {
             counter: AtomicU32::new(0),
         }
     }
 
-    /// Generate an ID using the lower 23 bits of CRC32 of `data`.
+    /// Generate an id from the lower 23 bits of CRC32 of `data`.
     pub fn next_with_data(&self, data: &[u8]) -> i64 {
         let ms = Self::now_ms();
         let crc = crc32(data);
         Self::pack(ms, crc & TAIL_MASK)
     }
 
-    /// Generate an ID using the internal auto-incrementing counter.
+    /// Generate an id from the internal counter, which steps by one each time.
     /// The counter wraps to zero on overflow of the 23-bit range.
     pub fn next(&self) -> i64 {
         let ms = Self::now_ms();

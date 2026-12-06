@@ -1,12 +1,14 @@
 //! [`CommitStore`]: the atomic write boundary (ADR-0023).
 //!
 //! A whole transfer, or a whole account-version transition, is applied in one
-//! `BEGIN..COMMIT`. Because the write is all-or-nothing there is no half-applied
-//! state for recovery to reconcile, and the three stateful guards (double-spend,
-//! freeze/close, overdraft floor) are enforced inside the transaction rather than
-//! best-effort before it. On Postgres the account-head reads take `FOR UPDATE`
-//! before the live-posting writes; on SQLite the single write transaction
-//! serializes writers and the delete-affected-count is the double-spend backstop.
+//! `BEGIN..COMMIT`. The write is all-or-nothing, so no half-applied state is
+//! left for recovery to reconcile. The three stateful guards (double-spend,
+//! freeze/close, overdraft floor) are enforced inside the transaction, and not
+//! best-effort before it.
+//!
+//! On Postgres the account-head reads take `FOR UPDATE` before the live-posting
+//! writes. On SQLite the single write transaction serializes writers, and the
+//! delete-affected-count is the double-spend backstop.
 
 use std::collections::HashSet;
 
@@ -34,8 +36,9 @@ fn internal(e: impl std::fmt::Display) -> StoreError {
 }
 
 impl SqlStore {
-    /// Load one account at its head version inside `tx`, taking the pessimistic
-    /// lock (`FOR UPDATE` on Postgres). `None` means no such account.
+    /// Load one account at its head version inside `tx`, and take the
+    /// pessimistic lock (`FOR UPDATE` on Postgres). `None` means no such
+    /// account.
     async fn locked_account(
         &self,
         tx: &mut Transaction<'_, sqlx::Any>,
@@ -62,11 +65,13 @@ impl SqlStore {
     /// Sum the live-posting values for one `(owner, asset)` inside `tx`.
     ///
     /// The database does the addition, in one row rather than one row per
-    /// posting, and it is exact either way: PostgreSQL sums arbitrary-precision
-    /// `NUMERIC`, SQLite folds with `i128::checked_add` and raises on overflow
-    /// (ADR-0024). Deliberately unlocked: an aggregate cannot carry `FOR UPDATE`
-    /// on PostgreSQL, and it does not need to, because the caller already holds
-    /// the account-head lock that serializes the floor check.
+    /// posting. It is exact either way. PostgreSQL sums arbitrary-precision
+    /// `NUMERIC`, and SQLite folds with `i128::checked_add` and raises on
+    /// overflow (ADR-0024).
+    ///
+    /// Deliberately unlocked. An aggregate cannot carry `FOR UPDATE` on
+    /// PostgreSQL, and it does not need to. The caller already holds the
+    /// account-head lock that serializes the floor check.
     async fn live_balance(
         &self,
         tx: &mut Transaction<'_, sqlx::Any>,
@@ -84,8 +89,9 @@ impl SqlStore {
     }
 }
 
-/// Append `event` inside `tx`, deduping on its key. Mirrors the standalone
-/// `EventStore::append_event` but runs on the commit's transaction.
+/// Append `event` inside `tx`, with the dedup on its key. Mirrors the
+/// standalone `EventStore::append_event`, but runs on the transaction of the
+/// commit.
 async fn append_event_tx(
     tx: &mut Transaction<'_, sqlx::Any>,
     autoid: &kuatia_types::autoid::AutoId,

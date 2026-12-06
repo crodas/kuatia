@@ -1,9 +1,9 @@
 //! Domain types for the ledger.
 //!
-//! These types model the UTXO-style ledger where value is held as **postings** —
-//! signed amounts owned by exactly one account. An account's balance is simply the
-//! sum of its active postings, which eliminates the need for running balance fields
-//! and makes the system trivially auditable by replaying the transfer log.
+//! These types model the UTXO-style ledger, where value is held as
+//! **postings**. A posting is a signed amount that exactly one account owns.
+//! The balance of an account is the sum of its active postings. So the ledger
+//! needs no mutable balance field, and a replay of the transfer log audits it.
 
 pub mod autoid;
 

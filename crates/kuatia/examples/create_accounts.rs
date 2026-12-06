@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .create_account(Account::debit_must_not_exceed_credit(AccountId::new(2)))
         .await?;
-    // A system account (fees, settlement, market-making) — no balance floor.
+    // A system account (fees, settlement, a market maker): no balance floor.
     ledger
         .create_account(Account::new(AccountId::new(50)))
         .await?;

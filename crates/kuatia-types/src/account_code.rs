@@ -2,18 +2,20 @@
 //!
 //! A deep module. The account code is a fixed 20-character string: an
 //! 18-character base-36 body followed by two ISO 7064 mod-97 check digits, with
-//! no country code. It is produced and consumed through a narrow interface of
-//! three methods on [`AccountId`]: [`Display`](fmt::Display) (machine form),
-//! [`FromStr`] (validating parse), and
-//! [`to_grouped`](AccountId::to_grouped) (presentation spacing).
+//! no country code. A narrow interface of three methods on [`AccountId`]
+//! produces and consumes it. [`Display`](fmt::Display) gives the machine form,
+//! [`FromStr`] parses and checks one, and [`to_grouped`](AccountId::to_grouped)
+//! gives the presentation form.
 //!
-//! Everything behind that interface is private: bit-packing the `(id, sub)`
-//! pair, the base-36 rendering, the ISO 7064 mod-97 check digits, and the keyed
-//! Feistel permutation (with cycle-walking) that hides the raw ids. Only the
-//! obfuscation seed controls ([`set_id_seed`], [`id_seed`], [`DEFAULT_ID_SEED`])
-//! and the two bit-width constants ([`ID_BITS`], [`SUB_BITS`]) are exposed
-//! alongside the interface, because callers need them to reason about the
-//! encodable range and to key the deployment's codes.
+//! Everything behind that interface is private. That covers the bit layout of
+//! the `(id, sub)` pair, the base-36 digits and the ISO 7064 mod-97 check
+//! digits. It also covers the keyed Feistel permutation that hides the raw ids,
+//! which cycle-walks.
+//!
+//! Only the obfuscation seed controls ([`set_id_seed`], [`id_seed`],
+//! [`DEFAULT_ID_SEED`]) and the two bit-width constants ([`ID_BITS`],
+//! [`SUB_BITS`]) are exposed beside the interface. A caller needs them to work
+//! out the encodable range, and to key the codes of a deployment.
 
 use crate::AccountId;
 use std::error::Error;
@@ -29,29 +31,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// bit clear, so its value fits in 63 bits.
 pub const ID_BITS: u32 = 63;
 
-/// Bits of the `sub` leg the string form encodes. Together with [`ID_BITS`] this
-/// is the 93-bit packed value the code carries, which fits in the 18 base-36
-/// characters of the code body. A subaccount id must fit in this many bits to
-/// round-trip through the string form.
+/// Bits of the `sub` leg the string form encodes. Together with [`ID_BITS`]
+/// this is the 93-bit packed value the code carries, which fits in the 18
+/// base-36 characters of the code body. A subaccount id must fit in this many
+/// bits to round-trip through the string form.
 pub const SUB_BITS: u32 = 30;
 
 /// Number of base-36 characters in the code body. `36^18 > 2^93`, so the packed
 /// `(id, sub)` value always fits.
 const BODY_LEN: usize = 18;
 
-/// Mask selecting the low [`ID_BITS`] + [`SUB_BITS`] = 93 bits of the packed value.
+/// Mask for the low [`ID_BITS`] + [`SUB_BITS`] = 93 bits of the packed value.
 const PACK_MASK: u128 = (1u128 << (ID_BITS + SUB_BITS)) - 1;
 
-/// Pack `(id, sub)` into the 93-bit value the code encodes: the low [`ID_BITS`]
-/// of `id` in the high part, the low [`SUB_BITS`] of `sub` in the low part.
+/// Pack `(id, sub)` into the 93-bit value the code encodes. The low [`ID_BITS`]
+/// of `id` go in the high part, and the low [`SUB_BITS`] of `sub` in the low
+/// part.
 fn pack(id: i64, sub: i64) -> u128 {
     let id = (id as u128) & ((1u128 << ID_BITS) - 1);
     let sub = (sub as u128) & ((1u128 << SUB_BITS) - 1);
     (id << SUB_BITS) | sub
 }
 
-/// Inverse of [`pack`]: split the 93-bit value back into the two legs. The `id`
-/// part is at most 63 bits, so it is always a non-negative `i64`.
+/// Inverse of [`pack`], which splits the 93-bit value back into the two legs.
+/// The `id` part is at most 63 bits, so it is always a non-negative `i64`.
 fn unpack(p: u128) -> (i64, i64) {
     let sub = (p & ((1u128 << SUB_BITS) - 1)) as i64;
     let id = (p >> SUB_BITS) as i64;
@@ -59,7 +62,7 @@ fn unpack(p: u128) -> (i64, i64) {
 }
 
 /// Encode a value `< 2^93` as exactly [`BODY_LEN`] base-36 digits (`0-9A-Z`),
-/// zero-padded on the left. `36^18 > 2^93`, so this never truncates.
+/// zero-padded on the left. `36^18 > 2^93`, so this truncates nothing.
 fn base36_body(mut v: u128) -> String {
     const D: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let mut out = [b'0'; BODY_LEN];
@@ -72,8 +75,8 @@ fn base36_body(mut v: u128) -> String {
     out.iter().map(|&b| b as char).collect()
 }
 
-/// Expand an IBAN string to its numeric form for the checksum: digits stay,
-/// letters `A-Z` become `10..35`.
+/// Expand an IBAN string to the numeric form the checksum takes. A digit stays,
+/// and a letter `A-Z` becomes `10..35`.
 fn iban_expand(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for c in s.bytes() {
@@ -97,8 +100,8 @@ fn mod97(digits: &str) -> u32 {
     rem
 }
 
-/// The two mod-97 check digits for a base-36 body, IBAN-style but with no
-/// country code: `98 - (expand(body ++ "00") mod 97)`.
+/// The two mod-97 check digits for a base-36 body, IBAN-style with no country
+/// code: `98 - (expand(body ++ "00") mod 97)`.
 fn check_digits(body: &str) -> u32 {
     98 - mod97(&iban_expand(&format!("{body}00")))
 }
@@ -124,12 +127,12 @@ fn check_digits(body: &str) -> u32 {
 /// startup with [`set_id_seed`], before any code is issued or parsed.
 pub const DEFAULT_ID_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Process-global seed keying the account-code permutation.
+/// The process-global seed that keys the account-code permutation.
 static ID_SEED: AtomicU64 = AtomicU64::new(DEFAULT_ID_SEED);
 
-/// Set the process-global seed that keys the account-code obfuscation. Call once
-/// at startup: every [`AccountId`] string form depends on it, so changing it
-/// after codes are issued invalidates the previously issued ones.
+/// Set the process-global seed that keys the account-code obfuscation. Call it
+/// once at startup. Every [`AccountId`] string form depends on it, so a new
+/// seed invalidates every code already issued.
 pub fn set_id_seed(seed: u64) {
     ID_SEED.store(seed, Ordering::Relaxed);
 }
@@ -141,7 +144,7 @@ pub fn id_seed() -> u64 {
 
 /// Number of Feistel rounds. Four rounds of a strong round function give a
 /// strong pseudo-random permutation (Luby-Rackoff), which is ample for
-/// obfuscation.
+/// obfuscation alone.
 const FEISTEL_ROUNDS: usize = 4;
 
 /// SplitMix64 finalizer: a strong 64-bit avalanche mixer.
@@ -156,17 +159,18 @@ fn round_key(seed: u64, round: usize) -> u64 {
     mix64(seed ^ (round as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
-/// Bits per Feistel half. Two halves give a 94-bit block, the smallest even
-/// width that covers the 93-bit packed domain (one bit of headroom that
-/// cycle-walking absorbs).
+/// Bits per Feistel half. Two halves give a 94-bit block, which is the smallest
+/// even width that covers the 93-bit packed domain. The cycle-walk absorbs the
+/// one bit of headroom.
 const FEISTEL_HALF_BITS: u32 = 47;
 
-/// Mask selecting one [`FEISTEL_HALF_BITS`]-wide half.
+/// Mask for one [`FEISTEL_HALF_BITS`]-wide half.
 const FEISTEL_HALF_MASK: u128 = (1u128 << FEISTEL_HALF_BITS) - 1;
 
-/// Keyed Feistel permutation over the 94-bit block `(l, r)` (two 47-bit halves).
-/// A balanced Feistel with any round function is a bijection on the full 2^94
-/// space, which is what [`obfuscate`] cycle-walks down to the 93-bit domain.
+/// Keyed Feistel permutation over the 94-bit block `(l, r)`, which is two
+/// 47-bit halves. A balanced Feistel with any round function is a bijection on
+/// the full 2^94 space, and [`obfuscate`] cycle-walks that down to the 93-bit
+/// domain.
 fn feistel94(block: u128, seed: u64) -> u128 {
     let mut l = (block >> FEISTEL_HALF_BITS) & FEISTEL_HALF_MASK;
     let mut r = block & FEISTEL_HALF_MASK;
@@ -192,10 +196,11 @@ fn feistel94_inv(block: u128, seed: u64) -> u128 {
     (l << FEISTEL_HALF_BITS) | r
 }
 
-/// Keyed format-preserving permutation over the 93-bit packed domain. Applies
-/// [`feistel94`] and cycle-walks (re-encrypts while the result exceeds the
-/// domain) so the output is always a valid packed value. Since the domain is
-/// half of 2^94, this averages about two iterations and always terminates.
+/// Keyed format-preserving permutation over the 93-bit packed domain. It
+/// applies [`feistel94`] and cycle-walks, which means it encrypts again while
+/// the result is past the domain. So the output is always a valid packed value.
+/// The domain is half of 2^94, so this takes about two iterations on average,
+/// and it always terminates.
 fn obfuscate(p: u128, seed: u64) -> u128 {
     let mut v = p;
     loop {
@@ -206,7 +211,8 @@ fn obfuscate(p: u128, seed: u64) -> u128 {
     }
 }
 
-/// Inverse of [`obfuscate`] under the same seed: cycle-walk [`feistel94_inv`].
+/// Inverse of [`obfuscate`] under the same seed, which cycle-walks
+/// [`feistel94_inv`].
 fn deobfuscate(y: u128, seed: u64) -> u128 {
     let mut v = y;
     loop {
@@ -222,13 +228,13 @@ fn deobfuscate(y: u128, seed: u64) -> u128 {
 // ---------------------------------------------------------------------------
 
 impl fmt::Display for AccountId {
-    /// IBAN-style machine format: a fixed 20 characters, an 18-character base-36
-    /// body followed by two trailing ISO 7064 mod-97 check digits, with no
-    /// country code. The `(id, sub)` pair is packed into a 93-bit value and run
-    /// through a keyed format-preserving permutation (see [`set_id_seed`]) before
-    /// encoding, so the body does not reveal the raw ids. Round-trips via
-    /// [`FromStr`]; [`to_grouped`](AccountId::to_grouped) adds
-    /// the presentation spacing (five groups of four).
+    /// IBAN-style machine format: a fixed 20 characters, an 18-character
+    /// base-36 body, then two ISO 7064 mod-97 check digits, with no country
+    /// code. The `(id, sub)` pair is packed into a 93-bit value, then run
+    /// through a keyed format-preserving permutation (see [`set_id_seed`]). So
+    /// the body does not reveal the raw ids. Round-trips through [`FromStr`],
+    /// and [`to_grouped`](AccountId::to_grouped) adds the presentation form of
+    /// five groups of four.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let body = base36_body(obfuscate(pack(self.id, self.sub), id_seed()));
         write!(f, "{body}{:02}", check_digits(&body))
@@ -237,9 +243,9 @@ impl fmt::Display for AccountId {
 
 impl AccountId {
     /// IBAN-style presentation format: the machine [`Display`](fmt::Display)
-    /// form grouped into blocks of four with a single space. The code is a fixed
-    /// 20 characters, so this is always five groups of four
-    /// (e.g. `K3P9 WM2X Q7ND V8HT 2R47`).
+    /// form grouped into blocks of four with a single space. The code is a
+    /// fixed 20 characters, so this is always five groups of four (e.g.
+    /// `K3P9 WM2X Q7ND V8HT 2R47`).
     pub fn to_grouped(&self) -> String {
         let machine = self.to_string();
         let mut out = String::with_capacity(machine.len() + machine.len() / 4);
@@ -253,8 +259,8 @@ impl AccountId {
     }
 }
 
-/// Returned when a string is not a valid [`AccountId`] code: wrong structure,
-/// non-base-36 body, or a failed mod-97 checksum.
+/// Returned when a string is not a valid [`AccountId`] code. The structure is
+/// wrong, the body is not base-36, or the mod-97 checksum failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseAccountIdError;
 
@@ -269,14 +275,16 @@ impl Error for ParseAccountIdError {}
 impl FromStr for AccountId {
     type Err = ParseAccountIdError;
 
-    /// Parse an IBAN-style account code back into the two legs. Any spaces
-    /// (grouped display format) and dashes (URL-safe separator) are ignored and
-    /// the input is upper-cased first, so `K3P9...`, `K3P9 WM2X ...`, and
-    /// `K3P9-WM2X-...` all parse to the same id. The value must reduce to an
-    /// 18-character base-36 body followed by two check digits, the ISO 7064
-    /// mod-97 checksum must pass, and the decoded body must lie in the packable
-    /// domain — so a mistyped or otherwise invalid id is rejected here rather
-    /// than reaching the store.
+    /// Parse an IBAN-style account code back into the two legs. A space, from
+    /// the grouped display form, and a dash, from the URL-safe separator, are
+    /// both ignored, and the input is upper-cased first. So `K3P9...`,
+    /// `K3P9 WM2X ...` and `K3P9-WM2X-...` all parse to the same id.
+    ///
+    /// Three conditions must hold. The value must reduce to an 18-character
+    /// base-36 body followed by two check digits. The ISO 7064 mod-97 checksum
+    /// must pass. The decoded body must lie in the packable domain. So a
+    /// mistyped or otherwise invalid id is rejected here, and never gets to the
+    /// store.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let cleaned: String = s
             .chars()

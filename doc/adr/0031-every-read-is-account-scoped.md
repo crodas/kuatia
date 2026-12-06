@@ -9,11 +9,24 @@
 
 ## Context and Problem Statement
 
-The asset registry (ADR-0030) gave a caller the asset list a trial balance needs to iterate, and the roadmap had wanted one since 0.2.0. It was built: `Ledger::trial_balance(asset)` over a new `PostingStore::live_balances(asset)`, one grouped aggregate per asset over the live set, returning every account holding it.
+The asset registry (ADR-0030) gave a caller the list of assets that a trial
+balance walks. The roadmap had asked for a trial balance since 0.2.0.
 
-The read is keyed by an asset. Every other read on the ledger is keyed by an account: `live_balance(account, asset)`, `get_postings_by_account(id, sub, ..)`, and `PostingQuery.account`, which is a plain `i64` and not an option. The trial balance was the first read that asked the store a question no account bounds.
+So someone built it: `Ledger::trial_balance(asset)` over a new
+`PostingStore::live_balances(asset)`. That is one grouped aggregate per asset
+over the live set, and it returns every account that holds the asset.
 
-Its cost shows why that matters. The only index on the live table is `idx_live_owner(owner, subaccount, asset)`, so a filter on `asset` alone cannot seek it. Measured on a populated SQLite database:
+That read is keyed by an asset. Every other read on the ledger is keyed by an
+account. Those are `live_balance(account, asset)`,
+`get_postings_by_account(id, sub, ..)`, and `PostingQuery.account`, which is a
+plain `i64` and not an option.
+
+So the trial balance was the first read to ask the store a question that no
+account bounds.
+
+Its cost shows why that matters. The live table has one index,
+`idx_live_owner(owner, subaccount, asset)`. A filter on `asset` alone cannot
+seek that index. Here is the measurement on a populated SQLite database:
 
 ```
 SCAN live_postings USING COVERING INDEX idx_live_owner      -- live_balances(asset)
@@ -21,58 +34,84 @@ SEARCH live_postings USING COVERING INDEX idx_live_owner    -- live_balance(acco
         (owner=? AND subaccount=? AND asset=?)
 ```
 
-One read reads the whole live set, including the postings of every other asset. The other seeks. An index starting with `asset` would fix the second half of that, which is what made the question worth asking rather than answering with a migration.
+One read reads the whole live set, and that covers the postings of every other
+asset. The other read seeks. An index that starts with `asset` would fix the
+second half of that. So the question was worth a review, rather than an answer
+by migration.
 
 ## Decision Drivers
 
-* An account-scoped read can be routed to the shard that holds the account. A cross-account aggregate has to fan out to every shard, so having one in the public API forecloses splitting the store later.
-* A read's cost should be bounded by one account's data. A cross-account aggregate has no bound: it gets slower every day the ledger runs, in the hot path of whatever asked for it.
-* Aggregating across accounts is reporting, and reporting can be cached, scheduled and denormalized off the event stream (ADR-0010). Inside the ledger it can do none of those things and runs against the write path's tables.
-* An exact aggregate in the database is permitted (ADR-0024), so the rule cannot come from arithmetic safety. This is about which questions the store answers, not how it adds up.
+* A read with an account scope can go to the shard that holds the account. An
+  aggregate across accounts must fan out to every shard. So one of those in the
+  public API closes off a later split of the store.
+* The data of one account must bound the cost of a read. An aggregate across
+  accounts has no bound. It gets slower every day the ledger runs, in the hot
+  path of whatever asked for it.
+* An aggregate across accounts is a report. A report can sit in a cache, run on
+  a schedule, and take a denormalized shape off the event stream (ADR-0010).
+  Inside the ledger it can do none of those, and it runs against the tables of
+  the write path.
+* The database can hold an exact aggregate (ADR-0024), so this rule does not
+  come from the safety of the arithmetic. It is about which questions the store
+  answers, and not about how the store adds up.
 
 ## Considered Options
 
 #### Keep it, and add an asset-first index
 
-A migration adding `(asset, owner, subaccount)` turns the scan into a range seek.
+A migration that adds `(asset, owner, subaccount)` turns the scan into a range
+seek.
 
 **Pros:**
 
-* Good, because the measured cost problem goes away, and the trial balance is a feature a ledger is expected to have.
+* Good, because the cost problem in the measurement goes away. A trial balance
+  is also a feature that a reader expects a ledger to have.
 
 **Cons:**
 
-* Bad, because it fixes only the cost. The fan-out across shards and the coupling to the write path's tables are unchanged.
-* Bad, because it adds an index to the hottest table in the system to serve a read nothing on the commit path makes.
+* Bad, because it fixes the cost alone. The fan-out across shards does not
+  change, and the read still depends on the tables of the write path.
+* Bad, because it adds an index to the hottest table in the system. That index
+  serves one read, and nothing on the commit path makes that read.
 
 #### Keep it behind a feature flag or a documented warning
 
 **Pros:**
 
-* Good, because a caller who has measured their own ledger can opt in.
+* Good, because a caller that measured its own ledger can choose to use it.
 
 **Cons:**
 
-* Bad, because a published method is a published method: it will be called, and the cost lands on whoever called it rather than whoever enabled it.
+* Bad, because a published method is a published method. Something calls it, and
+  the cost lands on the caller rather than on whoever turned it on.
 
 #### No read aggregates value across accounts (chosen)
 
 **Pros:**
 
-* Good, because every read keeps a shard key, so the store can be split by account without changing the API.
-* Good, because a read's cost stays proportional to one account, which is the only bound that does not grow with the ledger.
-* Good, because it is one rule that answers the next proposal of this shape without re-deriving the argument.
+* Good, because every read keeps a shard key. So a split of the store by account
+  needs no change to the API.
+* Good, because the cost of a read stays proportional to one account. That is
+  the only bound which does not grow with the ledger.
+* Good, because it is one rule. It answers the next proposal of this shape, and
+  nobody has to derive the argument again.
 
 **Cons:**
 
-* Bad, because a trial balance, a balance sheet and a P&L are the reports an accounting system is asked for, and the library now answers none of them.
-* Bad, because an application that wants one has to enumerate its own accounts, and only it knows that list.
+* Bad, because a trial balance, a balance sheet and a profit-and-loss statement
+  are the reports that a user asks an accounting system for. The library now
+  answers none of them.
+* Bad, because an application that wants one must enumerate its own accounts. It
+  alone knows that list.
 
 ## Decision Outcome
 
-Chosen option: **no read aggregates value across accounts**. `Ledger::trial_balance` and `PostingStore::live_balances` are removed before 0.4.0 is tagged, so neither was ever published.
+Chosen option: **no read aggregates value across accounts**. This change removes
+`Ledger::trial_balance` and `PostingStore::live_balances` before the 0.4.0 tag,
+so nothing ever published either one.
 
-The line is about aggregating value, not about touching more than one row:
+The line is about an aggregate over value. It is not about a read that touches
+more than one row:
 
 | Shape | Allowed | Why |
 |---|---|---|
@@ -83,24 +122,37 @@ The line is about aggregating value, not about touching more than one row:
 | `list_assets`, `list_books`, `get_asset_by_code` | yes | Definitions, not value. |
 | `expire_due(now)` | yes | It walks holds the ledger created as subaccounts of their destinations (ADR-0014), settling each through `void`. It reads no aggregate. |
 
-Per-asset conservation is still tested, from per-account reads over the accounts a test creates, which is the same invariant and fails the same way if a row goes missing.
+A test still checks per-asset conservation. It reads per account, over the
+accounts that the test creates. That is the same invariant, and it fails the
+same way when a row disappears.
 
 ### Positive Consequences
 
-* Every read in the public API carries an account, so the store can be sharded on it.
+* Every read in the public API carries an account. So a shard key for the store
+  is available.
 * The hot live table needs no second index, and no read scans it.
-* The next cross-account report has an answer to point at instead of an argument to repeat.
+* The next request for a cross-account report has an answer to point at. Nobody
+  repeats the argument.
 
 ### Negative Consequences
 
-* The library answers no cross-account question, so a trial balance, a balance sheet and a P&L are all the application's to build.
-* An application building one enumerates accounts itself and pays a read per account. That is the cost this ADR moves rather than removes, and it moves it somewhere it can be cached.
-* The roadmap item that asked for a trial balance is closed as ruled out rather than done, after the feature was built and removed.
+* The library answers no question across accounts. So a trial balance, a balance
+  sheet and a profit-and-loss statement are all the application's to build.
+* An application that builds one enumerates the accounts itself, and it pays one
+  read per account. This record moves that cost rather than removes it, and it
+  moves the cost somewhere a cache can hold it.
+* The roadmap item that asked for a trial balance closes as ruled out, and not
+  as done. Someone built the feature and then removed it.
 
 ## Links
 
-* The asset registry that unblocked the trial balance: [ADR-0030](0030-assets-named-by-code.md).
-* Exact aggregation is permitted and is not what this restricts: [ADR-0024](0024-native-money-columns.md).
-* Where a cross-account report belongs instead: the derived event stream, [ADR-0010](0010-event-stream-vs-transfer-log.md).
-* Holds as subaccounts, which is why the expiry sweep is account scoped: [ADR-0014](0014-inflight-holds-via-holding-accounts.md).
-* Conservation per asset, the invariant the removed test checked: [ADR-0001](0001-modified-utxo-signed-postings.md).
+* The asset registry that opened the way to a trial balance:
+  [ADR-0030](0030-assets-named-by-code.md).
+* Exact aggregation is permitted and is not what this restricts:
+  [ADR-0024](0024-native-money-columns.md).
+* Where a cross-account report belongs instead: the derived event stream,
+  [ADR-0010](0010-event-stream-vs-transfer-log.md).
+* A hold is a subaccount, which is the reason the expiry sweep has an account
+  scope: [ADR-0014](0014-inflight-holds-via-holding-accounts.md).
+* Conservation per asset, the invariant the removed test checked:
+  [ADR-0001](0001-modified-utxo-signed-postings.md).

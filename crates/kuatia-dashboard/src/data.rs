@@ -1,8 +1,8 @@
 //! Shared data layer. Reads the ledger and builds the DTOs consumed by both the
-//! JSON API ([`crate::api`]) and the server-rendered HTML views ([`crate::ui`]).
-//! Everything here is read-only. A monetary value stays an [`Amount`], which
-//! carries the asset it is in, so the presentation layer formats it at that
-//! asset's own scale rather than pairing it with a lookup of its own.
+//! JSON API ([`crate::api`]) and the server-rendered HTML views
+//! ([`crate::ui`]). Everything here is read-only. A monetary value stays an
+//! [`Amount`], which carries the asset it is in. So the presentation layer
+//! formats it at the own scale of that asset, and needs no lookup of its own.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -43,14 +43,15 @@ pub struct AppState {
 #[derive(Serialize)]
 pub struct AccountDto {
     pub id: AccountId,
-    /// IBAN-style account code (machine format, checksum-valid) for the full id.
+    /// IBAN-style account code (machine format, checksum-valid) for the full
+    /// id.
     pub code: String,
     /// Subaccount id (`0` is the main account). Mirrors `id.sub` for templates.
     pub sub: i64,
     pub label: Option<&'static str>,
     pub version: u64,
-    /// Whether the account carries the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag
-    /// (balance may not go negative). When `false` the account may overdraw.
+    /// Whether the account carries the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag, so
+    /// its balance must not go negative. When `false` the account can overdraw.
     pub debit_must_not_exceed_credit: bool,
     pub frozen: bool,
     pub closed: bool,
@@ -71,9 +72,9 @@ pub struct PostingDto {
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EntrySide {
-    /// Value leaving an account.
+    /// Value that leaves an account.
     Debit,
-    /// Value arriving at an account.
+    /// Value that arrives at an account.
     Credit,
 }
 
@@ -89,9 +90,9 @@ pub enum EntryLineKind {
     /// account that was debited. The record cannot tell this apart from the
     /// output of a movement whose `from` and `to` are the same account.
     Change,
-    /// A created posting with no payer and a negative value: the position an
-    /// overdraft-permitting account takes on to fund a shortfall, and the whole
-    /// debit side of a deposit.
+    /// A created posting with no payer and a negative value. An account that
+    /// permits overdraft takes on this position to fund a shortfall, and it is
+    /// also the whole debit side of a deposit.
     Offset,
 }
 
@@ -104,8 +105,8 @@ pub struct EntryLineDto {
     pub owner: AccountId,
     pub label: Option<&'static str>,
     /// Signed, exactly as the posting holds it. The HTML prints the magnitude
-    /// because `side` already carries the direction; a client reading this gets
-    /// the record's own value.
+    /// because `side` already carries the direction, and a client that reads
+    /// this field gets the value of the record itself.
     pub amount: Amount,
     pub payer: Option<AccountId>,
     pub payer_label: Option<&'static str>,
@@ -125,13 +126,13 @@ pub struct EntryAssetDto {
     /// shuffled. Derived from `payer`, which is descriptive provenance, so the
     /// totals above stay the authoritative pair.
     pub moved: Amount,
-    /// The two totals agree whenever the envelope conserved value, so a false
-    /// here is a ledger bug worth seeing rather than a state to design around.
+    /// The two totals agree whenever the envelope conserved value. So a false
+    /// here is a ledger bug a reader must see, and not a state to design for.
     pub balanced: bool,
 }
 
-/// A metadata value as far as it could be read. An enum rather than an
-/// optional string beside an optional hex, so "neither" cannot be expressed.
+/// A metadata value as far as it could be read. An enum rather than an optional
+/// string beside an optional hex, so "neither" cannot be expressed.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataValueDto {
@@ -195,9 +196,9 @@ pub struct OverviewDto {
 #[derive(Serialize)]
 pub struct AccountDetailDto {
     pub account: AccountDto,
-    /// The non-closed subaccounts sharing this account's base id (the viewed
-    /// account included), so a base account and its subaccounts are navigable
-    /// together while never summed.
+    /// The non-closed subaccounts that share the base id of this account, the
+    /// viewed account included. So a base account and its subaccounts are
+    /// navigable together, and never summed.
     pub subaccounts: Vec<AccountDto>,
     pub postings: Vec<PostingDto>,
     pub entries: Vec<EntryDto>,
@@ -244,7 +245,7 @@ const HEX_SAMPLE_BYTES: usize = 32;
 
 /// A metadata value as text, or `None` when the bytes are not text.
 ///
-/// A caller may write any bytes and the reserved `inflight` key holds CBOR, so
+/// A caller can write any bytes and the reserved `inflight` key holds CBOR, so
 /// invalid UTF-8 is an ordinary input here rather than a failure. A control
 /// character disqualifies a value too, because a binary payload can decode as
 /// UTF-8 and still be unreadable.
@@ -275,9 +276,9 @@ fn metadata_hex(value: &[u8]) -> String {
 
 /// The metadata pairs for display.
 ///
-/// The reference is held back only when it reached the entry head, so a
-/// reference whose bytes are not text still appears here rather than vanishing
-/// between the two.
+/// The reference is held back only when it reached the entry head. So a
+/// reference whose bytes are not text still appears here, and falls between the
+/// two nowhere.
 fn metadata_pairs(envelope: &Envelope, reference_shown: bool) -> Vec<MetadataPairDto> {
     envelope
         .metadata()
@@ -296,8 +297,8 @@ fn metadata_pairs(envelope: &Envelope, reference_shown: bool) -> Vec<MetadataPai
         .collect()
 }
 
-/// Classify a created posting from the shape the resolver gave it: a payer is
-/// set only for a movement output between two accounts, and change and offset
+/// Classify a created posting from the shape the resolver gave it. A payer is
+/// set only for a movement output between two accounts. Change and offset
 /// differ by sign alone.
 fn created_kind(posting: &NewPosting) -> EntryLineKind {
     match posting.payer {
@@ -307,13 +308,14 @@ fn created_kind(posting: &NewPosting) -> EntryLineKind {
     }
 }
 
-/// The column a line belongs in. Consuming a positive posting and creating a
-/// negative one are both value leaving an account, so both are debits.
+/// The column a line belongs in. A consume of a positive posting and a create
+/// of a negative one both take value out of an account, so both are debits.
 ///
 /// The two column totals are equal only as a consequence of per-asset
-/// conservation: with `P` and `N` the positive and negative sums of each side,
-/// `debits - credits` is `(P_consumed - N_consumed) - (P_created - N_created)`,
-/// which `sum(consumed) == sum(created)` makes zero.
+/// conservation. Take `P` and `N` as the positive and negative sums of each
+/// side. Then `debits - credits` is
+/// `(P_consumed - N_consumed) - (P_created - N_created)`, which
+/// `sum(consumed) == sum(created)` makes zero.
 fn entry_side(consumed: bool, amount: &Amount) -> EntrySide {
     match (consumed, amount.is_negative()) {
         (true, false) | (false, true) => EntrySide::Debit,
@@ -322,7 +324,7 @@ fn entry_side(consumed: bool, amount: &Amount) -> EntrySide {
 }
 
 /// Sum the magnitudes of one column. The column carries the direction, so a
-/// negative line contributes its absolute value.
+/// negative line adds its absolute value.
 fn magnitude_sum<'a>(
     asset: &Arc<Asset>,
     lines: impl Iterator<Item = &'a EntryLineDto>,
@@ -344,9 +346,9 @@ fn magnitude_sum<'a>(
 /// Build one journal entry from a committed record and the consumed postings
 /// read back for it.
 ///
-/// A consumed id absent from `consumed` is a 500 rather than a partially drawn
-/// entry: a posting row is written once and never deleted, so an envelope
-/// naming one the table does not hold is a corrupt database.
+/// A consumed id absent from `consumed` is a 500, and not a partly drawn entry.
+/// A posting row is written once and never deleted. So an envelope that names
+/// one the table does not hold is a corrupt database.
 fn entry_dto(
     record: &TransferRecord,
     consumed: &HashMap<PostingId, Posting>,
@@ -495,7 +497,7 @@ fn event_dto(event: &LedgerEvent) -> EventDto {
 }
 
 // ---------------------------------------------------------------------------
-// Builders — read the ledger and assemble DTOs.
+// Builders: read the ledger and assemble DTOs.
 // ---------------------------------------------------------------------------
 
 /// Ledger-wide summary: counts and total issued per asset.
@@ -616,8 +618,8 @@ pub async fn events(state: &AppState, after: u64, limit: u32) -> Result<Vec<Even
 // Error handling
 // ---------------------------------------------------------------------------
 
-/// Any handler failure. Rendered as a JSON error body with a 500 (or 404 for a
-/// missing account). Shared by the JSON and HTML handlers.
+/// Any handler failure. Rendered as a JSON error body with a 500, or a 404 for
+/// an account that does not exist. Shared by the JSON and HTML handlers.
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,

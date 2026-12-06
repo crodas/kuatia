@@ -24,9 +24,9 @@ use crate::store::{
     TransferStore, TransitionOutcome, TransitionRejection,
 };
 
-/// Postings held as an immutable record table plus a live index carrying full
-/// row copies, so a live-set read never merges back to the immutable record.
-/// Both sit under one lock so a commit's spend is atomic.
+/// Postings held as an immutable record table plus a live index. The live index
+/// holds full row copies, so a live-set read never merges back to the immutable
+/// record. Both sit under one lock, so the spend of a commit is atomic.
 #[derive(Default)]
 struct PostingTables {
     /// The append-only record of every posting; never mutated or removed.
@@ -35,14 +35,15 @@ struct PostingTables {
     live: HashMap<PostingId, Posting>,
 }
 
-/// In-memory [`Store`](crate::store::Store) implementation backed by `RwLock<HashMap>`.
+/// In-memory [`Store`](crate::store::Store) implementation backed by
+/// `RwLock<HashMap>`.
 pub struct InMemoryStore {
     postings: RwLock<PostingTables>,
     accounts: RwLock<HashMap<AccountId, Vec<Account>>>,
     transfers: RwLock<HashMap<TransferId, TransferRecord>>,
     /// Transfer-participation index: the `involved` set the caller passed to
-    /// the commit, mirroring the SQL `transfer_accounts` table so both backends
-    /// resolve `get_transfers_for_account` from the same instruction.
+    /// the commit. It mirrors the SQL `transfer_accounts` table, so both
+    /// backends resolve `get_transfers_for_account` from the same instruction.
     transfer_accounts: RwLock<HashMap<TransferId, Vec<AccountId>>>,
     events: RwLock<Vec<LedgerEvent>>,
     assets: RwLock<HashMap<AssetId, Asset>>,
@@ -323,9 +324,10 @@ impl TransferStore for InMemoryStore {
 // CommitStore
 // ---------------------------------------------------------------------------
 
-/// Append `event` into an already-locked event log, deduping on its key. Mirrors
-/// [`EventStore::append_event`] but takes the guard the atomic commit already
-/// holds, so the whole commit stays under one set of locks.
+/// Append `event` into an event log that is already locked, with the dedup on
+/// its key. Mirrors [`EventStore::append_event`], but takes the guard the
+/// atomic commit already holds, so the whole commit stays under one set of
+/// locks.
 fn append_event_locked(events: &mut Vec<LedgerEvent>, autoid: &AutoId, event: &LedgerEvent) {
     if let Some(key) = event_dedup_key(&event.kind)
         && events

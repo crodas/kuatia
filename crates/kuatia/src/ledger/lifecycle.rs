@@ -1,13 +1,15 @@
 //! Account lifecycle: create, freeze, unfreeze, close.
 //!
-//! Accounts are append-only and versioned: each mutation appends a new version
-//! rather than editing in place. Freeze/close guards are validate-time and
-//! best-effort under concurrency (see the dumb-storage ADR).
+//! Accounts are append-only and versioned: each change appends a new version
+//! and edits nothing in place. The store re-checks the version chain and an
+//! already-closed account inside its own transaction (ADR-0023). The emptiness
+//! test that `close` adds runs before that transaction.
 //!
-//! Freeze, unfreeze, and close are the same version-bump-plus-event shape; they
-//! delegate it to [`Ledger::transition`](super::transition), which carries the
-//! write-ahead / crash-repair path. Each method here supplies only the flag
-//! mutation, the lifecycle event, and any transition-specific guard.
+//! Freeze, unfreeze and close are the same version-bump-plus-event shape, and
+//! they delegate it to [`Ledger::transition`](super::transition). That applies
+//! the version and its event as one atomic store write. Each method here
+//! supplies only the flag mutation, the lifecycle event, and any guard of its
+//! own.
 
 use tracing::instrument;
 
@@ -34,7 +36,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// Freeze an account, preventing all transfers.
+    /// Freeze an account, so every transfer on it fails.
     #[instrument(skip(self), name = "ledger.freeze")]
     pub async fn freeze(&self, id: &AccountId) -> Result<(), LedgerError> {
         self.transition(
@@ -65,10 +67,10 @@ impl Ledger {
     /// Close an account. Must have no live postings.
     #[instrument(skip(self), name = "ledger.close")]
     pub async fn close(&self, id: &AccountId) -> Result<(), LedgerError> {
-        // Emptiness is close's own guard, checked before the transition's
-        // write-ahead so a non-empty account records nothing. A closed account
-        // holds no live postings, so this ordering still surfaces
-        // `AccountAlreadyClosed` (from `transition`) for a re-close.
+        // Emptiness is close's own guard, checked before the transition so a
+        // non-empty account records nothing. A closed account holds no live
+        // postings, so this order still surfaces `AccountAlreadyClosed` (from
+        // `transition`) for a re-close.
         if self.has_live_postings(id).await? {
             return Err(LedgerError::AccountNotEmpty(*id));
         }

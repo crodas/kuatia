@@ -8,21 +8,22 @@
 
 ## Context and Problem Statement
 
-In a UTXO-style model (ADR-0001) a commit ultimately operates on concrete
-postings: which exact postings to consume, which to create, and the change.
-But making callers assemble that (pick inputs, compute change, balance per
-asset) is error-prone and couples application code to the ledger's internals.
-What should the *public* unit of intent be, and where does the translation to
-concrete postings happen?
+In a UTXO-style model (ADR-0001) a commit works on concrete postings in the end.
+It names the exact postings to consume, the postings to create, and the change.
+
+A caller could assemble that itself: pick the inputs, compute the change and
+balance each asset. That is easy to get wrong, and it couples application code
+to the internals of the ledger. So what is the *public* unit of intent, and
+where does the translation into concrete postings happen?
 
 ## Decision Drivers
 
-* **Ergonomics and safety**: callers should express *what* they want ("pay B
-  40 USD from A"), not hand-select UTXOs.
-* **Keep the UTXO model an implementation detail**: selection and
-  change-making should not leak into application code.
-* **Determinism and idempotency**: the same intent must resolve
-  deterministically, and re-submitting must be a no-op.
+* **Ergonomics and safety**: a caller must express *what* it wants, as in "pay B
+  40 USD from A". It must not select a UTXO by hand.
+* **Keep the UTXO model an implementation detail**: neither the selection nor
+  the change must reach application code.
+* **Determinism and idempotency**: one intent must always resolve the same way,
+  and a second submit of it must do nothing.
 * **Composability**: multi-account, multi-asset events (FX, compound entries)
   must be expressible as one atomic intent.
 
@@ -30,78 +31,84 @@ concrete postings happen?
 
 #### Option 1: Callers build `Envelope`s directly (raw UTXO API)
 
-The public API is the resolved form: callers choose consumed posting ids and
-construct created postings.
+The public API is the resolved form. A caller chooses the consumed posting ids
+and constructs the created postings.
 
 **Pros:**
 
-* Good, because it is maximally explicit and gives full control (useful for FX
-  or hand-tuned flows).
+* Good, because it is as explicit as it can be and gives full control. That
+  helps an FX flow, and a flow tuned by hand.
 
 **Cons:**
 
-* Bad, because every caller re-implements posting selection, change-making, and
-  per-asset balancing, which is easy to get wrong.
+* Bad, because every caller re-implements the posting selection, the change and
+  the per-asset balance. Each of those is easy to get wrong.
 * Bad, because it couples application code to posting ids and the UTXO model.
-* Bad, because there is no natural high-level vocabulary
-  (pay/deposit/withdraw).
+* Bad, because there is no natural high-level vocabulary such as pay, deposit
+  and withdraw.
 
 #### Option 2: A two-layer API: intent (`Movement`/`Transfer`) to resolved (`Envelope`)
 
-Callers express intent as `Movement { from, to, asset, amount }` values grouped
-into a `Transfer` (via `TransferBuilder::pay/deposit/withdraw/movement`). The
-ledger's `resolve()` turns intent into a concrete `Envelope` by selecting
-postings and computing change; the envelope is what gets validated and
-committed. The raw envelope path remains available internally (e.g. for
-`reverse()` and hand-built multi-asset envelopes).
+A caller expresses intent as `Movement { from, to, asset, amount }` values, and
+a `Transfer` groups them. `TransferBuilder::pay/deposit/withdraw/movement`
+builds the group.
+
+The ledger's `resolve()` turns that intent into a concrete `Envelope`. It
+selects the postings and computes the change. The envelope is what the ledger
+validates and commits. The raw envelope path stays available internally, for
+`reverse()` and for a hand-built multi-asset envelope.
 
 **Pros:**
 
-* Good, because the common cases are one call and the UTXO mechanics stay
-  hidden.
-* Good, because intent is small and serializable, and `resolve` is
-  deterministic, so the resolved `Envelope` has a stable content id
-  (idempotency, ADR re: content-addressing).
-* Good, because compound and multi-asset events are just multiple movements
-  committed atomically; deposits and withdrawals are movements against a
-  boundary account.
-* Good, because the escape hatch (build an `Envelope` directly) still exists
-  for flows the intent vocabulary cannot express.
+* Good, because the common case is one call, and the UTXO mechanics stay hidden.
+* Good, because the intent is small and serializable, and `resolve` is
+  deterministic. So the resolved `Envelope` has a stable content id, which gives
+  idempotency. See the record on the content address.
+* Good, because a compound event and a multi-asset event are only several
+  movements that commit atomically. A deposit and a withdrawal are movements
+  against a boundary account.
+* Good, because the escape route still exists for a flow that the intent
+  vocabulary cannot express. Build an `Envelope` directly.
 
 **Cons:**
 
-* Bad, because there are two representations to understand
-  (intent vs. resolved) and the word "posting" is a noun here, not the
-  accounting verb.
-* Bad, because idempotency keys on the *resolved* envelope id, so resolution
-  must be deterministic for re-submits to dedupe, a property the resolver must
-  hold.
+* Bad, because a reader must understand two representations, the intent and the
+  resolved form. The word "posting" is also a noun here and not the accounting
+  verb.
+* Bad, because idempotency keys on the id of the *resolved* envelope. Resolution
+  must therefore be deterministic, or a second submit does not dedupe. The
+  resolver must hold that property.
 
 ## Decision Outcome
 
-Chosen option: **Option 2, the two-layer intent API**, because it keeps the
-UTXO model an internal detail, makes the common operations trivial and safe,
-and yields a deterministic resolved `Envelope` whose content id gives
-idempotency, while still allowing a pre-built envelope for advanced flows.
+Chosen option: **Option 2, the two-layer intent API**. It keeps the UTXO model
+an internal detail. It makes the common operations trivial and safe. It yields a
+deterministic resolved `Envelope`, whose content id gives idempotency.
+
+It also still accepts an envelope that a caller built in advance, for a flow
+that needs one.
 
 ### Positive Consequences
 
-* `TransferBuilder` offers `pay`/`deposit`/`withdraw` (preferred) over raw
-  `movement` construction; one `Transfer` can carry many movements committed
+* `TransferBuilder` offers `pay`, `deposit` and `withdraw`, which are preferred
+  over a raw `movement`. One `Transfer` can carry many movements that commit
   atomically.
-* `commit(transfer)` = `resolve` (read-only) then `commit_envelope`; the saga
-  and recovery operate on the resolved envelope (see ADR-0002/0003).
-* Deposits resolve to two movements that cancel to zero net debit on the system
-  account, so no posting selection is needed.
+* `commit(transfer)` is a read-only `resolve` and then `commit_envelope`. The
+  saga and the recovery both work on the resolved envelope (see ADR-0002 and
+  ADR-0003).
+* A deposit resolves to two movements that cancel to a net debit of zero on the
+  system account. So it needs no posting selection.
 
 ### Negative Consequences
 
-* Two representations to document; the noun/verb "posting" caveat
-  (see [accounting-mapping.md](../accounting-mapping.md)).
-* Resolution must stay deterministic so re-submitting the same intent dedupes.
+* There are two representations to document, and the caveat on "posting" as a
+  noun and as a verb. See [accounting-mapping.md](../accounting-mapping.md).
+* Resolution must stay deterministic, so that a second submit of one intent
+  dedupes.
 
 ## Links
 
-* Builds on [ADR-0001](0001-modified-utxo-signed-postings.md); committed by
+* Builds on [ADR-0001](0001-modified-utxo-signed-postings.md). Committed by
   [ADR-0002](0002-saga-commit-pipeline.md).
-* Background: [transfers.md](../transfers.md), [accounting-mapping.md](../accounting-mapping.md).
+* Background: [transfers.md](../transfers.md),
+  [accounting-mapping.md](../accounting-mapping.md).

@@ -14,10 +14,10 @@ use kuatia_money::{Cent, OverflowError, ParseDecimalError};
 
 /// A quantity of one asset.
 ///
-/// A bare [`Cent`] adds to and compares with any other, so nothing stopped a
-/// caller holding two balances from summing dollars into euros. Carrying the
-/// asset makes that a rejected operation instead of a wrong number, and gives
-/// a decimal string somewhere to learn its precision from.
+/// A bare [`Cent`] adds to and compares with any other. So nothing stopped a
+/// caller with two balances from an addition of dollars into euros. The asset travels
+/// with the value, which makes that a rejected operation instead of a wrong
+/// number. It also gives a decimal string a source for its precision.
 ///
 /// Built only through conversion, so an amount cannot exist without a
 /// registered asset behind it. The value comes first and the asset second, the
@@ -31,7 +31,8 @@ pub struct Amount {
 }
 
 impl Amount {
-    /// Nothing, of one asset. The identity for [`checked_add`](Self::checked_add).
+    /// Nothing, of one asset. The identity for
+    /// [`checked_add`](Self::checked_add).
     pub fn zero(asset: Arc<Asset>) -> Self {
         Self {
             asset,
@@ -64,8 +65,8 @@ impl Amount {
         self.value.is_positive()
     }
 
-    /// True when the quantity is below zero, which an account permitting
-    /// overdraft may hold.
+    /// True when the quantity is below zero, which an account that permits
+    /// overdraft can hold.
     pub fn is_negative(&self) -> bool {
         self.value.is_negative()
     }
@@ -94,7 +95,7 @@ impl Amount {
         })
     }
 
-    /// Negate, keeping the asset.
+    /// Negate the value, and keep the asset.
     pub fn checked_neg(&self) -> Result<Self, AmountError> {
         Ok(Self {
             asset: Arc::clone(&self.asset),
@@ -127,8 +128,8 @@ impl Amount {
 }
 
 /// Equality is by asset id and value. Two reads of the same asset are the same
-/// asset, so comparing the registry metadata would make equality depend on when
-/// each side was loaded.
+/// asset. A comparison of the registry metadata would make equality depend on
+/// when each side was loaded.
 impl PartialEq for Amount {
     fn eq(&self, other: &Self) -> bool {
         self.asset.id == other.asset.id && self.value == other.value
@@ -143,9 +144,9 @@ impl fmt::Debug for Amount {
     }
 }
 
-/// Formats at the asset's own scale and names it by code, so an amount cannot
-/// be printed at the wrong precision. Grouping separators are a locale
-/// decision and stay with the caller.
+/// Formats at the own scale of the asset and names it by code, so an amount
+/// cannot be printed at the wrong precision. A thousands separator is a locale
+/// decision, and it stays with the caller.
 impl fmt::Display for Amount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -161,9 +162,9 @@ impl fmt::Display for Amount {
 /// read back needs no registry to be whole again (ADR-0029). That is what makes
 /// a stored posting self-describing and its decode infallible.
 ///
-/// The content address is the exception: it hashes the asset's id and the value
-/// alone, so a transfer's identity does not move when a code or a symbol is
-/// written differently.
+/// The content address is the exception. It hashes the id of the asset and the
+/// value alone. So the identity of a transfer does not move when a code or a
+/// symbol is written differently.
 #[derive(Serialize, Deserialize)]
 #[serde(rename = "Amount")]
 struct AmountWire {
@@ -249,18 +250,20 @@ impl From<Infallible> for AmountError {
     }
 }
 
-/// Build an amount of an asset from the asset's side: `usd.amount("100.00")?`,
-/// for a caller holding the asset rather than assembling a tuple.
+/// Build an amount of an asset from the side of the asset:
+/// `usd.amount("100.00")?`. It is for a caller that holds the asset and does
+/// not want to assemble a tuple.
 ///
 /// Implemented for both [`Asset`] and `Arc<Asset>`, so it works on whatever a
-/// caller has: a handle from [`Ledger::asset`](../../kuatia/ledger/struct.Ledger.html)
-/// or a row from a listing. The `Arc` receiver shares the one row; the `Asset`
-/// one clones it, which costs the two strings and nothing in identity, since an
+/// caller has: a handle from
+/// [`Ledger::asset`](../../kuatia/ledger/struct.Ledger.html), or a row the
+/// registry listed. The `Arc` receiver shares the one row. The `Asset` one
+/// clones it, which costs the two strings and nothing in identity, because an
 /// amount compares by asset id.
 ///
 /// This is a trait, so it has to be in scope. `kuatia::prelude::*` and
-/// `kuatia_core::*` both bring it. Not named `new`, which would read as
-/// constructing an [`Asset`].
+/// `kuatia_core::*` both bring it. Not named `new`, which would read as the
+/// construction of an [`Asset`].
 pub trait Denominate {
     /// An amount of this asset, in whichever form the value is already in.
     fn amount<V>(&self, value: V) -> Result<Amount, AmountError>
@@ -301,9 +304,9 @@ impl From<(Cent, &Arc<Asset>)> for Amount {
     }
 }
 
-/// The value comes first, the way the money reads aloud: `("50.00", usd)`.
-/// Each conversion comes in two shapes, one taking the asset handle and one
-/// taking a reference to it, so a caller passing the same asset to several
+/// The value comes first, the way the money reads aloud: `("50.00", usd)`. Each
+/// conversion comes in two shapes. One takes the asset handle and the other
+/// takes a reference to it. So a caller that passes the same asset to several
 /// movements does not clone it at every call.
 macro_rules! amount_conversions {
     (infallible $($value:ty),+) => {
@@ -493,8 +496,8 @@ mod tests {
         );
     }
 
-    /// A reference reaches the same conversions, so a caller passing one asset
-    /// to several movements does not clone the handle at every call.
+    /// A reference reaches the same conversions, so a caller that passes one
+    /// asset to several movements does not clone the handle at every call.
     #[test]
     fn a_reference_to_the_asset_converts_too() {
         let usd = usd();
@@ -508,9 +511,10 @@ mod tests {
         );
     }
 
-    /// `usd.amount(..)` is the same conversion from the other side, for a caller
-    /// holding the asset rather than building a tuple. It reads the same whether
-    /// the caller holds the shared handle or a row of its own.
+    /// `usd.amount(..)` is the same conversion from the other side, for a
+    /// caller that holds the asset and does not want to build a tuple. It reads
+    /// the same whether that caller holds the shared handle or a row of its
+    /// own.
     #[test]
     fn denominate_builds_from_the_asset() {
         let usd = usd();
@@ -529,8 +533,8 @@ mod tests {
         assert_eq!(row.amount(500).unwrap(), Amount::from((500, &usd)));
     }
 
-    /// A fraction shorter than the asset's scale is padded, not rejected: a
-    /// two-decimal asset reads "100.0" as ten thousand minor units.
+    /// A fraction shorter than the scale of the asset is padded and not
+    /// rejected. A two-decimal asset reads "100.0" as ten thousand minor units.
     #[test]
     fn a_short_fraction_pads_to_the_scale() {
         assert_eq!(usd().amount("100.0").unwrap().minor_units(), 10_000);

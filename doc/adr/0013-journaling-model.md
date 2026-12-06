@@ -8,114 +8,132 @@
 
 ## Context and Problem Statement
 
-Kuatia is presented as a double-entry-style ledger, but it does not have a
-"journal" or "journal entry" type, and it has a `Book` type whose name invites
-confusion with an accounting book or journal. Users ask whether the ledger
-supports journaling, in particular compound entries that touch more than two
-accounts. The mechanics exist already (a `Transfer` is a list of `Movement`s
-committed atomically, and `TransferStore` is an append-only log), so the open
-question is naming and framing: what, in Kuatia's model, is a journal entry,
-what is the journal, and what is `Book`?
+The documents present Kuatia as a double-entry-style ledger. But it has no
+"journal" type and no "journal entry" type. It has a `Book` type, and that name
+invites confusion with an accounting book or a journal.
+
+A user asks whether the ledger supports journaling, and in particular a compound
+entry that touches more than two accounts. The mechanics exist already. A
+`Transfer` is a list of `Movement`s that commits atomically, and `TransferStore`
+is an append-only log.
+
+So the open question is what to call these things, and how to present them. In
+Kuatia's model, what is a journal entry, what is the journal, and what is
+`Book`?
 
 ## Decision Drivers
 
-* Accountants and integrators reason in journal / journal-entry / compound-entry
-  terms; the model should map onto those without a new type.
-* The mapping must be unambiguous about what is and is not the journal, because
-  `Book`, the transfer log, and the event log are all easy to conflate.
-* Per-asset conservation is the safety invariant and must be the stated
-  equivalent of `Σ debits = Σ credits`.
-* Avoid introducing redundant types that duplicate `Transfer` / `Envelope` /
+* An accountant and an integrator both reason in terms of a journal, a journal
+  entry and a compound entry. The model must map onto those terms, and it must
+  need no new type.
+* The mapping must say exactly what the journal is, and what it is not. `Book`,
+  the transfer log and the event log are all easy to confuse.
+* Per-asset conservation is the safety invariant. The documents must state it as
+  the equivalent of `Σ debits = Σ credits`.
+* Add no redundant type. A new type must not duplicate `Transfer`, `Envelope` or
   `TransferStore`.
 
 ## Considered Options
 
 #### Option 1: Model journaling with the existing types, and document the mapping
 
-Declare that a committed `Transfer` (resolved into an `Envelope`) is a journal
-entry, that a `Transfer` with multiple `Movement`s is a compound journal entry,
-and that the transfer log (`TransferStore` of `EnvelopeRecord`s) is the
-accounting journal. Enforce balance through the existing per-asset conservation
-check. Capture the terminology in `accounting-mapping.md` and `journaling.md`.
+State three things. A committed `Transfer`, resolved into an `Envelope`, is a
+journal entry. A `Transfer` with several `Movement`s is a compound journal
+entry. The transfer log, a `TransferStore` of `EnvelopeRecord`s, is the
+accounting journal.
+
+Enforce the balance through the per-asset conservation check that exists. Record
+the terminology in `accounting-mapping.md` and in `journaling.md`.
 
 **Pros:**
 
-* No new types; the intent API (ADR-0005) and transfer log already provide the
-  grain (one entry) and the collection (the journal).
-* Compound and multi-asset entries fall out for free: a transfer is already a
-  list of movements, and conservation is already per asset.
-* Auditability is already structural: replaying the log reconstructs balances,
-  and content-addressed ids give tamper evidence.
+* Good, because it needs no new type. The intent API (ADR-0005) gives the grain,
+  which is one entry, and the transfer log gives the collection, which is the
+  journal.
+* Good, because a compound entry and a multi-asset entry both come free. A
+  transfer is a list of movements already, and conservation is per asset
+  already.
+* Good, because auditability is structural already. A replay of the log
+  reconstructs the balances, and a content-addressed id gives tamper evidence.
 
 **Cons:**
 
-* The word "posting" is a noun in Kuatia (a value fragment) but a verb in
-  classical accounting (the act of recording), a collision that must be called
-  out.
-* `Book` keeps a name that suggests "accounting book"; the docs must repeatedly
-  disclaim it.
+* Bad, because the word "posting" is a noun in Kuatia, a value fragment, and a
+  verb in classical accounting, the act of a record. The documents must name
+  that collision.
+* Bad, because `Book` keeps a name that suggests an accounting book. The
+  documents must disclaim it again and again.
 
 #### Option 2: Add explicit `Journal` and `JournalEntry` types
 
-Introduce dedicated types that wrap the transfer log and a committed transfer.
+Add dedicated types that wrap the transfer log and a committed transfer.
 
 **Pros:**
 
-* The vocabulary is present in the type system, not only in prose.
+* Good, because the vocabulary sits in the type system and not in prose alone.
 
 **Cons:**
 
-* Pure duplication: `JournalEntry` would be a `Transfer`/`Envelope`, `Journal`
-  would be `TransferStore`. Two names for one concept invites drift.
-* A dedicated debit/credit line type would fight the UTXO model, where the
-  primitive is a signed posting, not a one-sided debit or credit line.
+* Bad, because it is pure duplication. `JournalEntry` is a `Transfer` or an
+  `Envelope`, and `Journal` is a `TransferStore`. Two names for one concept
+  invite drift.
+* Bad, because a dedicated debit or credit line type fights the UTXO model. In
+  that model the primitive is a signed posting and not a one-sided line.
 
 #### Option 3: Rename `Book` to something journal-adjacent
 
-Rename `Book` to reduce the accounting-book confusion.
+Rename `Book`, to reduce the confusion with an accounting book.
 
 **Pros:**
 
-* Removes one source of naming conflation.
+* Good, because it removes one source of confusion in the names.
 
 **Cons:**
 
-* `Book` is a transfer policy scope, not a journal; a journal-adjacent name
-  would make the confusion worse, not better. The fix is documentation, not a
-  rename.
+* Bad, because `Book` is a transfer policy scope and not a journal. A name close
+  to "journal" makes the confusion worse rather than better. The fix is
+  documentation and not a rename.
 
 ## Decision Outcome
 
-Chosen option: Option 1. Model journaling with the existing types and document
-the mapping. A committed `Transfer` resolved into an `Envelope` is a journal
-entry; a `Transfer` with multiple `Movement`s is a compound journal entry; the
-transfer log is the accounting journal. Per-asset conservation
-(`sum(consumed) == sum(created)`, enforced in `validate_and_plan`) is the
-equivalent of `Σ debits = Σ credits`. `Book` is a transfer policy scope, not the
-journal, not a journal entry, and not a balance partition. The event log
-(ADR-0010) is for lifecycle notifications and is not the journal.
+Chosen option: Option 1. Model journaling with the types that exist, and
+document the mapping.
+
+A committed `Transfer`, resolved into an `Envelope`, is a journal entry. A
+`Transfer` with several `Movement`s is a compound journal entry. The transfer
+log is the accounting journal.
+
+Per-asset conservation is the equivalent of `Σ debits = Σ credits`. It is
+`sum(consumed) == sum(created)`, and `validate_and_plan` enforces it.
+
+`Book` is a transfer policy scope. It is not the journal, not a journal entry
+and not a balance partition. The event log (ADR-0010) carries lifecycle
+notifications, and it is not the journal.
 
 ### Positive Consequences
 
-* Journaling, including compound and multi-asset entries, is supported with no
-  new types and no schema change.
-* The journal is auditable by replay and tamper-evident by construction.
-* The naming pitfalls (`Book` vs. journal, posting-noun vs. posting-verb,
-  transfer log vs. event log) are documented in one place.
+* The ledger supports journaling, and that covers a compound entry and a
+  multi-asset entry. It needs no new type and no schema change.
+* A replay audits the journal, and the journal is tamper-evident by
+  construction.
+* One place documents the traps in the names. Those are `Book` against the
+  journal, "posting" as a noun against "posting" as a verb, and the transfer log
+  against the event log.
 
 ### Negative Consequences
 
-* The vocabulary lives in documentation rather than in the type system, so it
-  relies on `journaling.md` and `accounting-mapping.md` staying accurate.
-* `Book` retains a name that needs a standing disclaimer.
+* The vocabulary lives in the documentation and not in the type system. So it
+  depends on `journaling.md` and `accounting-mapping.md`, and both must stay
+  accurate.
+* `Book` keeps a name that needs a disclaimer in every document that uses it.
 
 ## Links
 
 * Documented by [journaling.md](../journaling.md) and
   [accounting-mapping.md](../accounting-mapping.md)
-* Builds on [ADR-0001](0001-modified-utxo-signed-postings.md) (value as signed
-  postings, conservation is structural)
-* Builds on [ADR-0005](0005-intent-api-movements-vs-envelopes.md) (a `Transfer`
-  is intent resolved into an `Envelope`)
-* Relates to [ADR-0010](0010-event-stream-vs-transfer-log.md) (the event stream
-  is not the journal)
+* Builds on [ADR-0001](0001-modified-utxo-signed-postings.md), where value is
+  signed postings and conservation is structural
+* Builds on [ADR-0005](0005-intent-api-movements-vs-envelopes.md), where a
+  `Transfer` is intent that resolves into an `Envelope`
+* Relates to [ADR-0010](0010-event-stream-vs-transfer-log.md), which says the
+  event stream is not the journal

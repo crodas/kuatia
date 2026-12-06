@@ -7,30 +7,35 @@ use serde::{Deserialize, Serialize};
 bitflags::bitflags! {
     /// Lifecycle and balance-constraint flags for an [`Account`].
     ///
-    /// Bits 0–7 are the system range: bits 0–2 carry lifecycle meaning
-    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), bit 3 is the balance constraint
-    /// (`DEBIT_MUST_NOT_EXCEED_CREDIT`), and bits 4–7
-    /// (`RESERVED_4..RESERVED_7`) are held for future system flags. Bits 8–31
-    /// are the user range (`USER_0..USER_23`), meant to be combined with
+    /// Bits 0 to 7 are the system range. Bits 0 to 2 are the lifecycle
+    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), and bit 3 is the balance constraint
+    /// (`DEBIT_MUST_NOT_EXCEED_CREDIT`). Bits 4 to 7
+    /// (`RESERVED_4..RESERVED_7`) are held for a future system flag.
+    ///
+    /// Bits 8 to 31 are the user range (`USER_0..USER_23`). Combine them with
     /// [`BookPolicy::allowed_flags`](crate::BookPolicy::allowed_flags) to scope
-    /// which accounts may participate in a book.
+    /// which accounts can take part in a book.
     ///
     /// Every bit has a named constant so `from_bits_truncate` never discards a
     /// set bit on the storage read path.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct AccountFlags: u32 {
-        /// Account may not be the source or destination of any transfer.
+        /// The account must not be the source or the destination of any
+        /// transfer.
         const FROZEN = 1 << 0;
-        /// Terminal — no further activity.
+        /// Terminal: no activity after this.
         const CLOSED = 1 << 1;
-        /// Holding account for an inflight (authorize/confirm/void) transaction.
-        /// Parks funds between authorize and settlement; closed once drained.
+        /// Holding account for an inflight (authorize, confirm, void)
+        /// transaction. It parks funds between the authorize and the
+        /// settlement, and it is closed once drained.
         const INFLIGHT = 1 << 2;
-        /// The account's debits may never exceed its credits: its balance may
-        /// not go negative and it may not hold a negative posting. When unset
-        /// (the default), the account may overdraw without bound: a shortfall is
-        /// covered by a negative offset posting, and the ledger records the
-        /// transfer as long as it conserves value per asset.
+        /// The debits of the account must never exceed its credits. Its balance
+        /// must not go negative, and it must not hold a negative posting.
+        ///
+        /// When the flag is unset, which is the default, the account can
+        /// overdraw without bound. A negative offset posting covers the
+        /// shortfall, and the ledger records the transfer if it conserves value
+        /// per asset.
         const DEBIT_MUST_NOT_EXCEED_CREDIT = 1 << 3;
         /// Reserved for a future system flag; not for user assignment.
         const RESERVED_4 = 1 << 4;
@@ -96,7 +101,7 @@ bitflags::bitflags! {
 pub struct Account {
     /// Stable identity for this account (base account plus subaccount).
     pub id: AccountId,
-    /// Monotonically increasing version, starts at 1 on creation.
+    /// Version number, one higher on each append, and 1 at creation.
     pub version: u64,
     /// Lifecycle and balance-constraint flags. The balance constraint lives in
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`].
@@ -108,9 +113,9 @@ pub struct Account {
 }
 
 impl Account {
-    /// Create a version-1 main-subaccount account: no flags, the default book,
-    /// and empty metadata. With no flags the account may overdraw without bound
-    /// (a shortfall becomes a negative offset posting); set
+    /// Create a version-1 main-subaccount account, with no flags, the default
+    /// book and empty metadata. With no flags the account can overdraw without
+    /// bound, and a shortfall becomes a negative offset posting. Set
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] to forbid that, or use
     /// [`Account::debit_must_not_exceed_credit`]. Set the other fields
     /// explicitly when you need them.
@@ -118,8 +123,8 @@ impl Account {
         Self::new_ref(id)
     }
 
-    /// Like [`Account::new`] but named for the subaccount-reference case; the
-    /// signature is identical.
+    /// The same as [`Account::new`], named for the subaccount-reference case.
+    /// The signature is identical.
     pub fn new_ref(id: AccountId) -> Self {
         Self {
             id,
@@ -130,8 +135,8 @@ impl Account {
         }
     }
 
-    /// A version-1 account whose debits may never exceed its credits: its
-    /// balance may not go negative and it may not hold a negative posting.
+    /// A version-1 account whose debits must never exceed its credits. Its
+    /// balance must not go negative, and it must not hold a negative posting.
     /// Equivalent to `Account::new(id)` with
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] set.
     pub fn debit_must_not_exceed_credit(id: AccountId) -> Self {
@@ -140,9 +145,9 @@ impl Account {
         account
     }
 
-    /// Whether this account forbids overdraft, i.e. carries the
-    /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] flag. When `false` (the
-    /// default) the account may overdraw without bound.
+    /// Whether this account forbids overdraft, which means it carries the
+    /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] flag. When `false`, the
+    /// default, the account can overdraw without bound.
     pub fn forbids_overdraft(&self) -> bool {
         self.flags
             .contains(AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT)

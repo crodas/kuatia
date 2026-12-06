@@ -3,21 +3,21 @@
 //!
 //! One concept, two computation strategies that must agree:
 //!
-//! - [`balance_exact`](Ledger::balance_exact) is **authoritative**: the sum
-//!   of the live (unspent) postings for one `(account, asset)`, always
-//!   recomputed from the source of truth. It is what validation reads, what the
-//!   projector folds into snapshots, and what reconciliation checks against.
+//! - [`balance_exact`](Ledger::balance_exact) is **authoritative**: the sum of
+//!   the live (unspent) postings for one `(account, asset)`, always recomputed
+//!   from the source of truth. It is what validation reads, what the projector
+//!   folds into snapshots, and what reconciliation checks against.
 //! - [`balance`](Ledger::balance) is the **everyday read**: the closest cache
 //!   point (at or before now) plus the folded tail of transfers committed after
 //!   its watermark. [`balance_as_of`](Ledger::balance_as_of) is that same read
 //!   bounded above by a past commit instant, which no live-posting sum can
 //!   answer because a posting carries no timestamp.
 //!
-//! The module's core contract: summing every one of an account's transfer deltas
-//! equals its live-posting sum, so **`balance` always equals `balance_exact` at
-//! rest**. Cache points are a pure optimization that shortens the tail;
-//! correctness never depends on them, and reconciliation re-derives the
-//! authoritative value to check against a cache point.
+//! The core contract of the module: the sum of every transfer delta of an
+//! account equals its live-posting sum. So **`balance` always equals
+//! `balance_exact` at rest**. Cache points are a pure optimization that
+//! shortens the tail. Correctness never depends on them, and reconciliation
+//! derives the authoritative value again to check it against a cache point.
 //!
 //! Balances are always computed in Rust with checked arithmetic and are never
 //! summed across subaccounts (ADR-0012).
@@ -41,7 +41,7 @@ use crate::error::LedgerError;
 pub struct SubAccountBalance {
     /// The subaccount this balance belongs to.
     pub account: AccountId,
-    /// What that subaccount holds, carrying the asset it is denominated in.
+    /// What that subaccount holds, with the asset it is denominated in.
     pub amount: Amount,
 }
 
@@ -51,11 +51,11 @@ pub struct SubAccountBalance {
 // `Ledger` below.
 // ---------------------------------------------------------------------------
 
-/// Fold the per-`(account, asset)` delta of a set of committed transfers,
-/// `Σ created(+) − Σ consumed(−)` restricted to postings owned by `account` in
-/// `asset`, and count how many such postings (credits + debits) were seen.
-/// Consumed postings are resolved from the immutable table (the envelope carries
-/// only their ids). All arithmetic is checked, in Rust.
+/// Fold the per-`(account, asset)` delta of a set of committed transfers. That
+/// delta is `Σ created(+) − Σ consumed(−)`, over the postings `account` owns in
+/// `asset`. Also count how many such postings (credits plus debits) were seen.
+/// Consumed postings are resolved from the immutable table, because the
+/// envelope carries only their ids. All arithmetic is checked, in Rust.
 async fn fold_account_delta(
     store: &dyn Store,
     account: &AccountId,
@@ -98,10 +98,11 @@ async fn fold_account_delta(
     Ok((delta, count))
 }
 
-/// Load the committed transfers involving `account` with commit time in
-/// `[from_ts, to_ts)` (both optional), then fold their `(account, asset)` delta
-/// and credit/debit count. `from_ts == None` spans from the beginning;
-/// `to_ts == None` spans to the newest committed transfer.
+/// Load the committed transfers that `account` takes part in, with a commit
+/// time in `[from_ts, to_ts)`, where both bounds are optional. Then fold their
+/// `(account, asset)` delta and their credit and debit count. `from_ts == None`
+/// spans from the first transfer; `to_ts == None` spans to the newest committed
+/// one.
 async fn fold_tail(
     store: &dyn Store,
     account: &AccountId,
@@ -120,21 +121,23 @@ async fn fold_tail(
     fold_account_delta(store, account, asset, &records).await
 }
 
-/// Append a fresh cache point for `(account, asset)`: fold the window since the
-/// closest cache point's watermark up to `now − grace` onto its snapshot, and
-/// append the result. Only appends when that window has at least `min_new`
-/// credits/debits, so a hot account that is read constantly does not append a
-/// near-duplicate row on every read (`min_new == 0` forces an append). Append-only
-/// and best effort; a stale or duplicate append is harmless because a read takes
-/// the closest-at-or-before cache point.
+/// Append a fresh cache point for `(account, asset)`. It folds the window from
+/// the watermark of the closest cache point up to `now − grace` onto that
+/// snapshot, then appends the result. It appends only when that window holds at
+/// least `min_new` credits and debits. So a hot account under constant reads
+/// does not append a near-duplicate row on every read. `min_new == 0` forces an
+/// append. Append-only and best effort: a stale or duplicate append is
+/// harmless, because a read takes the closest-at-or-before cache point.
 ///
-/// `debounce_ms` is the storage-based single-flight guard. When the newest cache
-/// point already sits within `debounce_ms` below the target watermark, this
-/// returns before the fold, so a hot account read at high QPS does not fan out a
-/// full fold per read. The guard lives in the shared `balance_projection` rows,
-/// not in process memory, so it dedups across every ledger instance and survives
-/// a restart, and it needs no lease, lock, or CAS (ADR-0019). `debounce_ms == 0`
-/// disables it (the reconcile path forces an append regardless).
+/// `debounce_ms` is the storage-based single-flight guard. It returns before
+/// the fold when the newest cache point already sits within `debounce_ms` below
+/// the target watermark. So a hot account read at high QPS does not fan out a
+/// full fold per read.
+///
+/// The guard lives in the shared `balance_projection` rows and not in process
+/// memory. So it dedups across every ledger instance, it survives a restart,
+/// and it needs no lease, lock or CAS (ADR-0019). `debounce_ms == 0` disables
+/// it, and the reconcile path forces an append whatever it is set to.
 pub(super) async fn append_cache_point(
     store: &dyn Store,
     grace_ms: i64,
@@ -182,12 +185,14 @@ pub(super) async fn append_cache_point(
 
 impl Ledger {
     /// The authoritative balance: the sum of the live (unspent) postings for
-    /// one `(account, asset)`. This bypasses the cached projection
-    /// and always recomputes from the source of truth, so it is what validation
+    /// one `(account, asset)`. It never reads the cached projection, and it
+    /// always computes from the source of truth again. So it is what validation
     /// reads, what the projector folds into snapshots, and what reconciliation
-    /// checks against. Still `O(live postings)`, but the SQL store adds them up
-    /// inside the database rather than shipping every row here; prefer
-    /// [`balance`](Ledger::balance) for the everyday read.
+    /// checks against.
+    ///
+    /// Still `O(live postings)`, but the SQL store adds them up inside the
+    /// database and sends no row here. Prefer [`balance`](Ledger::balance) for
+    /// the everyday read.
     pub async fn balance_exact(
         &self,
         account: &AccountId,
@@ -205,15 +210,17 @@ impl Ledger {
         Ok(self.store.live_balance(account, asset).await?)
     }
 
-    /// The everyday balance read for one subaccount and asset (ADR-0019): the
-    /// closest cache point (at or before now) plus the folded tail of transfers
-    /// committed after its watermark. Always equal to
+    /// The everyday balance read for one subaccount and asset (ADR-0019). It is
+    /// the closest cache point, at or before now, plus the folded tail of the
+    /// transfers committed after its watermark. Always equal to
     /// [`balance_exact`](Ledger::balance_exact) at rest, and faster once a
-    /// cache point keeps the tail short. With no cache point yet it returns the
-    /// authoritative live-posting sum directly (rather than folding the whole
-    /// history) and bootstraps a cache point in the background. Once enough
-    /// credits/debits have accrued since the closest cache point, it also appends
-    /// a new one in the background for later reads.
+    /// cache point keeps the tail short.
+    ///
+    /// With no cache point yet, it returns the authoritative live-posting sum
+    /// straight away and folds no history. It then bootstraps a cache point in
+    /// the background. Once enough credits and debits accrue since the closest
+    /// cache point, it also appends a new one in the background, for a later
+    /// read.
     pub async fn balance(
         &self,
         account: &AccountId,
@@ -263,19 +270,19 @@ impl Ledger {
     }
 
     /// The balance as it stood at `as_of`, a commit instant in unix
-    /// milliseconds: the closest cache point at or before `as_of`, plus the tail
-    /// of transfers committed after that point's watermark and up to `as_of`
-    /// (ADR-0019).
+    /// milliseconds. It is the closest cache point at or before `as_of`, plus
+    /// the tail of the transfers committed after the watermark of that point.
+    /// That tail runs up to `as_of` (ADR-0019).
     ///
-    /// `as_of` is commit time and never the value date, because the cache points
-    /// a read folds against are watermarked by the commit clock.
+    /// `as_of` is commit time and never the value date, because the commit
+    /// clock watermarks the cache points a read folds against.
     ///
-    /// With no cache point at or before `as_of`, this folds the whole history up
-    /// to it instead of taking the live-posting sum that
-    /// [`balance`](Ledger::balance) falls back on: a posting carries no
-    /// timestamp, so that sum is always "now". It also appends no cache point,
-    /// since a new one's watermark comes from the current clock and would
-    /// describe a window this read never looked at.
+    /// With no cache point at or before `as_of`, this folds the whole history
+    /// up to it. It does not take the live-posting sum that
+    /// [`balance`](Ledger::balance) falls back on, because a posting carries no
+    /// timestamp and that sum is always "now". It also appends no cache point.
+    /// The watermark of a new one comes from the current clock, and it would
+    /// name a window this read never looked at.
     pub async fn balance_as_of(
         &self,
         account: &AccountId,
@@ -314,11 +321,11 @@ impl Ledger {
 
     /// Report the per-subaccount balances of a base account for one asset.
     ///
-    /// One entry per non-closed subaccount, each read through the everyday cached
-    /// [`balance`](Ledger::balance) so every balance read goes through one path.
-    /// `sub == None` spans every subaccount of `account`'s base id; `Some(s)`
-    /// restricts to that one. Balances are never summed across subaccounts
-    /// (ADR-0012).
+    /// One entry per non-closed subaccount, each read through the everyday
+    /// cached [`balance`](Ledger::balance), so every balance read takes one
+    /// path. `sub == None` spans every subaccount of the base id of `account`;
+    /// `Some(s)` restricts to that one. Balances are never summed across
+    /// subaccounts (ADR-0012).
     pub async fn balances(
         &self,
         account: &AccountId,
@@ -368,7 +375,7 @@ impl Ledger {
 
     /// List the non-closed subaccounts of a base account.
     ///
-    /// This scans every account row and filters in memory, so it pays for
+    /// This scans every account row and filters in memory, so it pays for the
     /// subaccounts that were created and later closed (ADR-0012).
     #[instrument(skip(self), name = "ledger.list_subaccounts")]
     pub async fn list_subaccounts(
@@ -388,16 +395,17 @@ impl Ledger {
         Ok(subs)
     }
 
-    /// Spawn a best-effort background append gated on `snapshot_interval` new
-    /// credits/debits. Uses only the store handle and config, so it needs no
-    /// `Arc<Self>` and can run from a `&self` read.
+    /// Spawn a best-effort background append, gated on `snapshot_interval` new
+    /// credits and debits. It uses the store handle and the config alone, so it
+    /// needs no `Arc<Self>` and runs from a `&self` read.
     ///
-    /// Redundant spawns are cheap, not suppressed here: the storage-based debounce
-    /// inside [`append_cache_point`] (keyed on the newest shared cache-point row,
-    /// with `debounce_ms == grace`) returns before the fold when a recent cache
-    /// point already exists, so a hot account read at high QPS does at most one
-    /// fold per grace window, coordinated across every instance rather than in
-    /// this process's memory.
+    /// A redundant spawn is cheap, and nothing suppresses it here. The
+    /// storage-based debounce inside [`append_cache_point`] returns before the
+    /// fold when a recent cache point is already there. It keys on the newest
+    /// shared cache-point row, with `debounce_ms == grace`. So a hot account
+    /// read at high QPS does at most one fold per grace window. That is
+    /// coordinated across every instance, and not in the memory of this
+    /// process.
     fn spawn_append(&self, account: AccountId, asset: Arc<Asset>) {
         let store = Arc::clone(&self.store);
         let grace = self.projection.grace_ms;

@@ -2,8 +2,8 @@
 //!
 //! Escrow is a pending state, and this ledger has no pending state: every
 //! transfer is final the moment it commits. So the state lives in an account.
-//! Value sits in an escrow account per agreement, and "in escrow" is not a flag
-//! anyone set, it is the balance of that account being non-zero.
+//! Value sits in an escrow account per agreement. "In escrow" is not a flag
+//! anyone set. It is a non-zero balance on that account.
 //!
 //! See `doc/pending-states.md`.
 //!
@@ -14,8 +14,9 @@
 
 use kuatia::prelude::*;
 
-/// Top-level account every agreement's escrow hangs off as a subaccount, so one
-/// agreement's money can never be spent by another and each closes on its own.
+/// The top-level account each agreement hangs its escrow off, as a subaccount.
+/// So no agreement can spend the money of another, and each one closes on its
+/// own.
 const ESCROW: i64 = 50;
 
 fn escrow_for(agreement: i64) -> AccountId {

@@ -1,4 +1,5 @@
-//! The [`Envelope`]: the atomic unit a [`Transfer`](crate::Transfer) resolves into.
+//! The [`Envelope`]: the atomic unit a [`Transfer`](crate::Transfer) resolves
+//! into.
 
 use crate::ids::{AccountId, AccountSnapshotId, BookId, PostingId};
 use crate::posting::NewPosting;
@@ -60,9 +61,9 @@ impl Envelope {
         &self.metadata
     }
 
-    /// The caller's reference for this entry, under the reserved
-    /// [`REFERENCE_KEY`](crate::REFERENCE_KEY). Bytes rather than a string: a
-    /// caller writing the map directly is not held to the UTF-8 that
+    /// The reference the caller gave this entry, under the reserved
+    /// [`REFERENCE_KEY`](crate::REFERENCE_KEY). Bytes and not a string, because
+    /// a caller that writes the map directly is not held to the UTF-8 that
     /// [`TransferBuilder::reference`](crate::TransferBuilder::reference)
     /// writes.
     pub fn reference(&self) -> Option<&[u8]> {
@@ -83,7 +84,7 @@ impl Envelope {
     }
 }
 
-/// Builder for constructing [`Envelope`] values.
+/// The builder that assembles an [`Envelope`].
 #[derive(Default)]
 pub struct EnvelopeBuilder {
     envelope: Envelope,

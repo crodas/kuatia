@@ -10,16 +10,38 @@
 
 ## Context and Problem Statement
 
-Every transfer was stamped with `now_millis()` at commit and nothing else, so the ledger knew when an entry was recorded and never when it takes effect. Banks and fintechs need both: an entry booked today can be valued last week (a correction, a late settlement) or next week (a future-dated standing order), and a period report asks for the entries *valued* in that period, not the ones typed in it. Transfer queries filtered only on the commit clock, so period-correct reporting was not expressible.
+A commit stamped every transfer with `now_millis()` and nothing else. So the
+ledger knew when it recorded an entry, and never knew when that entry takes
+effect.
 
-The obvious shape, letting a caller set `created_at`, is unsafe here. `created_at` is the clock the balance cache folds its tail against: `balance` reads the closest cache point and adds every transfer committed after its watermark. A backdated `created_at` would place a transfer behind an existing watermark, so the cached `balance` would silently omit it while `balance_exact` included it, breaking the invariant the projection suite exists to assert.
+A bank and a fintech both need both dates. An entry that the ledger books today
+can be valued last week, as a correction or a late settlement. It can be valued
+next week, as a standing order with a future date. A report for a period asks
+for the entries *valued* in that period, and not the entries that someone typed
+in it.
+
+A transfer query filtered on the commit clock alone. So nothing could express a
+report that is correct for a period.
+
+The obvious shape is unsafe here, and that shape is a `created_at` that the
+caller sets. `created_at` is the clock that the balance cache folds its tail
+against. `balance` reads the closest cache point, then adds every transfer that
+committed after that point's watermark.
+
+A backdated `created_at` would place a transfer behind a watermark that exists.
+The cached `balance` would then leave that transfer out without a word, and
+`balance_exact` would include it. That breaks the invariant which the projection
+suite exists to assert.
 
 ## Decision Drivers
 
-* A period report is worth nothing if the date it groups by is the typist's clock.
-* The balance cache's correctness depends on one clock meaning one thing.
+* A report for a period is worth nothing when the date it groups by is the clock
+  of the person who typed the entry.
+* The correctness of the balance cache depends on one clock that means one
+  thing.
 * A value date is a business fact that a timezone must not be able to shift.
-* The duplicate-transfer trap (ADR-0026) should not reopen on backdated entries.
+* The trap of a duplicate transfer (ADR-0026) must not reopen on a backdated
+  entry.
 
 ## Considered Options
 
@@ -31,61 +53,105 @@ The obvious shape, letting a caller set `created_at`, is unsafe here. `created_a
 
 **Cons:**
 
-* Bad, because it breaks cached balances, as above. The failure is silent and the two balance reads disagree.
-* Bad, because one column would then mean two things, and no later reader could tell which.
+* Bad, because it breaks a cached balance, as above. The failure says nothing,
+  and the two balance reads then disagree.
+* Bad, because one column would then mean two things, and no later reader could
+  tell which one it meant.
 
 #### A separate `value_date`, outside the content address
 
 **Pros:**
 
-* Good, because a value date entered wrongly could be corrected in place.
+* Good, because a correction could then fix a wrong value date in place.
 
 **Cons:**
 
-* Bad, because two backdated deposits of the same amount to the same account would still collapse into one transfer unless the caller also set a reference, so ADR-0026's trap stays open on exactly the path where a correction is most likely.
-* Bad, because a mutable field on an otherwise immutable record invites a second one.
+* Bad, because two backdated deposits of one amount to one account would still
+  collapse into one transfer, unless the caller also set a reference. So the
+  trap of ADR-0026 stays open on exactly the path where a correction is most
+  likely.
+* Bad, because a mutable field on a record that is otherwise immutable invites a
+  second mutable field.
 
 #### A separate `value_date`, inside the content address (chosen)
 
 **Pros:**
 
-* Good, because the commit clock keeps its single meaning and the balance cache is untouched.
-* Good, because two entries differing only in the day they take effect are two transfers, which closes the duplicate trap for dated entries without a reference.
-* Good, because the date is covered by the same tamper evidence as the rest of the entry.
+* Good, because the commit clock still means one thing, and nothing touches the
+  balance cache.
+* Good, because two entries that differ only in the day they take effect are two
+  transfers. That closes the duplicate trap for a dated entry, and the caller
+  needs no reference.
+* Good, because the same tamper evidence covers the date and the rest of the
+  entry.
 
 **Cons:**
 
-* Bad, because a value date cannot be corrected in place: an entry valued wrongly is reversed and reposted.
-* Bad, because the preimage changed, so `CANONICAL_VERSION` is bumped and content addresses computed under an earlier version do not reproduce.
+* Bad, because nothing can correct a value date in place. The ledger reverses an
+  entry with a wrong value and reposts it.
+* Bad, because the preimage changed. So `CANONICAL_VERSION` moves up, and a
+  content address that something computed under an earlier version does not come
+  back the same.
 
 ## Decision Outcome
 
-Chosen option: a separate `ValueDate` on `Transfer` and `Envelope`, inside the content address.
+Chosen option: a separate `ValueDate` on `Transfer` and `Envelope`, inside the
+content address.
 
-`ValueDate` is a calendar day held as days since 1970-01-01, not an instant, because a value date is a business fact: an entry valued 20 November is valued 20 November wherever it is read, and an instant would make that depend on a reader's timezone. `ValueDate::new` rejects a date that does not exist, so `TransferBuilder::value_date` stays infallible and does not repeat the mid-chain `Result` that `deposit` has.
+`ValueDate` is a calendar day, held as days since 1970-01-01, and it is not an
+instant. A value date is a business fact. An entry valued 20 November is valued
+20 November wherever a reader reads it, and an instant would tie that to the
+reader's timezone.
 
-`None` means the entry takes effect the day it was committed, and is tagged in the preimage rather than omitted, so "no value date" and "valued on day zero" cannot encode identically.
+`ValueDate::new` rejects a date that does not exist. So
+`TransferBuilder::value_date` stays infallible, and it does not repeat the
+`Result` that sits mid-chain on `deposit`.
 
-A reversal carries the original's value date, so the period an entry landed in is the period it is undone in. A compensating entry valued later would leave the first period still reporting the amount it is meant to cancel. A caller who wants it dated otherwise builds the envelope and commits that.
+`None` means the entry takes effect on the day of its commit. The preimage tags
+that case rather than leaves it out. So "no value date" and "valued on day zero"
+cannot encode to the same bytes.
 
-`TransferQuery` gains `from_value_date` and `to_value_date`, kept apart from `from_ts` and `to_ts` because a report asks for one clock or the other, never both at once. An entry with no value date falls outside an explicit window rather than inside every one.
+A reversal carries the value date of the original. So the period an entry landed
+in is the period of its reversal. A compensating entry with a later value would
+leave the first period with a report of the amount that the entry is meant to
+cancel. A caller that wants another date builds the envelope and commits that.
 
-Migration 013 adds a nullable `transfers.value_date` column with an index. It is a filterable projection of the envelope's field, written at commit and never read back, so the database can answer a period query without loading every candidate row. The `book` column is the same arrangement.
+`TransferQuery` gains `from_value_date` and `to_value_date`. They stay apart
+from `from_ts` and `to_ts`, because a report asks for one clock or the other and
+never for both at once. An entry with no value date falls outside an explicit
+window, rather than inside every window.
+
+Migration 013 adds a nullable `transfers.value_date` column, with an index. It
+is a projection of the envelope's field that a filter can use. A commit writes
+it, and nothing reads it back. So the database can answer a query for a period
+and load no candidate row. The `book` column is the same arrangement.
 
 ### Positive Consequences
 
-* Period-correct reporting is expressible, and the as-of balance and trial balance on the roadmap now have a date to group by.
-* A backdated deposit repeats safely without a reference, because the date distinguishes it.
-* The balance projection is untouched: `created_at` still means the instant the ledger committed the entry.
+* A report that is correct for a period is now expressible. The as-of balance
+  and the trial balance on the roadmap both have a date to group by.
+* A backdated deposit repeats safely with no reference, because the date
+  separates it from the first one.
+* Nothing touches the balance projection. `created_at` still means the instant
+  at which the ledger committed the entry.
 
 ### Negative Consequences
 
-* `CANONICAL_VERSION` moves to 6, so every content address changes. Acceptable in an unreleased cycle that has already changed them once, and the version byte exists to gate exactly this.
-* Correcting a value date means reverse and repost, which is more ceremony than an update and is also the trail an auditor expects.
-* The value date is stored twice, in the envelope JSON and in its own column. The column is derived and never read back, the same compromise `book` already makes for the same reason.
+* `CANONICAL_VERSION` moves to 6, so every content address changes. That is
+  acceptable in a cycle that has not shipped, and which already changed them
+  once. The version byte exists to gate exactly this.
+* A correction to a value date means a reverse and a repost. That is more
+  ceremony than an update, and it is also the trail an auditor expects.
+* The ledger stores the value date twice, in the envelope JSON and in its own
+  column. The column is derived, and nothing reads it back. `book` already makes
+  the same compromise, for the same reason.
 
 ## Links
 
-* Follows [ADR-0026](0026-public-api-vocabulary.md), whose `reference` closed the duplicate-transfer trap this extends to dated entries.
-* Constrained by [ADR-0019](0019-cached-balance-projection.md): the cache folds its tail by commit time, which is why the value date had to be a new field.
-* Extends [ADR-0010](0010-event-stream-vs-transfer-log.md)'s transfer log with the second date a reporting caller needs.
+* Follows [ADR-0026](0026-public-api-vocabulary.md). Its `reference` closed the
+  trap of a duplicate transfer, and this record extends that to a dated entry.
+* Constrained by [ADR-0019](0019-cached-balance-projection.md). The cache folds
+  its tail by commit time, which is the reason the value date needed a new
+  field.
+* Extends the transfer log of [ADR-0010](0010-event-stream-vs-transfer-log.md),
+  with the second date that a caller needs for a report.

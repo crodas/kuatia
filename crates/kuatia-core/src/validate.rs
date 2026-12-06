@@ -1,10 +1,10 @@
-//! Pure, sync validation — the auditable heart of the ledger.
+//! Pure, sync validation: the auditable heart of the ledger.
 //!
 //! [`validate_and_plan`] enforces every invariant (conservation, double-spend,
-//! account state, overdraft, book policy) and produces a [`Plan`] describing the
-//! effects to apply. It takes no IO, no clock, and no randomness, so it is deterministic
-//! and testable with golden vectors. The caller provides pre-loaded state via
-//! [`PlanInput`]; this module never touches storage.
+//! account state, overdraft, book policy). It produces a [`Plan`] that names
+//! the effects to apply. It takes no IO, no clock, and no randomness, so it is
+//! deterministic and testable with golden vectors. The caller provides
+//! pre-loaded state through [`PlanInput`]; this module never touches storage.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -19,8 +19,8 @@ use kuatia_types::*;
 // Input / Output
 // ---------------------------------------------------------------------------
 
-/// Pre-loaded state the caller must supply. Borrowing avoids copies on the
-/// hot path and keeps this module allocation-free for the validation itself.
+/// Pre-loaded state the caller must supply. A borrow avoids a copy on the hot
+/// path, and it keeps this module allocation-free for the validation itself.
 pub struct PlanInput<'a> {
     /// The envelope to validate.
     pub envelope: &'a Envelope,
@@ -30,15 +30,15 @@ pub struct PlanInput<'a> {
     pub accounts: &'a HashMap<AccountId, Account>,
     /// Current balances keyed by (account, asset).
     pub balances: &'a HashMap<(AccountId, AssetId), Cent>,
-    /// The book gating this transfer, if one is loaded. `Some` enforces the
-    /// book's [`BookPolicy`] (allowed assets/accounts/flags); `None` means the
-    /// implicit unrestricted default book. The async layer is responsible for
-    /// rejecting a *named* book id that has no row before reaching here.
+    /// The book that gates this transfer, if one is loaded. `Some` enforces the
+    /// [`BookPolicy`] of the book (allowed assets/accounts/flags); `None` means
+    /// the implicit unrestricted default book. The async layer must reject a
+    /// *named* book id that has no row, before control gets here.
     pub book: Option<&'a Book>,
 }
 
 /// The validated effects to apply atomically. Produced only when every
-/// invariant holds, so the store can apply it without re-checking.
+/// invariant holds, so the store can apply it and re-check nothing.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
     /// Content-addressed id of the validated transfer.
@@ -55,12 +55,11 @@ pub struct Plan {
 
 /// The exact stored state [`validate_and_plan`] reads for a given envelope.
 ///
-/// Validation's correctness rests on being handed *complete* state: a missing
-/// balance key silently defaults to zero and would flip an overdraft decision.
-/// Deriving the key-set here, in the pure core, gives that "load everything
-/// validation reads" rule one home and one test surface. The async loader
-/// iterates these keys rather than re-deriving its own, so it cannot
-/// under-fetch.
+/// The correctness of validation rests on *complete* state. An absent balance
+/// key silently defaults to zero, and that would flip an overdraft decision.
+/// The key-set comes from here, in the pure core, so the "load everything
+/// validation reads" rule has one home and one test surface. The async loader
+/// iterates these keys and derives none of its own, so it cannot under-fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequiredState {
     /// Posting ids validation reads: exactly `envelope.consumes()`.
@@ -73,19 +72,19 @@ pub struct RequiredState {
     pub balances: Vec<(AccountId, AssetId)>,
 }
 
-/// Accounts and balance keys implied purely by the postings an envelope touches:
-/// owners of its created and consumed postings, plus the `(owner, asset)` balance
-/// key for each. This is the one walk [`required_state`] (what the loader fetches)
-/// and [`validate_and_plan`] (what it reads) both derive from, so the load set and
-/// the read set cannot drift.
+/// Accounts and balance keys implied purely by the postings an envelope
+/// touches. Those are the owners of its created and consumed postings, plus the
+/// `(owner, asset)` balance key for each. This is the one walk that
+/// [`required_state`] (what the loader fetches) and [`validate_and_plan`] (what
+/// it reads) both derive from. So the load set and the read set cannot drift.
 struct PostingKeys {
     owners: Vec<AccountId>,
     balances: Vec<(AccountId, AssetId)>,
 }
 
-/// Add `amount` to its asset's bucket, starting the bucket at zero of that
-/// asset. The add refuses a mismatch, so the bucket cannot end up holding a
-/// sum of two assets even if the key were wrong.
+/// Add `amount` to the bucket of its asset. A new bucket starts at zero of that
+/// asset. The add refuses a mismatch, so the bucket cannot hold a sum of two
+/// assets even if the key were wrong.
 fn fold_by_asset(
     buckets: &mut HashMap<AssetId, Amount>,
     amount: &Amount,
@@ -99,9 +98,9 @@ fn fold_by_asset(
     Ok(())
 }
 
-/// The bucket's sum, or nothing of that asset when the side is empty. Compared
-/// by value, since the two sides are the same asset by construction and a
-/// missing side has no asset handle to build a zero from.
+/// The sum of the bucket, or nothing of that asset when the side is empty.
+/// Compared by value, because the two sides are the same asset by construction.
+/// An absent side has no asset handle to build a zero from.
 fn sum_of(buckets: &HashMap<AssetId, Amount>, asset: &AssetId) -> Cent {
     buckets
         .get(asset)
@@ -129,13 +128,14 @@ fn posting_keys(envelope: &Envelope, consumed_postings: &[Posting]) -> PostingKe
 
 /// Derive the state key-set [`validate_and_plan`] will read.
 ///
-/// The consumed postings must be passed in because their owner and asset (which
-/// drive the account and balance key-sets) live in the store, not the envelope.
-/// The loader therefore fetches `envelope.consumes()` first, then calls this to
-/// own every remaining key. Both this and [`validate_and_plan`] derive their
-/// account and balance keys from one shared `posting_keys` walk, so they cannot
-/// drift; the only
-/// extra keys named here are the snapshot-pinned accounts (validated in step 5b),
+/// The consumed postings must be passed in. Their owner and asset drive the
+/// account and balance key-sets, and both live in the store rather than the
+/// envelope. So the loader fetches `envelope.consumes()` first, then calls this
+/// to own every key that is left.
+///
+/// Both this and [`validate_and_plan`] derive their account and balance keys
+/// from one shared `posting_keys` walk, so they cannot drift. The only extra
+/// keys named here are the snapshot-pinned accounts (validated in step 5b),
 /// which the loader must fetch even when they own no posting.
 pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> RequiredState {
     let PostingKeys {
@@ -173,7 +173,7 @@ pub enum ValidationError {
     OwnershipViolation {
         /// The posting that failed the ownership check.
         posting_id: PostingId,
-        /// The account that should own the posting.
+        /// The account that must own the posting.
         expected: AccountId,
         /// The account that actually owns the posting.
         actual: AccountId,
@@ -193,9 +193,10 @@ pub enum ValidationError {
         /// Total value of created postings for this asset.
         created_sum: Cent,
     },
-    /// Projected balance would go negative on an account that forbids overdraft.
-    /// The model is binary: an account either permits unbounded overdraft or
-    /// forbids any negative balance, so there is no configurable floor to report.
+    /// Projected balance would go negative on an account that forbids
+    /// overdraft. The model is binary: an account either permits unbounded
+    /// overdraft or forbids any negative balance, so there is no configurable
+    /// floor to report.
     OverdraftExceeded {
         /// The account that would be overdrawn.
         account: AccountId,
@@ -229,7 +230,8 @@ pub enum ValidationError {
         /// The disallowed asset.
         asset: AssetId,
     },
-    /// An account is not permitted to participate by the transfer's book policy.
+    /// An account is not permitted to participate by the transfer's book
+    /// policy.
     BookAccountNotAllowed {
         /// The book whose policy rejected the account.
         book: BookId,
@@ -238,7 +240,7 @@ pub enum ValidationError {
     },
     /// An arithmetic operation overflowed.
     Overflow,
-    /// Two amounts of different assets were combined while folding a side of
+    /// Two amounts of different assets were combined in a fold of one side of
     /// the conservation check, which means a bucket key lost its asset.
     Amount(AmountError),
 }
@@ -337,10 +339,10 @@ impl From<AmountError> for ValidationError {
 
 /// The single entry point for all ledger invariant checks.
 ///
-/// Pure, sync, deterministic — no IO, no clock, no randomness — so the
-/// invariants are testable with golden vectors and replay deterministically.
-/// Returns a [`Plan`] only when every invariant holds; otherwise returns the
-/// specific [`ValidationError`] that was violated.
+/// Pure, sync and deterministic, with no IO, no clock and no randomness. So the
+/// invariants are testable with golden vectors, and they replay
+/// deterministically. Returns a [`Plan`] only when every invariant holds;
+/// otherwise returns the specific [`ValidationError`] that was violated.
 pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> {
     let envelope = input.envelope;
 

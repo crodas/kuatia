@@ -2,11 +2,11 @@
 //! columns it stores, and rows back into domain types.
 //!
 //! Identifier and payload columns are text, so a row stays legible in any SQL
-//! client: content-addressed ids as hex `TEXT`, JSON payloads as their `TEXT`
-//! serialization. Amounts are the exception. They are stored natively so the
-//! database can sum and order them (ADR-0024), which means their wire form
-//! depends on the backend, and every amount crosses this module through
-//! [`bind_money`] and [`row_to_cent`] rather than through `Display`/`FromStr`.
+//! client. Content-addressed ids are hex `TEXT`, and a JSON payload is its
+//! `TEXT` serialization. Amounts are the exception. They are stored natively,
+//! so the database can sum and order them (ADR-0024). Their wire form then
+//! depends on the backend, so every amount crosses this module through
+//! [`bind_money`] and [`row_to_cent`], and not through `Display`/`FromStr`.
 
 use std::sync::Arc;
 
@@ -23,10 +23,11 @@ use kuatia_types::*;
 
 use crate::dialect::Dialect;
 
-/// Bind one amount, in whichever form the backend's column takes: the decimal
-/// string for a PostgreSQL `NUMERIC` (the SQL must wrap the placeholder in
-/// [`Dialect::money_bind`]), the 16-byte order-preserving encoding for a SQLite
-/// `BLOB`. `.bind` is typed, so the two arms cannot be collapsed.
+/// Bind one amount, in whichever form the column of the backend takes. A
+/// PostgreSQL `NUMERIC` takes the decimal string, and the SQL must wrap the
+/// placeholder in [`Dialect::money_bind`]. A SQLite `BLOB` takes the 16-byte
+/// order-preserving encoding. `.bind` is typed, so the two arms cannot be
+/// collapsed.
 pub(crate) fn bind_money<'q>(
     q: Query<'q, sqlx::Any, AnyArguments<'q>>,
     dialect: Dialect,
@@ -67,9 +68,9 @@ pub(crate) fn row_to_cent(
     }
 }
 
-/// Serialize a value to a JSON string. Payload columns store JSON as `TEXT` so
-/// the database is directly readable for auditing; the ledger never queries into
-/// the JSON, so no binary or indexed representation is needed.
+/// Serialize a value to a JSON string. Payload columns store JSON as `TEXT`, so
+/// an audit can read the database directly. The ledger never queries into the
+/// JSON, so it needs no binary or indexed representation.
 pub(crate) fn serialize_json<T: serde::Serialize>(val: &T) -> Result<String, StoreError> {
     serde_json::to_string(val).map_err(|e| StoreError::Internal(format!("json serialization: {e}")))
 }
@@ -79,8 +80,8 @@ pub(crate) fn deserialize_json<T: serde::de::DeserializeOwned>(s: &str) -> Resul
 }
 
 /// Lower-case hex encoding. Binary identifiers (content-addressed hashes) are
-/// stored as hex `TEXT` so a row is legible in any SQL client and matches the
-/// hex form used in logs and `Debug` output.
+/// stored as hex `TEXT`, so a row is legible in any SQL client. The form also
+/// matches the hex in logs and in `Debug` output.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -145,9 +146,9 @@ pub(crate) fn row_to_account(row: &AnyRow) -> Result<Account, StoreError> {
     })
 }
 
-/// Decode the asset definition a posting read joins in. The registry row is
-/// the same JSON `AssetStore` writes, so a posting comes back whole without a
-/// second query and without a lookup that could fail.
+/// Decode the asset definition a posting read joins in. The registry row is the
+/// same JSON `AssetStore` writes. So a posting comes back whole, with no second
+/// query and no lookup that could fail.
 pub(crate) fn row_to_asset(row: &AnyRow) -> Result<Arc<Asset>, StoreError> {
     let data: Option<String> = row
         .try_get("asset_def")

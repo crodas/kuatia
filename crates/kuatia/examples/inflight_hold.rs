@@ -1,10 +1,10 @@
 //! Authorize a payment hold, capture it in parts over time, then void the rest.
 //!
-//! This mirrors a card-style authorization: the customer's funds are parked in
-//! per-destination holding accounts up front, captured (confirmed) in slices as
-//! goods ship, and whatever is never captured is released (voided) back to the
-//! customer. The `sleep` calls stand in for the real time that passes between
-//! authorization, each capture, and the final release.
+//! This mirrors a card-style authorization. The funds of the customer are
+//! parked in per-destination holding accounts up front. They are captured
+//! (confirmed) in slices as goods ship. Whatever is never captured is released
+//! (voided) back to the customer. The `sleep` calls stand in for the real time
+//! that passes between the authorization, each capture and the final release.
 //!
 //! Run with:
 //! ```sh

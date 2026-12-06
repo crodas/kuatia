@@ -1,8 +1,8 @@
 //! Pure, sans-IO decision logic for the ledger.
 //!
-//! This crate contains no IO, no async runtime, and near-zero dependencies so that
-//! the auditable heart of the ledger can be tested with golden vectors, replayed
-//! deterministically, and embedded anywhere.
+//! This crate contains no IO, no async runtime, and near-zero dependencies. So
+//! the auditable heart of the ledger can be tested with golden vectors,
+//! replayed deterministically, and embedded anywhere.
 
 pub mod hash;
 pub mod posting_resolution;

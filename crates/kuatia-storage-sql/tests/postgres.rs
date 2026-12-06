@@ -4,16 +4,16 @@
 //! PostgreSQL conformance run.
 //!
 //! The same `store_tests!` suite the SQLite backend passes, driven against a
-//! real PostgreSQL instance so the Postgres-only code paths (the `FOR UPDATE`
-//! row locks behind `lock_clause`, the `ON CONFLICT` upserts) are actually
-//! exercised. Point `DATABASE_URL` at a Postgres database to run it; the CI
+//! real PostgreSQL instance. So the Postgres-only code paths run for real: the
+//! `FOR UPDATE` row locks behind `lock_clause`, and the `ON CONFLICT` upserts.
+//! Point `DATABASE_URL` at a Postgres database to run it, and the CI
 //! `Test (PostgreSQL)` job supplies one.
 //!
 //! Unlike `sqlite::memory:`, where every pool is its own fresh database, all
-//! tests here share one Postgres database and the conformance tests reuse fixed
-//! ids. Each store therefore gets its own uniquely-named schema, and the pool is
-//! pinned to a single connection so the session `search_path` set below persists
-//! for the store's whole lifetime.
+//! tests here share one Postgres database, and the conformance tests reuse
+//! fixed ids. So each store gets its own uniquely-named schema. The pool is
+//! also pinned to a single connection. That is what makes the session
+//! `search_path` set below last for the whole life of the store.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,10 +73,10 @@ async fn new_store_with_pool() -> (SqlStore, Pool<Any>) {
 
 kuatia_storage::store_tests!(new_store);
 
-/// Amounts are stored as native `NUMERIC`, not text, and round-trip through the
-/// store. The type assertion is the point: under `sqlx::Any` an uncast
-/// `NUMERIC` fails the whole row, so this also proves every money `SELECT`
-/// goes through `Dialect::money_read` (ADR-0024).
+/// Amounts are stored as native `NUMERIC` and not text, and they round-trip
+/// through the store. The type assertion is the point. Under `sqlx::Any` an
+/// uncast `NUMERIC` fails the whole row, so this also proves that every money
+/// `SELECT` goes through `Dialect::money_read` (ADR-0024).
 #[tokio::test]
 async fn amount_columns_are_numeric() {
     let (store, pool) = new_store_with_pool().await;
@@ -123,8 +123,9 @@ async fn amount_columns_are_numeric() {
     }
 }
 
-/// The 013 migration adds the value-date column, and an existing row gets NULL:
-/// an entry booked before the column existed was valued the day it was booked.
+/// The 013 migration adds the value-date column, and a row that is already
+/// there gets NULL. An entry booked before the column existed was valued on the
+/// day it was booked.
 #[tokio::test]
 async fn migration_013_adds_value_date_as_null_for_existing_rows() {
     let (_store, pool) = new_store_with_pool().await;
@@ -153,8 +154,8 @@ async fn migration_013_adds_value_date_as_null_for_existing_rows() {
 }
 
 /// The 012 migration drops the reservation column and leaves every live row
-/// live, including one that still carried a token: it was never consumed, so it
-/// must stay spendable and keep counting toward the balance.
+/// live. That covers a row that still carried a token. It was never consumed,
+/// so it must stay spendable and it must still count toward the balance.
 #[tokio::test]
 async fn migration_012_drops_reservation_and_keeps_rows_live() {
     let (_store, pool) = new_store_with_pool().await;
@@ -191,8 +192,8 @@ async fn migration_012_drops_reservation_and_keeps_rows_live() {
     assert_eq!(row.try_get::<String, _>("s").unwrap(), "350");
 }
 
-/// The 011 migration rewrites the existing text amounts into `NUMERIC`, keeping
-/// their values (including negatives).
+/// The 011 migration rewrites the text amounts already stored into `NUMERIC`,
+/// and it keeps their values, a negative one too.
 #[tokio::test]
 async fn migration_011_converts_text_amounts() {
     let (_store, pool) = new_store_with_pool().await;

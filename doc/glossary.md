@@ -1,184 +1,198 @@
 # Glossary
 
-> Coming from classical accounting? See
-> [accounting-mapping.md](accounting-mapping.md) for how journals, entries, and
-> ledgers map onto Kuatia's transfers, postings, and books.
+> Do you come from classical accounting? See
+> [accounting-mapping.md](accounting-mapping.md) for how journals, entries and
+> ledgers map onto Kuatia's transfers, postings and books.
 
 ## Terms
 
 ### Posting
 
-A signed amount of one asset owned by one account. The fundamental unit of
-value in the ledger. Postings are immutable once created. A consumed posting
-leaves the live index but is never deleted from the record.
+A signed amount of one asset. One account owns it. It is the fundamental unit of
+value in the ledger. A posting is immutable after creation. A consumed posting
+leaves the live index, but the record keeps it forever.
 
-- **Positive posting**: value controlled by the account.
-- **Negative posting**: an offset position, allowed on any account that permits
-  overdraft (the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag is not set). It represents
-  issuance, external flow, boundary/system balancing, or an overdraft. An
-  account that forbids overdraft may not hold one.
+- **Positive posting**: value that the account controls.
+- **Negative posting**: an offset position. Any account that permits overdraft
+  can hold one, which is an account without the `DEBIT_MUST_NOT_EXCEED_CREDIT`
+  flag. It represents issuance, an external flow, a boundary or system balance,
+  or an overdraft. An account that forbids overdraft must not hold one.
 
-State: `Live` (unspent) → `Spent` (consumed by a committed transfer), derived
-from live-index membership rather than stored. **Balance** sums the live
-postings; there is nothing between the two states, so what an account holds and
-what it can spend are the same set.
+State: `Live` (unspent) → `Spent` (consumed by a committed transfer). The ledger
+derives the state from live-index membership and does not store it. **Balance**
+sums the live postings. There is no state between the two, so the set that an
+account holds and the set that it can spend are the same.
 
 ### Account
 
-A versioned entity that owns postings. Balance is never stored. It is always
-the sum of the live postings for a given (account, asset) pair.
+A versioned entity that owns postings. The ledger never stores a balance. A
+balance is always the sum of the live postings for one (account, asset) pair.
 
-Accounts have **flags** (lifecycle, the `DEBIT_MUST_NOT_EXCEED_CREDIT` balance
-constraint, and user-defined bits) and a **book** assignment. They carry no
-accounting class, so a class lives in metadata or a user flag bit: see
-[accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class).
+An account has **flags** for the lifecycle, for the
+`DEBIT_MUST_NOT_EXCEED_CREDIT` balance constraint, and for user-defined bits. It
+also has a **book** assignment. An account carries no accounting class, so a
+class lives in metadata or in a user flag bit: see [accounts carry no accounting
+class](accounts.md#accounts-carry-no-accounting-class).
 
-An account is identified by `AccountId { id: i64, sub: i64 }`: a base `id` plus a
-**subaccount**. `sub = 0` is the main account; a non-zero `sub` is a subaccount
-of the same base id, and each `(id, sub)` is a full account record with its own
-flags and lifecycle. Balances are reported per subaccount and never summed
-across them. See the Subaccount entry and
-[adr/0012-subaccounts.md](adr/0012-subaccounts.md).
+An `AccountId { id: i64, sub: i64 }` identifies an account. It is a base `id`
+plus a **subaccount**. `sub = 0` is the main account. A non-zero `sub` is a
+subaccount of the same base id.
+
+Each `(id, sub)` is a full account record with its own flags and lifecycle. The
+ledger reports balances per subaccount and never sums them across subaccounts.
+See the Subaccount entry and [adr/0012-subaccounts.md](adr/0012-subaccounts.md).
 
 ### Subaccount
 
-A partition of one owner's holdings under a shared base id. `AccountId::with_sub(id,
-sub)` names one; `AccountId::base()` returns the main account of an id. A base
-account does not roll up its subaccounts, so several independent balances live
-under one owner, each individually addressable, drained, and closed. Aggregate
-reads take a base `id` plus an optional subaccount filter; exact entity
-operations take the full `AccountId`. Subaccounts let one account hold many
-concurrent inflights (a hold is a subaccount of its destination).
+A partition of one owner's holdings under a shared base id.
+`AccountId::with_sub(id, sub)` names one. `AccountId::base()` returns the main
+account of an id. A base account does not roll up its subaccounts. So several
+independent balances live under one owner, and a caller can address, drain and
+close each one on its own.
 
-`AccountId` also has an IBAN-style string view via `Display` / `FromStr`: a fixed
-20 characters, an 18-char base-36 body of the packed legs then two mod-97 check
-digits (no country code), e.g. `FK9RA6QALU15JZ7DZM81` for `{ id: 5, sub: 7 }`
-(grouped: `FK9R A6QA LU15 JZ7D ZM81`, five groups of four). Parsing validates the
-checksum, rejecting mistyped ids. It is a presentation/routing form (the
-dashboard URLs); storage keeps the two `i64` legs. See ADR-0015.
+An aggregate read takes a base `id` plus an optional subaccount filter. An exact
+entity operation takes the full `AccountId`. Subaccounts let one account hold
+many concurrent inflights, because a hold is a subaccount of its destination.
+
+`AccountId` also has an IBAN-style string view through `Display` and `FromStr`.
+It is a fixed 20 characters: an 18-character base-36 body of the packed legs,
+then two mod-97 check digits. There is no country code.
+
+For `{ id: 5, sub: 7 }` the code is `FK9RA6QALU15JZ7DZM81`, grouped as
+`FK9R A6QA LU15 JZ7D ZM81` in five groups of four. A parse validates the
+checksum and rejects a mistyped id. The code is for display and for routes, and
+the dashboard URLs use it. Storage keeps the two `i64` legs. See ADR-0015.
 
 ### Asset
 
 A unit of value: a currency, a product, a token. Each asset is an independent
-conservation boundary, so the sum of consumed postings must equal the sum of
-created postings *per asset* in every transfer.
+conservation boundary. In every transfer, the sum of consumed postings must
+equal the sum of created postings *per asset*.
 
-A caller names one by its code: `ledger.asset("EUR", "\u{20ac}", 2)` registers
-it on first sight and hands back the handle, and a code already registered at
-another precision is refused rather than quietly returned (ADR-0030).
+A caller names one by its code. `ledger.asset("EUR", "\u{20ac}", 2)` registers
+the asset on first sight and returns the handle. The ledger refuses a code that
+is already registered at another precision (ADR-0030).
 
-`AssetId(u32)` identifies one, minted by the ledger, and an `Asset` or an
-`Arc<Asset>` converts into its id, so anything taking an asset accepts
-whichever a caller holds.
-`Asset { id, code, symbol, decimals }` is its registry row, written once and never updated, and `decimals` is the scale a
-written amount of it parses at. An unregistered asset has no amount: a
-[transfer](transfers.md) in one is rejected and a balance read of one fails,
-because nothing could say what the number means (ADR-0028).
+`AssetId(u32)` identifies one asset, and the ledger mints it. An `Asset` or an
+`Arc<Asset>` converts into its id, so a function that takes an asset accepts
+either form.
+
+`Asset { id, code, symbol, decimals }` is its registry row. The ledger writes
+that row once and never updates it. `decimals` gives the scale for a written
+amount of the asset. An unregistered asset has no amount. The ledger rejects a
+[transfer](transfers.md) in one, and a balance read of one fails, because
+nothing can say what the number means (ADR-0028).
 
 ### Amount
 
-A [`Cent`](crates.md) with the asset it is denominated in. The type exists so
-that two balances in different assets cannot be added: a `Cent` on its own
-compares and adds with any other.
+A [`Cent`](crates.md) and the asset that denominates it. The type exists so that
+a caller cannot add two balances in different assets. A `Cent` on its own
+compares and adds with any other `Cent`.
 
-Built only by conversion, in whichever form the caller has. An integer is minor
-units and a string is the written form at the asset's own scale, so
-`(500, usd)` and `("5.00", usd)` are the same amount of a two-decimal asset,
-and `("5.001", usd)` is refused rather than rounded. A fraction shorter than
-the scale is padded, so `"100.0"` of a two-decimal asset is ten thousand minor
-units.
+A caller builds an amount only by conversion, in whichever form the caller has.
+An integer is minor units. A string is the written form at the asset's own
+scale. So `(500, usd)` and `("5.00", usd)` are the same amount of a two-decimal
+asset. The ledger refuses `("5.001", usd)` and does not round it. The ledger
+pads a fraction shorter than the scale, so `"100.0"` of a two-decimal asset is
+ten thousand minor units.
 
-The value comes first, the way the money reads aloud. Three spellings reach the
-same conversion: the handle (`(500, usd)`), a reference to it (`(500, &usd)`,
-which is what a caller with one asset and several movements writes), and the
-asset's own side (`usd.amount(500)?`, the `Denominate` trait, which works on an
-`Asset` or an `Arc<Asset>` and has to be in scope).
+The value comes first. A person speaks the money in that order. Three spellings
+reach the same conversion:
 
-What comes back out is the amount itself: `Display` renders it at its asset's
-scale, `checked_add` and its siblings refuse two assets, and `minor_units()`
-gives the plain integer for a caller formatting its own layout. The money type
-underneath is not public (ADR-0029).
+- The handle, `(500, usd)`.
+- A reference to the handle, `(500, &usd)`, which is what a caller with one
+  asset and several movements writes.
+- The asset's own side, `usd.amount(500)?`, through the `Denominate` trait. It
+  works on an `Asset` or an `Arc<Asset>`, and it must be in scope.
+
+An operation returns the amount itself. `Display` renders it at its asset's
+scale. `checked_add` and the other checked methods refuse two assets.
+`minor_units()` gives the plain integer to a caller that formats its own layout.
+The money type underneath is not public (ADR-0029).
 
 ### Movement
 
-The intent layer's building block: an [amount](#amount) moving from one account
-to another. Movements express *what* should happen, and the ledger resolves
-them into concrete postings.
+The fundamental unit of the intent layer: an [amount](#amount) that moves from
+one account to another. A movement expresses *what* must happen. The ledger
+resolves movements into concrete postings.
 
 A caller states one as `(from, to, amount)`, and the stored `Movement` holds
-exactly that. So does a [`Posting`](#posting): the asset and the value do not
-travel separately anywhere above the database columns (ADR-0029).
+exactly that. A [`Posting`](#posting) holds the same pair. The asset and the
+value stay together everywhere above the database columns (ADR-0029).
 
 ### Transfer
 
-One or more movements to execute atomically. Built via `TransferBuilder`,
-committed via `ledger.commit(transfer)`.
+One or more movements to run atomically. `TransferBuilder` builds one.
+`ledger.commit(transfer)` commits it.
 
 ### Envelope
 
 The resolved, concrete form of a transfer: which postings to consume and which
-to create. Produced by the resolve step (`commit`), or built directly and
-committed via `commit_envelope(envelope)`.
+to create. The resolve step inside `commit` produces one. A caller can also
+build one directly and commit it with `commit_envelope(envelope)`.
 
 ### Atomic commit
 
-The design where a whole transfer commits in one store transaction
-(`CommitStore::commit_envelope`). The pure core validates first; the transaction
-re-checks the stateful guards inside it (double-spend, freeze/close, overdraft
-floor) and applies the effects all-or-nothing. A crash leaves no half-applied
-state, so there is no write-ahead log and no recovery. See ADR-0023 (superseding
-ADR-0003). The remaining posting/account write methods stay dumb: each applies
-one update and returns the number of affected rows, never interpreting it.
+The design where a whole transfer commits in one store transaction, through
+`CommitStore::commit_envelope`. The pure core validates first. The transaction
+then re-checks the stateful guards inside itself: double-spend, freeze and
+close, and the overdraft floor. It applies the effects all-or-nothing. A crash
+leaves no half-applied state, so there is no write-ahead log and no recovery.
+
+See ADR-0023, which supersedes ADR-0003. The other posting and account write
+methods stay simple. Each one applies one update and returns the number of
+affected rows. No method interprets that number.
 
 ### Double-spend guard
 
-The concurrency-control mechanism for consumed postings: inside the atomic
-commit, deleting a consumed live posting is a single atomic conditional update,
-so two commits cannot both spend it. The loser sees the row gone and is rejected
-with `DoubleSpend`. This (not a global validation snapshot) is what prevents
-double-spend.
+The concurrency-control mechanism for consumed postings. Inside the atomic
+commit, the deletion of a consumed live posting is one atomic conditional
+update. So two commits cannot both spend it. The second commit sees that the row
+is gone, and the ledger rejects it with `DoubleSpend`. This is what prevents a
+double-spend. A global validation snapshot does not.
 
 ### Book
 
-A **Book is a transfer policy scope**: it gates which accounts and assets may
+A **Book is a transfer policy scope**: it gates which accounts and assets can
 participate in a transfer. Note what it is *not*:
 
-- It is **not** the classical accounting journal (the chronological book of
-  entries). That role is played by the append-only transfer log itself.
-- It does **not** partition balances. Accounts and their balances are global;
-  a Book only gates *who can transact with whom in what context*.
+- It is **not** the classical accounting journal, the chronological book of
+  entries. The append-only transfer log has that role.
+- It does **not** partition balances. Accounts and their balances are global. A
+  Book only gates *who can transact with whom in what context*.
 
-A book is `{ id, name, policy }`, where the `policy` (`BookPolicy`) holds:
-- `allowed_assets`: if non-empty, only these assets may appear in movements.
-- `allowed_flags`: if non-empty, accounts with ANY of these flags may
+A book is `{ id, name, policy }`, where the `policy`, a `BookPolicy`, holds:
+- `allowed_assets`: if non-empty, only these assets can appear in movements.
+- `allowed_flags`: if non-empty, accounts with ANY of these flags can
   participate.
-- `allowed_accounts`: if non-empty, these specific accounts may participate
-  (in addition to flag matches).
+- `allowed_accounts`: if non-empty, these specific accounts can participate, in
+  addition to the flag matches.
 
-An empty policy (no restrictions) allows any account and any asset.
+An empty policy has no restrictions and allows any account and any asset.
 
 ### Conservation
 
-For every transfer, for each asset: `sum(consumed) == sum(created)`. This is
-the double-entry-style safety invariant (the UTXO-model equivalent of
-`Σ debits = Σ credits`), enforced at the type level. No value is created or
-destroyed. It only moves.
+For every transfer, for each asset: `sum(consumed) == sum(created)`. This is the
+double-entry-style safety invariant, the UTXO-model equivalent of
+`Σ debits = Σ credits`. The type level enforces it. Nothing creates value and
+nothing destroys value. Value only moves.
 
 ### AutoId
 
-Snowflake-inspired `i64` identifier:
+A Snowflake-inspired `i64` identifier:
 `[0 sign bit][40-bit ms timestamp][23-bit counter or CRC32]`. The timestamp
-counts milliseconds since `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), giving
-~34.8 years of range going forward. Generated in Rust. The database never
-assigns IDs.
+counts milliseconds since `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z). The range is
+about 34.8 years forward. Rust generates the identifier. The database never
+assigns an id.
 
 ---
 
 ## Usage examples
 
-The worked examples moved to their own section: [overdraft](examples/overdraft.md),
-[currency exchange](examples/exchange.md), [retail point of sale](examples/retail.md),
-and the [runnable programs](examples/runnable.md).
+The worked examples moved to their own section:
+[overdraft](examples/overdraft.md), [currency exchange](examples/exchange.md),
+[retail point of sale](examples/retail.md), and the [runnable
+programs](examples/runnable.md).
 
 ---
 
@@ -186,11 +200,14 @@ and the [runnable programs](examples/runnable.md).
 
 ### When to use books
 
-- **Always**: even if you only have one flow, defining a book documents what
-  assets and accounts are expected.
-- **Multiple flows**: separate books for sales, payments, inventory, banking.
-  Prevents cross-contamination.
-- **Multi-tenant**: one book per tenant, with `allowed_accounts` naming that tenant's accounts, records and gates which accounts may transact together. It does not isolate one tenant from another: see [books are not a tenancy boundary](#books-are-not-a-tenancy-boundary).
+- **Always**: a book documents the assets and the accounts that a flow expects.
+  This holds even for one flow.
+- **Multiple flows**: use separate books for sales, payments, inventory and bank
+  operations. A separate book stops one flow from a mix with another.
+- **Multi-tenant**: use one book per tenant. Name that tenant's accounts in
+  `allowed_accounts`. The book records and gates which accounts can transact
+  together. It does not isolate one tenant from another: see [books are not a
+  tenancy boundary](#books-are-not-a-tenancy-boundary).
 
 ### Book scoping rules
 
@@ -207,18 +224,26 @@ An account passes the book check if:
 
 ### Books do NOT partition balances
 
-An account's balance is the sum of all its live postings across ALL books. If
-Alice receives 100 USD via the `deposits` book and spends 50 USD via the
-`trading` book, her balance is 50 USD, not 100 in one book and -50 in another.
+An account's balance is the sum of all its live postings across ALL books. Alice
+can receive 100 USD through the `deposits` book and spend 50 USD through the
+`trading` book. Her balance is then 50 USD. It is not 100 in one book and -50 in
+another.
 
 This is intentional: books scope *access*, not *state*.
 
 ### Books are not a tenancy boundary
 
-A book gates which accounts and assets may appear in one transfer. It is not an isolation boundary, and what follows from that is not obvious from the name:
+A book gates which accounts and assets can appear in one transfer. It is not an
+isolation boundary, and the result of that is not obvious from the name:
 
 - Balances are global, as above.
-- No read is restricted by book. `TransferQuery::book` is a filter a caller may pass, and `list_accounts`, `history` and the posting reads take no book at all, so nothing stops a query from returning another tenant's rows.
-- The gate is per transfer and the caller picks it. A transfer naming the default book when no such book is stored commits with no policy applied at all, so a book cannot be relied on to hold a caller in.
+- A book restricts no read. `TransferQuery::book` is a filter that a caller can
+  pass. `list_accounts`, `history` and the posting reads take no book at all. So
+  a query can return the rows of another tenant.
+- The gate is per transfer, and the caller picks it. A transfer can name the
+  default book when the store holds no such book. That transfer commits with no
+  policy at all. So a book cannot keep a caller inside a limit.
 
-Isolation is a deployment choice instead: give each tenant its own `Store`, meaning its own database or schema. A ledger over that store needs no cross-tenant check, because the store holds nothing belonging to another tenant.
+Isolation is a deployment choice instead. Give each tenant its own `Store`,
+which is its own database or its own schema. A ledger over that store needs no
+cross-tenant check, because the store holds no row of another tenant.

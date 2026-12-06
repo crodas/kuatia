@@ -1,14 +1,14 @@
 //! One account-version transition, shared by freeze / unfreeze / close.
 //!
-//! Every lifecycle flag change is the same shape: load the account, reject if it
-//! is already closed, then append a new version with the flag flipped and the
-//! matching lifecycle event. This module holds that shape once, parameterized by
-//! the flag mutation and the event.
+//! Every lifecycle flag change is the same shape. Load the account, and reject
+//! it if it is already closed. Then append a new version with the flag flipped,
+//! and the lifecycle event that goes with it. This module holds that shape
+//! once, parameterized by the flag mutation and the event.
 //!
 //! The version append and the event append are one atomic store write
 //! ([`commit_transition`](kuatia_storage::store::CommitStore::commit_transition)),
-//! so a crash cannot leave a version bump with no event. The store re-checks the
-//! version chain and a closed account inside the transaction.
+//! so a crash cannot leave a version bump with no event. The store re-checks
+//! the version chain and a closed account inside the transaction.
 
 use kuatia_core::{AccountFlags, AccountId};
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
@@ -18,12 +18,12 @@ use super::{Ledger, now_millis};
 use crate::error::LedgerError;
 
 impl Ledger {
-    /// Append one new account version with `mutate` applied to its flags, then
-    /// emit the lifecycle event produced by `make_event` (given the account id and
-    /// the new version), atomically. Rejects a closed account.
+    /// Append one new account version with `mutate` applied to its flags. Then
+    /// emit the lifecycle event `make_event` produces from the account id and
+    /// the new version. Both land atomically. Rejects a closed account.
     ///
-    /// Callers layer any transition-specific guard (e.g. close's emptiness check)
-    /// before calling this.
+    /// A caller layers any guard of its own, such as the emptiness check of
+    /// `close`, before it calls this.
     pub(super) async fn transition(
         &self,
         id: &AccountId,

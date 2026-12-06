@@ -10,8 +10,8 @@ use kuatia::workflow::run_transfers;
 use kuatia_core::*;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
-/// tests register these same ids, so building the row here is equivalent to
-/// reading it back from the registry.
+/// tests register these same ids. So a row built here is equivalent to one read
+/// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
     Amount: From<(V, Arc<Asset>)>,
@@ -118,9 +118,9 @@ async fn workflow_happy_path() {
     );
 }
 
-/// The second movement overspends and fails; the first (deposit) is reversed
-/// LIFO, so the net effect is zero. The typed `InsufficientFunds` reaches the
-/// caller.
+/// The second movement overspends and fails. The first one, the deposit, is
+/// reversed LIFO, so the net effect is zero. The typed `InsufficientFunds`
+/// reaches the caller.
 #[tokio::test]
 async fn workflow_compensation_on_failure() {
     let ledger = setup_ledger().await;

@@ -13,7 +13,8 @@ use crate::row::{row_to_account, serialize_json};
 impl AccountStore for SqlStore {
     async fn get_account(&self, id: &AccountId) -> Result<Account, StoreError> {
         // The head points at the current version, so this is a single indexed
-        // lookup into the immutable history — no scan of the version chain.
+        // lookup into the immutable history, with no scan of the version
+        // chain.
         let row = sqlx::query(
             "SELECT a.* FROM accounts a \
              JOIN account_head h \

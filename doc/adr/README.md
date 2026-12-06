@@ -1,10 +1,14 @@
 # Architecture Decision Records
 
-Significant, hard-to-reverse design decisions for Kuatia, captured so the
-*why* survives. New ADRs follow [`template.md`](template.md) (MADR-style:
-context → drivers → considered options with pros/cons → decision outcome
-→ consequences → links). Numbering is sequential; an ADR is never edited
-to reverse a decision. Instead, a new ADR supersedes it.
+The significant, hard-to-reverse design decisions for Kuatia. They are here so
+that the *why* survives.
+
+A new record follows [`template.md`](template.md), in the MADR style. The
+sections are context, then drivers, then the considered options with their pros
+and cons, then the decision outcome, then the consequences, then the links.
+
+The numbers run in sequence. Nobody edits a record to reverse a decision.
+Instead a new record supersedes it.
 
 ## Index
 
@@ -33,7 +37,7 @@ to reverse a decision. Instead, a new ADR supersedes it.
 | [0021](0021-commit-safety-map.md) | The commit-safety invariant and where each part is enforced | accepted (amended by 0023) | Maps each safety property (conservation, double-spend, floor, freeze/close, snapshot) to the layer that enforces it. Amended by 0023: the double-spend, floor, and freeze/close guards now live in the store's atomic `commit_envelope`. |
 | [0022](0022-merged-live-postings-hot-index.md) | Merge the active/reserved hot indexes into one `live_postings` table | accepted (`reservation` column superseded by 0025) | The `active_postings` and `reserved_postings` hot tables merge into one `live_postings` table whose nullable `reservation` column derives the lifecycle state. Refines 0016/0017. The column itself is dropped by 0025; the merged table stands. |
 | [0023](0023-atomic-storage-commit.md) | Atomic storage commit, retiring the write-ahead saga and `legend` | accepted | The store commits a whole transfer (and a whole account transition) in one transaction, re-checking double-spend, floor, and freeze/close inside it. Removes the reservation two-step, write-ahead recovery, `SagaStore`, and `legend`. Supersedes 0003 and 0020; refines 0002; amends 0021. |
-| [0024](0024-native-money-columns.md) | Native money columns, and exact summation in the database | accepted | Amount columns become `NUMERIC(39,0)` on PostgreSQL and a 16-byte order-preserving `BLOB` on SQLite, stored at full i128 width whatever the backing. The database may now sum them, exactly: plain `SUM()` on Postgres, a registered `kuatia_i128_sum` aggregate on SQLite. Supersedes 0011's text storage; amends 0009 and 0023. |
+| [0024](0024-native-money-columns.md) | Native money columns, and exact summation in the database | accepted | Amount columns become `NUMERIC(39,0)` on PostgreSQL and a 16-byte order-preserving `BLOB` on SQLite, stored at full i128 width whatever the backing. The database can now sum them, exactly: plain `SUM()` on Postgres, a registered `kuatia_i128_sum` aggregate on SQLite. Supersedes 0011's text storage; amends 0009 and 0023. |
 | [0025](0025-one-live-set-no-reservations.md) | One live set: retire the reservation protocol and the saga-era store primitives | accepted | A posting is live or spent, with nothing in between: `PostingState` loses `Reserved`, `PostingFilter` loses `Active`, and `ReservationId`/`TransitionId` go. The six single-update write primitives are removed, leaving the atomic commit as the store's only posting write, and migration 012 drops `live_postings.reservation`. Follows 0023; supersedes 0006; amends 0008. |
 | [0026](0026-public-api-vocabulary.md) | Let the public API speak the caller's vocabulary | accepted | Four shapes left over from earlier designs leave the surface: the `Arc<Ledger>` every commit required and never used, `TransferBuilder`'s duplicate `_ref` methods, the `Envelope` spelling in `EnvelopeId`/`EnvelopeRecord` (now `TransferId`/`TransferRecord`), and the four-way balance surface (`compute_balance` becomes `balance_exact`; cache maintenance moves to `Ledger::projection()`). Nothing stored changes. Follows 0025; supersedes 0012's builder clause. |
 | [0027](0027-value-date-separate-from-commit-time.md) | Value date, separate from commit time and inside the content address | accepted | An entry can be booked one day and take effect another. `ValueDate` is a calendar day on `Transfer` and `Envelope`, inside the content address, so two entries differing only in the day they take effect are two transfers. `created_at` keeps its single meaning as the commit clock the balance cache folds against; migration 013 adds a filterable column and `TransferQuery` gains its own window. Bumps `CANONICAL_VERSION`. Follows 0026; constrained by 0019. |
@@ -44,48 +48,49 @@ to reverse a decision. Instead, a new ADR supersedes it.
 
 ## Recommended future ADRs
 
-Real decisions whose rationale lives in the code/docs but is not yet
-captured as an ADR, roughly in priority order:
+These are real decisions. Their rationale lives in the code and the documents,
+and no record captures it yet. They are in rough order of priority:
 
-1. **Content-addressed transfer ids, and rejecting a sequential hash
-   chain**: `TransferId = double-SHA-256(canonical bytes)` for idempotency
-   + tamper evidence, and why a per-transfer hash chain was rejected (a
-   concurrency bottleneck). See the "No Sequential Hash Chain" section of
-   `architecture.md`.
-2. **Pure core / async layer split**: a zero-IO, deterministic
-   `kuatia-core` (validation, selection, hashing; golden-vector testable)
-   vs. the async storage + saga layer.
-3. **Rust-generated ids (`AutoId`), no `AUTOINCREMENT`/`SERIAL`**: the
-   application owns identity (snowflake-style `i64`), enabling future
-   sharding without DB coordination.
-4. **Append-only, versioned accounts + snapshot pinning**: accounts are
-   never modified in place; snapshot hashes guard against TOCTOU between
-   load and apply.
-5. **Pushing posting selection into SQL**: now that amount columns are
-   orderable (ADR-0024), greedy largest-first selection could run as a
-   query instead of fetching every live posting; whether the resolve
-   decision should move into the store at all is undecided.
-6. **Posting proliferation & consolidation**: greedy largest-first
-   selection (ADR-0001/0005) fragments balances into ever-smaller change
-   postings; whether and how to consolidate, and what to do with dust, is
-   undecided.
-7. **Retention / pruning of spent postings and the append-only logs**: the
-   immutable postings table (ADR-0016), the transfer log, and the derived
-   event stream (ADR-0010) all grow without bound; archival/retention is
-   deferred and currently a conscious omission. ADR-0016 makes the spent
-   history physically separable from the live working set, which is where
-   pruning would apply.
-8. **Read/projection consistency model**: a balance is a non-transactional
-   sum over the live (active or reserved) postings, so a read concurrent
-   with a commit is eventually consistent; the read-side guarantee is
-   implied but never stated.
-9. **An accounting class on an account**: an account has no
-   asset/liability/equity/income/expense dimension, so a balance sheet or
-   a P&L cannot be grouped from the ledger; whether that class belongs on
-   the account, in metadata, or outside the ledger entirely is undecided.
-   See [accounts.md](../accounts.md#accounts-carry-no-accounting-class).
-10. **Whether tenancy belongs in the ledger**: `Book` gates participation
-    and isolates nothing, so today a tenant is a separate `Store`;
-    whether the ledger should own a tenant dimension instead is
-    undecided. See
+1. **A content-addressed transfer id, and the rejection of a sequential hash
+   chain**: `TransferId = double-SHA-256(canonical bytes)` gives idempotency and
+   tamper evidence. The record must also say why the design turned down a hash
+   chain per transfer, which was a concurrency bottleneck. See the "No
+   Sequential Hash Chain" section of `architecture.md`.
+2. **The split between the pure core and the async layer**: `kuatia-core` is
+   deterministic and does no IO. It holds the validation, the selection and the
+   hash, and a golden vector can test it. The async layer holds the storage and
+   the saga.
+3. **An id that Rust generates through `AutoId`, with no `AUTOINCREMENT` and no
+   `SERIAL`**: the application owns the identity, as a snowflake-style `i64`.
+   That allows a later sharding with no coordination by the database.
+4. **An append-only, versioned account, plus snapshot pinning**: nothing
+   modifies an account in place. A snapshot hash guards against a TOCTOU race
+   between the load and the apply.
+5. **A move of the posting selection into SQL**: an amount column orders
+   numerically now (ADR-0024), so a greedy largest-first selection can run as a
+   query. Today the ledger fetches every live posting instead. Nobody has
+   decided whether the resolve decision belongs in the store at all.
+6. **The growth in the number of postings, and their consolidation**: the greedy
+   largest-first selection of ADR-0001 and ADR-0005 breaks a balance into change
+   postings. Those get smaller and smaller. Nobody has decided whether to
+   consolidate them, how to do it, or what to do with dust.
+7. **Retention for the spent postings and the append-only logs**: three things
+   grow without bound. Those are the immutable postings table (ADR-0016), the
+   transfer log, and the derived event stream (ADR-0010). An archive and a
+   retention policy are both deferred, and that omission is deliberate today.
+   ADR-0016 keeps the spent history physically apart from the live set, which is
+   where a retention policy applies.
+8. **The consistency model for a read and a projection**: a balance is a sum
+   over the live postings. Those are the active postings and the reserved ones.
+   That sum takes no transaction. So a read that runs beside a commit is
+   eventually consistent. The documents imply the guarantee on the read side and
+   never state it.
+9. **An accounting class on an account**: an account has no dimension for an
+   asset, a liability, equity, income or an expense. So the ledger cannot group
+   a balance sheet or a profit-and-loss statement. Nobody has decided where that
+   class belongs: on the account, in metadata, or outside the ledger. See
+   [accounts.md](../accounts.md#accounts-carry-no-accounting-class).
+10. **Whether tenancy belongs in the ledger**: `Book` gates participation and
+    isolates nothing, so a tenant is a separate `Store` today. Nobody has
+    decided whether the ledger must own a tenant dimension instead. See
     [glossary.md](../glossary.md#books-are-not-a-tenancy-boundary).
