@@ -101,6 +101,17 @@ impl TransferStore for SqlStore {
         } else {
             "FROM transfers t"
         };
+        // With an account, the time window reads the copy on the participation
+        // row, so `idx_xfer_acct_time(account_id, subaccount, created_at)`
+        // covers the account and the window together. On `transfers.created_at`
+        // no index could serve both, and the plan scanned the account's whole
+        // history (migration 016). The two columns are written in one
+        // transaction and never updated, so they hold the same instant.
+        let time_column = if query.account.is_some() {
+            "ta.created_at"
+        } else {
+            "t.created_at"
+        };
 
         let mut conds: Vec<String> = Vec::new();
         let mut binds: Vec<i64> = Vec::new();
@@ -116,12 +127,12 @@ impl TransferStore for SqlStore {
             }
         }
         if let Some(from) = query.from_ts {
-            conds.push(format!("t.created_at >= ${p}"));
+            conds.push(format!("{time_column} >= ${p}"));
             binds.push(from);
             p += 1;
         }
         if let Some(to) = query.to_ts {
-            conds.push(format!("t.created_at < ${p}"));
+            conds.push(format!("{time_column} < ${p}"));
             binds.push(to);
             p += 1;
         }
@@ -147,22 +158,10 @@ impl TransferStore for SqlStore {
             format!(" WHERE {}", conds.join(" AND "))
         };
 
-        let count_sql = format!("SELECT COUNT(*) as cnt {from_clause}{where_sql}");
-        let mut count_q = sqlx::query(&count_sql);
-        for b in &binds {
-            count_q = count_q.bind(*b);
-        }
-        let total: i64 = count_q
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?
-            .try_get("cnt")
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-
         let (offset, limit) = kuatia_storage::query::window(query.offset, query.limit);
         let data_sql = format!(
             "SELECT t.transfer, t.receipt, t.created_at {from_clause}{where_sql} \
-             ORDER BY t.created_at LIMIT {limit} OFFSET {offset}"
+             ORDER BY {time_column} LIMIT {limit} OFFSET {offset}"
         );
         let mut data_q = sqlx::query(&data_sql);
         for b in &binds {
@@ -172,6 +171,26 @@ impl TransferStore for SqlStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        // An unpaged read that came back short has already counted itself, so
+        // the `COUNT(*)` would scan the same window a second time for a number
+        // the rows give. The balance tail fold is exactly that read, and it
+        // never looks at `total`.
+        let total: i64 = if offset == 0 && (rows.len() as u64) < u64::from(limit) {
+            rows.len() as i64
+        } else {
+            let count_sql = format!("SELECT COUNT(*) as cnt {from_clause}{where_sql}");
+            let mut count_q = sqlx::query(&count_sql);
+            for b in &binds {
+                count_q = count_q.bind(*b);
+            }
+            count_q
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+                .try_get("cnt")
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+        };
 
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {

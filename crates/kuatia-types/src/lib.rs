@@ -37,7 +37,7 @@ pub use account::{Account, AccountFlags};
 pub use amount::{Amount, AmountError, Denominate};
 pub use asset::Asset;
 pub use book::{Book, BookBuilder, BookPolicy};
-pub use envelope::{Envelope, EnvelopeBuilder, Metadata};
+pub use envelope::{COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata};
 pub use ids::{AccountId, AccountSnapshotId, AssetId, BookId, DEFAULT_BOOK, PostingId, TransferId};
 pub use posting::{NewPosting, Posting, PostingFilter, PostingState};
 pub use transfer::{Movement, REFERENCE_KEY, Receipt, Transfer, TransferBuilder};

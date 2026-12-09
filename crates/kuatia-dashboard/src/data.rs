@@ -19,7 +19,7 @@ use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
 use kuatia_core::{
     Account, AccountId, Amount, Asset, AssetId, DEFAULT_BOOK, Envelope, NewPosting, Posting,
-    PostingId, PostingState, REFERENCE_KEY,
+    PostingId, PostingState, REFERENCE_KEY, is_compaction,
 };
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{TransferQuery, TransferRecord};
@@ -94,6 +94,10 @@ pub enum EntryLineKind {
     /// permits overdraft takes on this position to fund a shortfall, and it is
     /// also the whole debit side of a deposit.
     Offset,
+    /// The one created posting of a compaction, which is the net of the live
+    /// postings the same entry consumed. Of either sign, so it reads as neither
+    /// change nor an offset position.
+    Netted,
 }
 
 /// One posting's effect, as one line of a journal entry.
@@ -299,9 +303,11 @@ fn metadata_pairs(envelope: &Envelope, reference_shown: bool) -> Vec<MetadataPai
 
 /// Classify a created posting from the shape the resolver gave it. A payer is
 /// set only for a movement output between two accounts. Change and offset
-/// differ by sign alone.
-fn created_kind(posting: &NewPosting) -> EntryLineKind {
+/// differ by sign alone, and a compaction's net posting can take either sign,
+/// so only the entry it belongs to can tell it apart from those two.
+fn created_kind(posting: &NewPosting, compaction: bool) -> EntryLineKind {
     match posting.payer {
+        _ if compaction => EntryLineKind::Netted,
         Some(_) => EntryLineKind::Receive,
         None if posting.amount.is_negative() => EntryLineKind::Offset,
         None => EntryLineKind::Change,
@@ -385,7 +391,7 @@ fn entry_dto(
         };
         lines.push(EntryLineDto {
             side: entry_side(false, &posting.amount),
-            kind: created_kind(posting),
+            kind: created_kind(posting, is_compaction(envelope)),
             posting: posting_id(&id),
             owner: posting.owner,
             label: account_label(posting.owner),
@@ -675,7 +681,9 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kuatia_core::{BookId, EnvelopeBuilder, Metadata, Receipt, TransferId, ValueDate};
+    use kuatia_core::{
+        BookId, COMPACTION_KEY, EnvelopeBuilder, Metadata, Receipt, TransferId, ValueDate,
+    };
 
     fn pyg() -> Arc<Asset> {
         Arc::new(Asset::new(AssetId::new(1), "PYG", "\u{20b2}", 0))
@@ -820,6 +828,28 @@ mod tests {
         assert_eq!(asset.credits.len(), 1);
         assert_eq!(asset.debit_total, asset.credit_total);
         assert_eq!(asset.debit_total.minor_units(), 100);
+        assert!(asset.balanced);
+    }
+
+    #[test]
+    fn a_compactions_net_posting_is_neither_change_nor_an_offset() {
+        // Its sign says nothing about what it is: the same fold yields a
+        // positive posting on one account and a negative one on another. Only
+        // the entry's own marker tells a reader which it is.
+        let pyg = pyg();
+        let first = consumed(1, -300, &pyg, 1);
+        let second = consumed(1, 100, &pyg, 2);
+        let mut record = record(
+            vec![first.id, second.id],
+            vec![created(1, -200, &pyg, None)],
+        );
+        record.envelope.metadata = meta(&[(COMPACTION_KEY, b"")]);
+        let entry = entry_dto(&record, &index(vec![first, second])).unwrap();
+
+        let asset = &entry.assets[0];
+        let debits: Vec<EntryLineKind> = asset.debits.iter().map(|l| l.kind).collect();
+        assert_eq!(debits, vec![EntryLineKind::Spend, EntryLineKind::Netted]);
+        assert_eq!(asset.debit_total, asset.credit_total);
         assert!(asset.balanced);
     }
 

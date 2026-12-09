@@ -222,6 +222,19 @@ impl PostingStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn live_posting_count(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<u64, StoreError> {
+        let postings = self.postings.read().await;
+        Ok(postings
+            .live
+            .values()
+            .filter(|p| p.owner == *account && p.asset() == *asset)
+            .count() as u64)
+    }
+
     async fn live_balance(
         &self,
         account: &AccountId,

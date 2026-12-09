@@ -285,6 +285,7 @@ async fn migration_004_backfills_index_tables() {
         "011_native_amounts",
         "012_drop_reservation",
         "013_value_date",
+        "016_transfer_accounts_time",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -380,6 +381,7 @@ async fn migration_005_backfills_account_head() {
         "011_native_amounts",
         "012_drop_reservation",
         "013_value_date",
+        "016_transfer_accounts_time",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -455,6 +457,7 @@ async fn migration_008_merges_live_postings() {
         "011_native_amounts",
         "012_drop_reservation",
         "013_value_date",
+        "016_transfer_accounts_time",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -757,6 +760,7 @@ async fn migration_013_adds_value_date_as_null_for_existing_rows() {
         "010_drop_sagas",
         "011_native_amounts",
         "012_drop_reservation",
+        "016_transfer_accounts_time",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -776,6 +780,107 @@ async fn migration_013_adds_value_date_as_null_for_existing_rows() {
             .unwrap()
             .is_none(),
         "an entry booked before the column existed carries no value date"
+    );
+}
+
+/// The 016 migration gives every existing participation row the commit time of
+/// its transfer. Without the backfill those rows would sit at zero, and a tail
+/// read bounded by a watermark would miss them.
+#[tokio::test]
+async fn migration_016_backfills_the_participation_time() {
+    let pool = new_pool().await;
+
+    // Post-015 shape: participation rows with no time of their own.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0, value_date BIGINT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE transfer_accounts (transfer_id TEXT NOT NULL, account_id BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (transfer_id, account_id, subaccount))")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (id, created_at) in [("aa", 70), ("bb", 90)] {
+        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ($1, '{}', '{}', $2, 0)")
+            .bind(id)
+            .bind(created_at as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_accounts (transfer_id, account_id, subaccount) VALUES ($1, 1, 0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+        "013_value_date",
+        "014_assets",
+        "015_asset_code_unique",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    SqlStore::new(pool.clone()).migrate().await.unwrap();
+
+    let rows =
+        sqlx::query("SELECT transfer_id, created_at FROM transfer_accounts ORDER BY transfer_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let times: Vec<i64> = rows
+        .iter()
+        .map(|r| r.try_get("created_at").unwrap())
+        .collect();
+    assert_eq!(times, vec![70, 90]);
+}
+
+/// The tail read of the balance cache seeks the participation index rather than
+/// scanning an account's whole history. That is what migration 016 is for, so
+/// assert the plan and not only the column.
+#[tokio::test]
+async fn the_tail_read_seeks_the_participation_index() {
+    let pool = new_pool().await;
+    SqlStore::new(pool.clone()).migrate().await.unwrap();
+    let plan = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT t.transfer, t.receipt, t.created_at \
+         FROM transfers t INNER JOIN transfer_accounts ta ON t.id = ta.transfer_id \
+         WHERE ta.account_id = 1 AND ta.subaccount = 0 AND ta.created_at >= 5 \
+         ORDER BY ta.created_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let detail: String = plan
+        .iter()
+        .map(|r| r.try_get::<String, _>("detail").unwrap())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        detail.contains("idx_xfer_acct_time"),
+        "the tail read must seek the participation index, got: {detail}"
     );
 }
 
@@ -901,6 +1006,7 @@ async fn migration_012_drops_reservation_and_keeps_rows_live() {
         "010_drop_sagas",
         "011_native_amounts",
         "013_value_date",
+        "016_transfer_accounts_time",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -967,6 +1073,7 @@ async fn migration_011_converts_text_amounts() {
         "010_drop_sagas",
         "012_drop_reservation",
         "013_value_date",
+        "016_transfer_accounts_time",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)

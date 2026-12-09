@@ -75,3 +75,13 @@ The [Pending states](../pending-states.md) chapter explains this one.
 ```rust
 {{#include ../../crates/kuatia/examples/escrow.rs}}
 ```
+
+## Compaction
+
+The boundary account of a deposit keeps the offset posting it took, and nothing
+ever consumes it. One entry folds the pile into its net; see
+[compaction](../architecture.md#compaction).
+
+```rust
+{{#include ../../crates/kuatia/examples/compaction.rs}}
+```

@@ -156,6 +156,7 @@ A crash leaves no half-applied state, so there is no recovery step.
 | `commit(transfer)` | Resolve intent, validate, then one atomic store commit |
 | `commit_envelope(envelope)` | The one commit path: validate → atomic `store.commit_envelope`; for pre-built/FX envelopes |
 | `reverse(transfer_id)` | Builds a compensating envelope and runs `commit_envelope` |
+| `compact(account, asset)` | Folds the live postings of one `(account, asset)` into one posting of their net sum, through the same commit path. `None` when there are fewer than two to fold. Moves no money (ADR-0032) |
 
 #### Intent Layer
 
@@ -187,6 +188,7 @@ A crash leaves no half-applied state, so there is no recovery step.
 | `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark. Returns an `Amount`, hydrated from the registry. `asset` is anything that names one: the handle, the row, or the id |
 | `balance_as_of(account, asset, as_of)` | The balance at a past commit instant (unix ms), bounded above by `as_of`; commit time, never the value date |
 | `balance_exact(account, asset)` | The authoritative sum of the live (unspent) postings, uncached. What the commit path reads |
+| `holdings(account)` | One entry per asset the account holds, through the cached read |
 | `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0012) |
 | `list_accounts()` | All current account snapshots |
 | `get_account(id)` | Latest account snapshot |
@@ -221,10 +223,11 @@ graph TB
   `CommitStore::commit_transition`
 - **`PostingStore`**: `get_postings`, `get_posting_states`,
   `get_postings_by_account(account, sub?, asset?, filter)`,
-  `query_postings(query)`, `live_balance(account, asset) -> Amount`. That last
-  one is the single read a backend can compute itself, because it can do so
-  exactly (ADR-0024). These are all reads, because only `CommitStore` writes a
-  posting
+  `query_postings(query)`, `live_balance(account, asset) -> Amount`,
+  `live_posting_count(account, asset) -> u64`. The balance is the single money
+  read a backend can compute itself, because it can do so exactly (ADR-0024);
+  the count counts rows, which is what compaction asks before it reads a live
+  set. These are all reads, because only `CommitStore` writes a posting
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
   `query_transfers`
 - **`CommitStore`**: `commit_envelope(request) -> CommitOutcome`,
@@ -268,7 +271,9 @@ asks the store for one exact aggregate, which is `PostingStore::live_balance`
 
 Cache maintenance sits apart, on `ledger.projection()`, and `ProjectionConfig`
 tunes it. Neither one affects what a balance says. They affect only the speed of
-the read (ADR-0019).
+the read (ADR-0019). `ProjectionConfig` also carries the compaction threshold
+and limit, because the background task a read spawns for the cache point is
+what folds a fragmented live set (ADR-0032).
 
 ### Error Hierarchy
 

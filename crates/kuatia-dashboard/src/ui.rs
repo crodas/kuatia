@@ -512,6 +512,7 @@ fn line_note(kind: EntryLineKind, side: EntrySide) -> &'static str {
         EntryLineKind::Receive => "from",
         EntryLineKind::Change => "change",
         EntryLineKind::Offset => "offset",
+        EntryLineKind::Netted => "netted",
         EntryLineKind::Spend if side == EntrySide::Credit => "offset retired",
         EntryLineKind::Spend => "spent",
     }
@@ -523,6 +524,7 @@ fn kind_class(kind: EntryLineKind) -> &'static str {
         EntryLineKind::Receive => "receive",
         EntryLineKind::Change => "change",
         EntryLineKind::Offset => "offset",
+        EntryLineKind::Netted => "netted",
     }
 }
 

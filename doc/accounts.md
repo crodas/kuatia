@@ -228,6 +228,8 @@ An ordinary `Account::new(id)` can go negative without bound. This covers:
 The positive postings of such an account are sometimes not enough for a debit. A
 negative posting then covers the shortfall.
 
+Such an account also collects postings that nothing consumes. Selection consumes positive postings alone, so the negative ones stay, and a deposit nets to zero on a boundary account, so selection never visits it at all. Its live set grows with every transfer that touches it. `ledger.compact(account, asset)` folds that set into one posting of its net sum, and a balance read compacts on its own once the set is past `compaction_threshold`. The fold moves no money. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md) and the compaction section of [architecture.md](architecture.md#compaction).
+
 ## Accounts carry no accounting class
 
 There is no asset, liability, equity, income or expense dimension on an account.

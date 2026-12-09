@@ -45,6 +45,7 @@ Instead a new record supersedes it.
 | [0029](0029-stored-amounts-and-a-closed-money-surface.md) | Stored amounts, and a public surface that never names `Cent` | accepted | An amount's serialized form carries its asset, so `Movement`, `Posting`, `NewPosting` and `BalanceProjection` each hold one amount and decode with no registry. The content address still hashes the asset id and the value, proved by a golden vector. The column tables keep the integer and the id for ADR-0024's sums and left-join the registry to rebuild an amount. `Cent` leaves the public surface entirely, reachable only through `kuatia_types::internals`. Supersedes 0028's point 3. |
 | [0030](0030-assets-named-by-code.md) | An asset is named by its code, and the ledger mints its id | accepted | `ledger.asset("EUR", "€", 2)` registers on first sight and returns the handle, so a caller states the code, symbol and precision and never invents an id. A code is unique (migration 015) and one registered at another precision is refused rather than resolved. Supersedes ADR-0028's caller-supplied-id clause. |
 | [0031](0031-every-read-is-account-scoped.md) | Every read is account scoped: no aggregate crosses accounts | accepted | No read folds value across accounts, so every read keeps a shard key and a cost bounded by one account. `Ledger::trial_balance` and `PostingStore::live_balances` are removed before they were ever published; cross-account reporting belongs off the event stream. Row enumerations and registry reads are unaffected. |
+| [0032](0032-compaction-of-an-accounts-live-postings.md) | Compaction: fold an account's live postings into one | accepted | `Ledger::compact(account, asset)` consumes the live set of one `(account, asset)` and creates one posting of its net sum, as an ordinary entry through the one commit path. It is balance neutral, so no read changes its answer. An account that permits overdraft grew by a posting per deposit and per withdrawal, because selection never consumes a negative posting. Netting inside `resolve` is rejected: it would make concurrent deposits race on the double-spend guard. The lazy trigger is the background task ADR-0019 already spawns from a read. Refines 0001, amends 0019. |
 
 ## Recommended future ADRs
 
@@ -70,27 +71,23 @@ and no record captures it yet. They are in rough order of priority:
    numerically now (ADR-0024), so a greedy largest-first selection can run as a
    query. Today the ledger fetches every live posting instead. Nobody has
    decided whether the resolve decision belongs in the store at all.
-6. **The growth in the number of postings, and their consolidation**: the greedy
-   largest-first selection of ADR-0001 and ADR-0005 breaks a balance into change
-   postings. Those get smaller and smaller. Nobody has decided whether to
-   consolidate them, how to do it, or what to do with dust.
-7. **Retention for the spent postings and the append-only logs**: three things
+6. **Retention for the spent postings and the append-only logs**: three things
    grow without bound. Those are the immutable postings table (ADR-0016), the
    transfer log, and the derived event stream (ADR-0010). An archive and a
    retention policy are both deferred, and that omission is deliberate today.
    ADR-0016 keeps the spent history physically apart from the live set, which is
    where a retention policy applies.
-8. **The consistency model for a read and a projection**: a balance is a sum
+7. **The consistency model for a read and a projection**: a balance is a sum
    over the live postings. Those are the active postings and the reserved ones.
    That sum takes no transaction. So a read that runs beside a commit is
    eventually consistent. The documents imply the guarantee on the read side and
    never state it.
-9. **An accounting class on an account**: an account has no dimension for an
+8. **An accounting class on an account**: an account has no dimension for an
    asset, a liability, equity, income or an expense. So the ledger cannot group
    a balance sheet or a profit-and-loss statement. Nobody has decided where that
    class belongs: on the account, in metadata, or outside the ledger. See
    [accounts.md](../accounts.md#accounts-carry-no-accounting-class).
-10. **Whether tenancy belongs in the ledger**: `Book` gates participation and
-    isolates nothing, so a tenant is a separate `Store` today. Nobody has
-    decided whether the ledger must own a tenant dimension instead. See
-    [glossary.md](../glossary.md#books-are-not-a-tenancy-boundary).
+9. **Whether tenancy belongs in the ledger**: `Book` gates participation and
+   isolates nothing, so a tenant is a separate `Store` today. Nobody has
+   decided whether the ledger must own a tenant dimension instead. See
+   [glossary.md](../glossary.md#books-are-not-a-tenancy-boundary).

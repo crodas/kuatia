@@ -252,17 +252,23 @@ impl Ledger {
                 )
                 .await?;
                 if count >= self.projection.snapshot_interval {
-                    self.spawn_append(*account, Arc::clone(&row));
+                    self.spawn_append(
+                        *account,
+                        Arc::clone(&row),
+                        self.projection.snapshot_interval,
+                    );
                 }
                 internals::cent(&p.balance).checked_add(tail)?
             }
             // No cache point: the authoritative live sum is O(live postings),
             // cheaper than folding the whole history. Bootstrap a cache point in
-            // the background (the append itself gates on `snapshot_interval`, so a
-            // small account never actually appends) so later reads use the tail.
+            // the background, forced past `snapshot_interval`: without a row
+            // there is nothing for the storage debounce to key on, so every
+            // read here folds the whole history again, and an account that
+            // never crosses the interval would do that forever.
             None => {
                 let live = internals::cent(&self.store.live_balance(account, asset).await?);
-                self.spawn_append(*account, Arc::clone(&row));
+                self.spawn_append(*account, Arc::clone(&row), 0);
                 live
             }
         };
@@ -361,11 +367,16 @@ impl Ledger {
     /// Everything one account holds, one entry per asset it has a live posting
     /// of. Reads the registry for the asset list, so an asset nobody holds does
     /// not appear.
+    ///
+    /// Goes through the cached [`balance`](Ledger::balance), like
+    /// [`balances`](Ledger::balances), so every balance read takes one path.
+    /// This one is per registered asset, so the authoritative sum here would
+    /// cost one live-set aggregate per asset.
     #[instrument(skip(self), name = "ledger.holdings")]
     pub async fn holdings(&self, account: &AccountId) -> Result<Vec<Amount>, LedgerError> {
         let mut out = Vec::new();
         for asset in self.list_assets().await? {
-            let amount = self.balance_exact_of(account, &asset.id).await?;
+            let amount = self.balance_of(account, &asset.id).await?;
             if !amount.is_zero() {
                 out.push(amount);
             }
@@ -395,9 +406,18 @@ impl Ledger {
         Ok(subs)
     }
 
-    /// Spawn a best-effort background append, gated on `snapshot_interval` new
-    /// credits and debits. It uses the store handle and the config alone, so it
-    /// needs no `Arc<Self>` and runs from a `&self` read.
+    /// Spawn the best-effort background maintenance of one `(account, asset)`:
+    /// a cache point gated on `snapshot_interval` new credits and debits, then
+    /// a compaction gated on `compaction_threshold` live postings. It takes a
+    /// `Ledger` clone, which is another handle on the same store, so it runs
+    /// from a `&self` read.
+    ///
+    /// `min_new` is the gate the append answers to: the configured interval for
+    /// a cache point that already exists, and zero to bootstrap the first one.
+    ///
+    /// Both halves are disposable work, so a failure is logged and dropped: the
+    /// next read tries again, and neither the balance nor the live set is wrong
+    /// in the meantime.
     ///
     /// A redundant spawn is cheap, and nothing suppresses it here. The
     /// storage-based debounce inside [`append_cache_point`] returns before the
@@ -406,18 +426,30 @@ impl Ledger {
     /// read at high QPS does at most one fold per grace window. That is
     /// coordinated across every instance, and not in the memory of this
     /// process.
-    fn spawn_append(&self, account: AccountId, asset: Arc<Asset>) {
-        let store = Arc::clone(&self.store);
+    fn spawn_append(&self, account: AccountId, asset: Arc<Asset>, min_new: u64) {
+        let ledger = self.clone();
         let grace = self.projection.grace_ms;
-        let min_new = self.projection.snapshot_interval;
         tokio::spawn(async move {
             let id = asset.id;
-            if let Err(err) =
-                append_cache_point(store.as_ref(), grace, min_new, grace, &account, asset).await
+            if let Err(err) = append_cache_point(
+                ledger.store(),
+                grace,
+                min_new,
+                grace,
+                &account,
+                Arc::clone(&asset),
+            )
+            .await
             {
                 // Best effort: a failed append only lengthens a later read's tail.
                 // Log it so a projection that silently stops advancing is visible.
                 tracing::warn!(?account, asset = ?id, error = %err, "balance projection append failed");
+            }
+            // Compaction rides the same trigger, so the hot read path gains no
+            // work and the count below runs once per grace window at most
+            // (ADR-0032).
+            if let Err(err) = ledger.compact_if_fragmented(&account, &id).await {
+                tracing::warn!(?account, asset = ?id, error = %err, "posting compaction failed");
             }
         });
     }

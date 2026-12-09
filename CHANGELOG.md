@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Ledger::compact(account, asset)` folds the live postings of one
+  `(account, asset)` into a single posting of their net sum, through the same
+  commit path a transfer takes. An account that permits overdraft gathered
+  postings nothing would ever consume: selection takes positive postings alone,
+  and a deposit nets to zero on the boundary account, so selection never
+  visited it. That account gained a posting per deposit and per withdrawal, and
+  every read that summed or listed the set paid for it. A compaction is balance
+  neutral, so no balance read changes its answer. A balance read also compacts
+  in the background once the live set passes `compaction_threshold`, on the
+  trigger that already appends a cache point. `ProjectionConfig` carries that
+  threshold and `compaction_limit`, which caps one call so a long-neglected
+  account converges over several. See ADR-0032.
+- `PostingStore::live_posting_count(account, asset)` counts the live rows of one
+  pair. It counts rows and not money, so it is a plain `COUNT(*)`.
 - `kuatia` is now the only crate an application names in `Cargo.toml`. It
   re-exports `kuatia-core`, `kuatia-types` and `kuatia-storage`, and the SQL
   backend as `kuatia::sql` behind a new `sqlite` or `postgres` feature. The
@@ -31,6 +45,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read one back without knowing to look the key up by hand. It returns bytes,
   because a caller writing the metadata map directly is not held to the UTF-8
   that `TransferBuilder::reference` writes.
+
+### Changed
+
+- A deposit no longer sums the boundary account's live set. The loader read an
+  aggregate for every owner of a created posting, and validation then skipped
+  the floor check for an account that permits overdraft, so the largest live set
+  in the ledger was summed and dropped unread on the hottest write path.
+- `Ledger::holdings` reads through the cached balance, like every other balance
+  read. It asked for the authoritative sum once per registered asset, so one
+  call could cost as many live-set aggregates as a ledger has assets.
+- A first balance read of an `(account, asset)` now appends its cache point
+  whatever `snapshot_interval` says. Without a row the storage debounce has
+  nothing to key on, so every read folded the account's whole history again, in
+  every asset and not only the one being read, and an account that never crossed
+  the interval did that for as long as it was read. The interval still governs
+  every append after the first.
+- The tail read of the balance cache seeks an index instead of scanning an
+  account's history. Migration `016` copies a transfer's commit time onto each
+  of its participation rows and indexes the account with that time, because the
+  account lived on one table and the time on the other and no index could serve
+  both. The row total of an unpaged read that came back short is also taken from
+  the rows, rather than from a second scan of the same window.
 
 ### Fixed
 

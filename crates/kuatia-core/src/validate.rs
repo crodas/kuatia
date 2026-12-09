@@ -156,6 +156,29 @@ pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> Req
     }
 }
 
+/// The balance keys of [`RequiredState`] that validation reads, which is a
+/// subset of the keys it names.
+///
+/// Only an account that forbids overdraft has a floor to check, so a balance
+/// loaded for any other owner is dropped unread. That matters on a boundary
+/// account: it permits overdraft and its live set is the largest in the ledger,
+/// so every deposit was paying for one aggregate over it and then discarding
+/// the answer.
+///
+/// The loader and its under-fetch guard both filter through here, and the floor
+/// check below reads the same flag, so the three cannot drift. An account
+/// absent from `accounts` yields no key, because step 5 has already refused the
+/// envelope by the time the floor is checked.
+pub fn floor_balance_keys<'a>(
+    balances: &'a [(AccountId, AssetId)],
+    accounts: &'a HashMap<AccountId, Account>,
+) -> impl Iterator<Item = (AccountId, AssetId)> + 'a {
+    balances
+        .iter()
+        .copied()
+        .filter(move |(account, _)| accounts.get(account).is_some_and(|a| a.forbids_overdraft()))
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -1253,6 +1276,33 @@ mod tests {
     //
     // The key-set required_state names must equal exactly what validate_and_plan
     // reads. These pin the derivation for the shapes load exercises.
+
+    /// Only an account with a floor needs its balance, so a boundary account's
+    /// key is named by `required_state` and then dropped here. That is the
+    /// aggregate every deposit used to pay for.
+    #[test]
+    fn floor_balance_keys_keeps_only_the_accounts_with_a_floor() {
+        let bounded = AccountId::new(1);
+        let unbounded = AccountId::new(99);
+        let asset = AssetId::new(1);
+        let accounts = accounts_map(vec![
+            Account::debit_must_not_exceed_credit(bounded),
+            Account::new(unbounded),
+        ]);
+        let keys: Vec<(AccountId, AssetId)> =
+            floor_balance_keys(&[(bounded, asset), (unbounded, asset)], &accounts).collect();
+        assert_eq!(keys, vec![(bounded, asset)]);
+    }
+
+    /// An owner the loader never fetched yields no key, because step 5 refuses
+    /// the envelope before any floor is read.
+    #[test]
+    fn floor_balance_keys_skips_an_unknown_account() {
+        let keys: Vec<(AccountId, AssetId)> =
+            floor_balance_keys(&[(AccountId::new(404), AssetId::new(1))], &HashMap::new())
+                .collect();
+        assert!(keys.is_empty());
+    }
 
     #[test]
     fn required_state_deposit_nets_to_system_account() {

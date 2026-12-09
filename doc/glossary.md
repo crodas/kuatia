@@ -177,6 +177,10 @@ double-entry-style safety invariant, the UTXO-model equivalent of
 `Σ debits = Σ credits`. The type level enforces it. Nothing creates value and
 nothing destroys value. Value only moves.
 
+### Compaction
+
+One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because selection breaks a balance into postings and consumes positive ones alone, so an account that permits overdraft gathers postings nothing would ever take. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
+
 ### AutoId
 
 A Snowflake-inspired `i64` identifier:

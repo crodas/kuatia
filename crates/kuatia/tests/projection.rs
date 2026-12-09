@@ -207,6 +207,7 @@ async fn read_appends_cache_point_after_interval() {
         ProjectionConfig {
             grace_ms: 0,
             snapshot_interval: 1,
+            ..Default::default()
         },
     ));
     register_assets(&ledger).await;
@@ -257,16 +258,21 @@ async fn read_appends_cache_point_after_interval() {
     );
 }
 
-/// A read below the interval never appends a cache point. The background append
-/// gates on new credits and debits, so an account with little activity accrues
-/// no row. That gate is also what stops a hot, often-read account from an
-/// append of near-duplicates.
+/// A first read bootstraps a cache point whatever the interval says, and a
+/// later read below the interval adds no second one.
+///
+/// Without a row there is nothing for the storage debounce to key on, so every
+/// read folds the whole history again. An account that never crosses the
+/// interval would do that for as long as it is read, and the fold spans the
+/// account's transfers in every asset, not just the one being read. One row
+/// closes that, and the interval still governs every append after it.
 #[tokio::test]
-async fn read_below_interval_appends_nothing() {
+async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
         ProjectionConfig {
             grace_ms: 0,
             snapshot_interval: 1_000,
+            ..Default::default()
         },
     ));
     register_assets(&ledger).await;
@@ -292,19 +298,43 @@ async fn read_below_interval_appends_nothing() {
             .minor_units()
     );
 
-    // Even after the background task has every chance to run, no cache point was
-    // appended (the append gates on >= interval new credits/debits).
+    let mut first = None;
     for _ in 0..1000 {
         tokio::task::yield_now().await;
-    }
-    assert!(
-        ledger
+        first = ledger
             .store()
             .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
             .await
+            .unwrap();
+        if first.is_some() {
+            break;
+        }
+    }
+    let first = first.expect("a first read bootstraps a cache point");
+
+    // Now one exists, so the interval governs: a read with little new activity
+    // appends no near-duplicate.
+    let _ = ledger.balance(&account(1), &usd()).await.unwrap();
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    let newest = ledger
+        .store()
+        .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+        .await
+        .unwrap()
+        .expect("the bootstrapped row is still there");
+    assert_eq!(
+        newest.id, first.id,
+        "a below-interval read must not append a second cache point"
+    );
+    assert_eq!(
+        ledger
+            .balance(&account(1), &usd())
+            .await
             .unwrap()
-            .is_none(),
-        "a below-interval read must not append a cache point"
+            .minor_units(),
+        bal
     );
 }
 
@@ -463,7 +493,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
 
     for _ in 0..300 {
         let asset = assets[rng.below(assets.len() as u64) as usize];
-        match rng.below(5) {
+        match rng.below(6) {
             // Deposit into a random account.
             0 => {
                 let to = accounts[rng.below(accounts.len() as u64) as usize];
@@ -492,6 +522,15 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
             2 if !receipts.is_empty() => {
                 let id = receipts[rng.below(receipts.len() as u64) as usize];
                 if let Ok(r) = ledger.reverse(&id).await {
+                    receipts.push(r.transfer_id);
+                }
+            }
+            // Compact one account's live set. It is balance neutral, so the
+            // invariant below must not move (ADR-0032).
+            5 => {
+                let account = accounts[rng.below(accounts.len() as u64) as usize];
+                let target = if rng.below(2) == 0 { account } else { ext };
+                if let Ok(Some(r)) = ledger.compact(&target, asset).await {
                     receipts.push(r.transfer_id);
                 }
             }
@@ -712,6 +751,7 @@ async fn balance_as_of_appends_no_cache_point() {
         ProjectionConfig {
             grace_ms: 0,
             snapshot_interval: 1,
+            ..Default::default()
         },
     ));
     register_assets(&ledger).await;
@@ -776,5 +816,102 @@ async fn balance_as_of_outside_the_committed_history() {
             .await
             .unwrap()
             .minor_units()
+    );
+}
+
+/// The lazy compaction rides the cache-point trigger: a read spawns the same
+/// background task, and once the live set is past `compaction_threshold` that
+/// task folds it. The balance is the same before and after, which is the whole
+/// safety argument for doing this off a read (ADR-0032).
+#[tokio::test]
+async fn a_read_compacts_a_fragmented_live_set() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            grace_ms: 0,
+            snapshot_interval: 1,
+            compaction_threshold: 3,
+            ..Default::default()
+        },
+    ));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    // Distinct amounts: identical deposits are one content-addressed transfer.
+    for amount in [100, 200, 300, 400] {
+        deposit(&ledger, 1, amount).await;
+    }
+    let before = ledger
+        .balance_exact(&external(), &usd())
+        .await
+        .unwrap()
+        .minor_units();
+    assert_eq!(before, -1000);
+
+    let _ = ledger.balance(&external(), &usd()).await.unwrap();
+
+    let mut folded = false;
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+        if ledger
+            .store()
+            .live_posting_count(&external(), &usd())
+            .await
+            .unwrap()
+            == 1
+        {
+            folded = true;
+            break;
+        }
+    }
+    assert!(folded, "a read past the threshold should compact");
+    assert_eq!(
+        ledger
+            .balance_exact(&external(), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        before
+    );
+    assert_eq!(
+        ledger
+            .balance(&external(), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        before
+    );
+}
+
+/// An account below the threshold is left alone, so an ordinary read writes no
+/// posting.
+#[tokio::test]
+async fn a_read_below_the_threshold_compacts_nothing() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            grace_ms: 0,
+            snapshot_interval: 1,
+            compaction_threshold: 10,
+            ..Default::default()
+        },
+    ));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    for amount in [100, 200, 300] {
+        deposit(&ledger, 1, amount).await;
+    }
+    let _ = ledger.balance(&external(), &usd()).await.unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        ledger
+            .store()
+            .live_posting_count(&external(), &usd())
+            .await
+            .unwrap(),
+        3
     );
 }

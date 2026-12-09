@@ -91,4 +91,6 @@
     id](adr/0030-assets-named-by-code.md)
   - [0031: Every read is account scoped: no aggregate crosses
     accounts](adr/0031-every-read-is-account-scoped.md)
+  - [0032: Compaction: fold an account's live postings into
+    one](adr/0032-compaction-of-an-accounts-live-postings.md)
   - [ADR template](adr/template.md)

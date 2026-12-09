@@ -126,6 +126,10 @@ impl SqlStore {
                 "015_asset_code_unique",
                 Migration::Shared(include_str!("migrations/015_asset_code_unique.sql")),
             ),
+            (
+                "016_transfer_accounts_time",
+                Migration::Shared(include_str!("migrations/016_transfer_accounts_time.sql")),
+            ),
         ];
 
         for (name, migration) in migrations {

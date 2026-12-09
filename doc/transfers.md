@@ -313,6 +313,16 @@ already hold. A hand-built multi-asset envelope, an FX envelope and a reversal
 are all such envelopes, and `reverse()` uses this method. There is one commit
 path.
 
+### Compaction
+
+An entry of the ledger's own, and not of a caller's intent, so it has no movements and no builder verb:
+
+```rust
+let receipt = ledger.compact(&external, usd).await?;
+```
+
+It consumes the live postings of one `(account, asset)` and creates one posting of their net sum. `None` comes back when there are fewer than two to fold. It moves no money, and it commits through the same path a transfer does. See the compaction section of [architecture.md](architecture.md#compaction).
+
 ## Reversal
 
 `reverse(transfer_id)` creates a compensating envelope that:

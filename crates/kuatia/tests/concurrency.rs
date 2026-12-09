@@ -454,3 +454,75 @@ async fn concurrent_overdraft_conserves_value() {
         assert_eq!(total, 0, "value is conserved under concurrent overdraft");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Compaction races a spend
+// ---------------------------------------------------------------------------
+
+/// A compaction and a spend of the same postings race. Compaction consumes the
+/// live set, so the double-spend guard picks one winner and the loser applies
+/// nothing. Either way the balance is untouched: a compaction is balance
+/// neutral, and a lost compaction leaves the postings it meant to fold
+/// (ADR-0032).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_racing_a_spend_conserves_value() {
+    for _ in 0..64 {
+        let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+        register_assets(&ledger).await;
+        for (id, flags) in [
+            (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (99, AccountFlags::empty()),
+        ] {
+            ledger
+                .store()
+                .create_account(make_account(id, flags))
+                .await
+                .unwrap();
+        }
+        // Distinct amounts, so each deposit is its own transfer and account 1
+        // ends up with several live postings to fold or to spend.
+        for amount in [100, 200, 300] {
+            let t = TransferBuilder::new()
+                .deposit(account(1), money(usd(), amount), external())
+                .build()
+                .unwrap();
+            ledger.commit(t).await.unwrap();
+        }
+
+        let compactor = Arc::clone(&ledger);
+        let spender = Arc::clone(&ledger);
+        let a = tokio::spawn(async move { compactor.compact(&account(1), usd()).await });
+        let b = tokio::spawn(async move {
+            let t = TransferBuilder::new()
+                .pay(account(1), account(2), money(usd(), 250))
+                .build()
+                .unwrap();
+            spender.commit(t).await
+        });
+        let (compacted, spent) = (a.await.unwrap(), b.await.unwrap());
+        assert!(
+            compacted.is_ok() || spent.is_ok(),
+            "one of the two must win"
+        );
+
+        let mut total = 0i128;
+        for id in [1, 2, 99] {
+            total += ledger
+                .balance_exact(&account(id), &usd())
+                .await
+                .unwrap()
+                .minor_units();
+        }
+        assert_eq!(total, 0, "value is conserved");
+        assert_eq!(
+            ledger
+                .balance_exact(&account(1), &usd())
+                .await
+                .unwrap()
+                .minor_units(),
+            if spent.is_ok() { 350 } else { 600 },
+            "the spend either happened in full or not at all"
+        );
+    }
+}

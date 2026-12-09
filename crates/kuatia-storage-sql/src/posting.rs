@@ -203,6 +203,29 @@ impl PostingStore for SqlStore {
         Ok(internals::amount(Arc::new(definition), total))
     }
 
+    async fn live_posting_count(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<u64, StoreError> {
+        // Counts rows, not money, so it needs none of the amount codec and
+        // seeks `idx_live_owner` the same way the aggregate does.
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS rows_live FROM live_postings \
+             WHERE owner = $1 AND subaccount = $2 AND asset = $3",
+        )
+        .bind(account.id)
+        .bind(account.sub)
+        .bind(asset.0 as i32)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let count: i64 = row
+            .try_get("rows_live")
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(count.max(0) as u64)
+    }
+
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
         if ids.is_empty() {
             return Ok(Vec::new());

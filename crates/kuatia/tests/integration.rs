@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use kuatia::error::LedgerError;
-use kuatia::ledger::Ledger;
+use kuatia::ledger::{Ledger, ProjectionConfig};
 use kuatia::mem_store::InMemoryStore;
 use kuatia::store::TransferQuery;
 use kuatia_core::*;
@@ -1722,4 +1722,218 @@ async fn holdings_lists_every_asset_an_account_holds() {
     );
 
     assert!(ledger.holdings(&account(3)).await.unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Compaction (ADR-0032)
+// ---------------------------------------------------------------------------
+
+/// Live postings of one `(account, asset)`, which is what compaction folds.
+async fn live(ledger: &Arc<Ledger>, account: AccountId, asset: AssetId) -> Vec<Posting> {
+    ledger
+        .store()
+        .get_postings_by_account(
+            account.id,
+            Some(account.sub),
+            Some(&asset),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap()
+}
+
+/// A boundary account takes one offset posting per deposit and one credit per
+/// withdrawal, and nothing ever consumes them. Compaction folds that pile into
+/// one posting and moves no money.
+#[tokio::test]
+async fn compaction_collapses_a_boundary_account() {
+    let ledger = setup_ledger().await;
+    // Distinct amounts: two identical deposits are one content-addressed
+    // transfer, and the second is a replay.
+    for amount in [100, 200, 300, 400] {
+        deposit(&ledger, account(1), usd(), amount, external()).await;
+    }
+    withdraw(&ledger, account(1), usd(), 150, external()).await;
+    assert_eq!(live(&ledger, external(), usd()).await.len(), 5);
+
+    let before = ledger.balance_exact(&external(), &usd()).await.unwrap();
+    let receipt = ledger.compact(&external(), usd()).await.unwrap().unwrap();
+
+    let after = live(&ledger, external(), usd()).await;
+    assert_eq!(after.len(), 1, "the live set folded into one posting");
+    assert_eq!(after[0].amount, before);
+    assert_eq!(
+        ledger.balance_exact(&external(), &usd()).await.unwrap(),
+        before,
+        "compaction moves no money"
+    );
+    assert_eq!(
+        ledger.balance(&external(), &usd()).await.unwrap(),
+        before,
+        "and the cached read agrees"
+    );
+    // It is an ordinary journal entry, so it is readable as one.
+    assert!(
+        ledger
+            .store()
+            .get_transfer(&receipt.transfer_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The accounts the money went to are untouched, so conservation holds across
+/// the compaction.
+#[tokio::test]
+async fn compaction_conserves_value_across_accounts() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, account(1), usd(), 300, external()).await;
+    deposit(&ledger, account(2), usd(), 700, external()).await;
+
+    let total = |ledger: Arc<Ledger>| async move {
+        let mut sum = 0i128;
+        for id in [1, 2, 99] {
+            sum += ledger
+                .balance_exact(&account(id), &usd())
+                .await
+                .unwrap()
+                .minor_units();
+        }
+        sum
+    };
+    assert_eq!(total(Arc::clone(&ledger)).await, 0);
+    ledger.compact(&external(), usd()).await.unwrap().unwrap();
+    assert_eq!(total(Arc::clone(&ledger)).await, 0);
+}
+
+/// Fewer than two live postings has nothing to gain, so no entry is written.
+#[tokio::test]
+async fn compaction_of_a_short_live_set_is_a_no_op() {
+    let ledger = setup_ledger().await;
+    assert!(ledger.compact(&external(), usd()).await.unwrap().is_none());
+
+    deposit(&ledger, account(1), usd(), 100, external()).await;
+    assert!(ledger.compact(&external(), usd()).await.unwrap().is_none());
+    assert!(ledger.compact(&account(1), usd()).await.unwrap().is_none());
+}
+
+/// An account that forbids overdraft holds only positive postings, so its
+/// compaction is change-dust consolidation and stays above the floor.
+#[tokio::test]
+async fn compaction_consolidates_change_dust() {
+    let ledger = setup_ledger().await;
+    for amount in [100, 200, 300] {
+        deposit(&ledger, account(1), usd(), amount, external()).await;
+    }
+    pay(&ledger, account(1), account(2), usd(), 50).await;
+    assert!(live(&ledger, account(1), usd()).await.len() > 1);
+
+    let before = ledger.balance_exact(&account(1), &usd()).await.unwrap();
+    ledger.compact(&account(1), usd()).await.unwrap().unwrap();
+
+    let after = live(&ledger, account(1), usd()).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].amount, before);
+    assert!(after[0].amount.is_positive());
+}
+
+/// A deposit and a withdrawal of the same size leave a boundary account at
+/// zero, so the fold creates no posting and the live set goes empty.
+#[tokio::test]
+async fn a_zero_net_compaction_empties_the_live_set() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, account(1), usd(), 100, external()).await;
+    withdraw(&ledger, account(1), usd(), 100, external()).await;
+
+    ledger.compact(&external(), usd()).await.unwrap().unwrap();
+    assert!(live(&ledger, external(), usd()).await.is_empty());
+    assert_eq!(
+        ledger
+            .balance_exact(&external(), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        0
+    );
+}
+
+/// Compaction is content addressed like any entry, so a repeat against the same
+/// live set is the same transfer and returns the stored receipt.
+#[tokio::test]
+async fn a_repeated_compaction_replays_one_entry() {
+    let ledger = setup_ledger().await;
+    for amount in [100, 200, 300] {
+        deposit(&ledger, account(1), usd(), amount, external()).await;
+    }
+    let first = ledger.compact(&external(), usd()).await.unwrap().unwrap();
+    // The fold left one posting, so the second call has nothing to do; a third
+    // deposit then gives it work again.
+    assert!(ledger.compact(&external(), usd()).await.unwrap().is_none());
+
+    deposit(&ledger, account(1), usd(), 400, external()).await;
+    let second = ledger.compact(&external(), usd()).await.unwrap().unwrap();
+    assert_ne!(first.transfer_id, second.transfer_id);
+    assert_eq!(live(&ledger, external(), usd()).await.len(), 1);
+}
+
+/// A reversal of a compaction is the same mirror swap as any entry: it spends
+/// the netted posting and gives back one posting per row that folded.
+#[tokio::test]
+async fn a_compaction_reverses() {
+    let ledger = setup_ledger().await;
+    for amount in [100, 200, 300] {
+        deposit(&ledger, account(1), usd(), amount, external()).await;
+    }
+    let before = ledger.balance_exact(&external(), &usd()).await.unwrap();
+    let receipt = ledger.compact(&external(), usd()).await.unwrap().unwrap();
+
+    ledger.reverse(&receipt.transfer_id).await.unwrap();
+    let restored = live(&ledger, external(), usd()).await;
+    assert_eq!(restored.len(), 3, "each folded posting is handed back");
+    assert_eq!(
+        ledger.balance_exact(&external(), &usd()).await.unwrap(),
+        before
+    );
+}
+
+/// The limit bounds one transaction, not the end state, so a neglected account
+/// converges over several calls.
+#[tokio::test]
+async fn compaction_converges_under_its_limit() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
+        ProjectionConfig {
+            compaction_limit: 2,
+            compaction_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    register_assets(&ledger).await;
+    for (id, flags) in [
+        (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+        (99, AccountFlags::empty()),
+    ] {
+        ledger
+            .store()
+            .create_account(make_account(id, flags))
+            .await
+            .unwrap();
+    }
+    for amount in [100, 200, 300, 400, 500] {
+        deposit(&ledger, account(1), usd(), amount, external()).await;
+    }
+
+    let mut counts = vec![live(&ledger, external(), usd()).await.len()];
+    while ledger.compact(&external(), usd()).await.unwrap().is_some() {
+        counts.push(live(&ledger, external(), usd()).await.len());
+    }
+    assert_eq!(counts, vec![5, 4, 3, 2, 1]);
+    assert_eq!(
+        ledger
+            .balance_exact(&external(), &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        -1500
+    );
 }

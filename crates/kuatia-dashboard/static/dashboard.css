@@ -342,6 +342,7 @@ table.grid tbody tr:hover {
 
 .note.change { color: #9fb4c6; }
 .note.offset { color: #b98be0; }
+.note.netted { color: #7fb8a0; }
 
 .side-total {
   display: flex;

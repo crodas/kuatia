@@ -302,10 +302,13 @@ impl CommitStore for SqlStore {
             .await
             .map_err(internal)?;
         for account in req.involved {
-            sqlx::query("INSERT INTO transfer_accounts (transfer_id, account_id, subaccount) VALUES ($1, $2, $3) ON CONFLICT (transfer_id, account_id, subaccount) DO NOTHING")
+            // `created_at` is a copy of the transfer's own, so one index can
+            // answer "this account's transfers since T" (migration 016).
+            sqlx::query("INSERT INTO transfer_accounts (transfer_id, account_id, subaccount, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (transfer_id, account_id, subaccount) DO NOTHING")
                 .bind(&tid_hex)
                 .bind(account.id)
                 .bind(account.sub)
+                .bind(req.record.created_at)
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;

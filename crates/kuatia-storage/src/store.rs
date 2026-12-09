@@ -154,6 +154,16 @@ pub trait PostingStore: Send + Sync {
         asset: &AssetId,
     ) -> Result<Amount, StoreError>;
 
+    /// Count the live postings of one `(account, asset)` pair.
+    ///
+    /// It counts rows and not money, so it is a plain `COUNT(*)` (ADR-0024).
+    /// Compaction asks this before it reads a live set it might not need.
+    async fn live_posting_count(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<u64, StoreError>;
+
     /// Query postings, with the filters and the page window applied.
     async fn query_postings(&self, query: &PostingQuery) -> Result<Page<Posting>, StoreError> {
         // `get_postings_by_account` returns a deterministic id-ordered sequence,

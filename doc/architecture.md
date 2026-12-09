@@ -20,7 +20,7 @@ audit trail stays complete.
 graph LR
     subgraph "kuatia-core (pure, sync, no IO)"
         V[validate_and_plan]
-        S[select_postings]
+        S[resolve_envelope]
         H[hash / transfer_id]
         T[Types & ToBytes]
     end
@@ -289,9 +289,7 @@ or more movements, and each one is an [`Amount`](glossary.md#amount) that moves
 from one account to another. The builder splits each movement into the
 `Movement { from, to, asset, amount }` that the resolve step reads.
 
-The resolve step aggregates the net debit per (account, asset) pair across all
-the movements. Then, for each pair with a positive net debit, the
-`select_postings` function runs a **greedy largest-first** algorithm:
+The resolve step aggregates the net debit per (account, asset) pair across all the movements. Then, for each pair with a positive net debit, `resolve_envelope` runs a **greedy largest-first** algorithm:
 
 1. Filter to the live, positive postings of the target asset.
 2. Sort by value, highest first.
@@ -327,6 +325,25 @@ immutable record, so the history stays complete. There is no intermediate
 reserved state. The commit transaction's own delete is the single-winner claim,
 which is the reason nothing needs to hold a posting between a check and a write.
 See [ADR-0025](adr/0025-one-live-set-no-reservations.md).
+
+## Compaction
+
+Selection breaks a balance into postings, and nothing puts them back. An account that permits overdraft is the worst case: a deposit nets to zero on the boundary account, so selection never visits it, and a negative posting is never a selection candidate anyway. That account gains a posting per deposit and a posting per withdrawal, and the two signs never cancel. Every read that sums or lists the set pays for the growth.
+
+`ledger.compact(account, asset)` consumes the live set of one `(account, asset)` and creates one posting of its net sum.
+
+```
+external USD live: {-100, -250, +50, -40, +10}
+  compact(external, USD)
+    consumes all five
+    creates  one posting of -330
+```
+
+A compaction moves no money, so no balance read changes its answer. It is an ordinary journal entry through the one commit path, so it is content addressed, the freeze and close guards apply, and `reverse` undoes it. A net of zero creates no posting and leaves the live set empty. `compaction_limit` caps one call, so a long-neglected account converges over several.
+
+Two routes run it. A caller runs the method. The background task that a balance read already spawns for the cache point also folds, when the live set is at `compaction_threshold`. Both are best effort: a concurrent spend of a posting the fold chose makes the double-spend guard reject the entry, nothing is applied, and the next run folds what is left. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
+
+The fold does not run inside `resolve`. Netting a credit against an account's offsets on every transfer would make two concurrent deposits consume the same rows, so one of them would be rejected on an account that every deposit touches.
 
 ## Multi-Transfer Composition
 

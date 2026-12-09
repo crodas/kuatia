@@ -101,9 +101,9 @@ ledger.expire(&auth.inflight, now_ms).await?;
 let voided = ledger.expire_due(now_ms).await?;
 ```
 
-`authorize` returns an `Authorization { inflight, receipt, legs }`. The
-`inflight` field is a `TransferId`, and it is the handle that every other call
-takes.
+`authorize` returns an `Authorization { inflight, legs }`. The `inflight` field
+is a `TransferId`, and it is the handle that every other call takes. The
+receipt of the authorize commit comes from the `receipt()` method.
 
 ## Guarantees
 
@@ -181,4 +181,4 @@ holds even when several legs of one authorization share the deadline.
 - `crates/kuatia/tests/inflight.rs`: the tests for authorize, confirm, partial
   confirm, void, over-confirm rejection, concurrent inflights per account,
   segregated balances, status and expiry.
-- `AccountFlags::INFLIGHT`: `crates/kuatia-types/src/lib.rs`.
+- `AccountFlags::INFLIGHT`: `crates/kuatia-types/src/account.rs`.

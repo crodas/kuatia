@@ -11,6 +11,11 @@ use std::collections::BTreeMap;
 /// Free-form key→value metadata.
 pub type Metadata = BTreeMap<String, Vec<u8>>;
 
+/// The metadata key that marks an envelope as a compaction. Reserved, because a
+/// compaction is the ledger's own entry and a reader must be able to tell it
+/// from the business entries it sits between.
+pub const COMPACTION_KEY: &str = "compaction";
+
 /// The unit of atomicity: all of its consumptions and creations apply together
 /// or not at all. This is the resolved, internal form that `resolve` produces
 /// from a [`Transfer`](crate::Transfer) intent.

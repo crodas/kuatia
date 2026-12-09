@@ -20,7 +20,7 @@ use kuatia_core::{
     Account, AccountId, AccountSnapshotId, AssetId, Book, DEFAULT_BOOK, Envelope, EnvelopeBuilder,
     NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt, ResolveInput,
     Transfer, TransferId, ValidationError, account_snapshot_id, draft_movements, envelope_id,
-    required_state, resolve_envelope, validate_and_plan,
+    floor_balance_keys, required_state, resolve_envelope, validate_and_plan,
 };
 
 use kuatia_storage::error::StoreError;
@@ -66,13 +66,13 @@ impl Ledger {
         let accounts: HashMap<AccountId, _> = account_list.into_iter().map(|a| (a.id, a)).collect();
 
         let mut balances = HashMap::new();
-        for (account_id, asset_id) in &required.balances {
+        for (account_id, asset_id) in floor_balance_keys(&required.balances, &accounts) {
             // The authoritative live sum, taken from the store rather than
             // through `balance_exact`, so validating a transfer needs no
             // registry lookup: an amount cannot be built without a registered
             // asset, so one that reaches here already had one.
-            let bal = self.store.live_balance(account_id, asset_id).await?;
-            balances.insert((*account_id, *asset_id), internals::cent(&bal));
+            let bal = self.store.live_balance(&account_id, &asset_id).await?;
+            balances.insert((account_id, asset_id), internals::cent(&bal));
         }
 
         // Load the gating book. A missing named (non-default) book is an error;
@@ -100,9 +100,8 @@ impl Ledger {
         // zero and could approve an overdraft, silently creating value. This
         // crosses the async-loader / pure-core seam, so guard it in every build,
         // not just debug.
-        if let Some((account, asset)) = required_state(envelope, &loaded.consumed_postings)
-            .balances
-            .into_iter()
+        let required = required_state(envelope, &loaded.consumed_postings);
+        if let Some((account, asset)) = floor_balance_keys(&required.balances, &loaded.accounts)
             .find(|key| !loaded.balances.contains_key(key))
         {
             return Err(LedgerError::UnderFetchedState { account, asset });
@@ -467,6 +466,46 @@ mod tests {
                 .minor_units(),
             100
         );
+    }
+
+    /// The loader reads a balance only where there is a floor to check. A
+    /// boundary account permits overdraft and carries the largest live set in
+    /// the ledger, so an aggregate over it on every deposit was paid for and
+    /// then dropped.
+    #[tokio::test]
+    async fn load_reads_no_balance_for_an_overdraft_permitting_owner() -> Result<(), LedgerError> {
+        let ledger = funded_ledger().await;
+        let deposit = TransferBuilder::new()
+            .deposit(
+                AccountId::new(1),
+                money(AssetId::new(1), 250),
+                AccountId::new(99),
+            )
+            .build()
+            .unwrap();
+        let envelope = ledger.resolve(&deposit).await?;
+        let loaded = ledger.load(&envelope).await?;
+
+        let boundary = AccountId::new(99);
+        assert!(
+            envelope.creates().iter().any(|np| np.owner == boundary),
+            "the deposit's offset posting is the boundary account's"
+        );
+        assert!(
+            !loaded
+                .balances
+                .keys()
+                .any(|(account, _)| *account == boundary)
+        );
+        assert!(
+            loaded
+                .balances
+                .contains_key(&(AccountId::new(1), AssetId::new(1))),
+            "the account with a floor is still read"
+        );
+        // And the envelope still commits, so the dropped read was unused.
+        ledger.commit_envelope(envelope).await?;
+        Ok(())
     }
 
     /// If the loader under-fetches a balance key validation reads, `plan` fails

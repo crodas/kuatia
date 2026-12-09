@@ -607,6 +607,116 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
     assert_eq!(ids, vec![first.id, second.id]);
 }
 
+/// An envelope that consumes a whole live set and creates one posting folds
+/// that set, and one that creates nothing empties it. A compaction of an
+/// account whose postings net to zero is the second shape (ADR-0032), and the
+/// store has to apply it like any other commit: the consumed rows leave the
+/// live index and stay in the immutable one.
+pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'static)) {
+    let account = AccountId::new(72);
+    let asset = AssetId::new(1);
+    let first = make_posting([0xE1; 32], 0, 72, 1, -300);
+    let second = make_posting([0xE1; 32], 1, 72, 1, 100);
+    let third = make_posting([0xE1; 32], 2, 72, 1, 200);
+    seed_live(store, 0xE1, &[first.clone(), second.clone(), third.clone()]).await;
+
+    // Net zero, so the fold creates nothing at all.
+    commit_as(
+        store,
+        seed_tid(0xE2, 1),
+        &[first.id, second.id, third.id],
+        &[],
+        1,
+        BookId(0),
+    )
+    .await;
+
+    assert_eq!(store.live_posting_count(&account, &asset).await.unwrap(), 0);
+    assert_eq!(
+        store.live_balance(&account, &asset).await.unwrap(),
+        money(1, 0)
+    );
+    for id in [first.id, second.id, third.id] {
+        assert_eq!(state_of(store, id).await, PostingState::Spent);
+    }
+    // The immutable record still holds every one of them.
+    assert_eq!(
+        store
+            .get_postings_by_account(72, None, Some(&asset), PostingFilter::All)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Now the other shape: a set that nets to a value folds into one posting.
+    let fourth = make_posting([0xE3; 32], 0, 72, 1, -500);
+    let fifth = make_posting([0xE3; 32], 1, 72, 1, 150);
+    seed_live(store, 0xE3, &[fourth.clone(), fifth.clone()]).await;
+    let netted = make_posting([0xE4; 32], 0, 72, 1, -350);
+    let created = [netted.clone()];
+    commit_as(
+        store,
+        seed_tid(0xE4, 1),
+        &[fourth.id, fifth.id],
+        &created,
+        2,
+        BookId(0),
+    )
+    .await;
+
+    assert_eq!(store.live_posting_count(&account, &asset).await.unwrap(), 1);
+    assert_eq!(
+        store.live_balance(&account, &asset).await.unwrap(),
+        money(1, -350)
+    );
+    assert_eq!(state_of(store, netted.id).await, PostingState::Live);
+}
+
+/// `live_posting_count` counts the live rows of one `(account, asset)` pair,
+/// and nothing else. It is what compaction asks before it reads a live set, so
+/// a spent row, another asset or another subaccount must not inflate it.
+pub async fn live_posting_count_counts_one_account_and_asset(store: &(impl Store + 'static)) {
+    let account = AccountId::new(71);
+    let asset = AssetId::new(1);
+    assert_eq!(store.live_posting_count(&account, &asset).await.unwrap(), 0);
+
+    let first = make_posting([0xD4; 32], 0, 71, 1, 100);
+    let second = make_posting([0xD4; 32], 1, 71, 1, -40);
+    let spent = make_posting([0xD4; 32], 2, 71, 1, 300);
+    let other_asset = make_posting([0xD4; 32], 3, 71, 2, 500);
+    let other_sub = make_posting_sub([0xD4; 32], 4, 71, 9, 1, 600);
+    seed_live(
+        store,
+        0xD4,
+        &[
+            first.clone(),
+            second.clone(),
+            spent.clone(),
+            other_asset.clone(),
+            other_sub.clone(),
+        ],
+    )
+    .await;
+    spend_live(store, 0xD5, &[spent.id]).await;
+
+    assert_eq!(store.live_posting_count(&account, &asset).await.unwrap(), 2);
+    assert_eq!(
+        store
+            .live_posting_count(&account, &AssetId::new(2))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .live_posting_count(&AccountId::with_sub(71, 9), &asset)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
 /// `live_balance` agrees with a sum of the same live postings in Rust, and
 /// keeps assets and subaccounts apart. This is the differential check on the
 /// backends that push the sum into the database (ADR-0024). The oracle is the
@@ -1662,6 +1772,8 @@ macro_rules! store_tests {
             spent_posting_remains_in_immutable_table,
             get_postings_by_account_live_filter,
             live_balance_matches_rust_sum,
+            live_posting_count_counts_one_account_and_asset,
+            commit_folds_a_live_set_into_one_posting,
             commit_indexes_involved_accounts,
             append_event_idempotent,
             append_event_transition_idempotent,
