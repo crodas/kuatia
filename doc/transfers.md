@@ -26,6 +26,11 @@ TransferBuilder::new()
     .build()?
 ```
 
+Each endpoint takes whatever names the account: an `AccountId`, a reference to
+one, an `Account` row, a base `i64`, an `(id, sub)` pair, or the account code as
+a string. A code that does not parse is held until `build`, the way a bad amount
+is, so `build` returns a `TransferError` that carries either failure.
+
 The stored movement holds the same thing:
 
 ```rust

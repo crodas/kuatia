@@ -76,8 +76,8 @@ impl BookBuilder {
     }
 
     /// Add a specific allowed account.
-    pub fn allow_account(mut self, account: AccountId) -> Self {
-        self.book.policy.allowed_accounts.push(account);
+    pub fn allow_account(mut self, account: impl Into<AccountId>) -> Self {
+        self.book.policy.allowed_accounts.push(account.into());
         self
     }
 

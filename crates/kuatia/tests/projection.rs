@@ -35,18 +35,10 @@ async fn register_assets(ledger: &Arc<Ledger>) {
     }
 }
 
-fn account(id: i64) -> AccountId {
-    AccountId::new(id)
-}
-
-fn external() -> AccountId {
-    AccountId::new(99)
-}
-
 async fn no_overdraft(ledger: &Arc<Ledger>, id: i64) {
     ledger
         .store()
-        .create_account(Account::debit_must_not_exceed_credit(account(id)))
+        .create_account(Account::debit_must_not_exceed_credit(id))
         .await
         .unwrap();
 }
@@ -54,14 +46,14 @@ async fn no_overdraft(ledger: &Arc<Ledger>, id: i64) {
 async fn overdraft(ledger: &Arc<Ledger>, id: i64) {
     ledger
         .store()
-        .create_account(Account::new(account(id)))
+        .create_account(Account::new(id))
         .await
         .unwrap();
 }
 
 async fn deposit(ledger: &Arc<Ledger>, to: i64, amount: i64) {
     let transfer = TransferBuilder::new()
-        .deposit(account(to), money(usd(), amount), external())
+        .deposit(to, money(usd(), amount), 99)
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap();
@@ -78,7 +70,7 @@ fn unix_millis_now() -> i64 {
 
 async fn pay(ledger: &Arc<Ledger>, from: i64, to: i64, amount: i64) {
     let transfer = TransferBuilder::new()
-        .pay(account(from), account(to), money(usd(), amount))
+        .pay(from, to, money(usd(), amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap();
@@ -89,15 +81,11 @@ async fn pay(ledger: &Arc<Ledger>, from: i64, to: i64, amount: i64) {
 async fn assert_projection_matches(ledger: &Arc<Ledger>, ids: &[i64]) {
     for &id in ids {
         let authoritative = ledger
-            .balance_exact(&account(id), &usd())
+            .balance_exact(id, &usd())
             .await
             .unwrap()
             .minor_units();
-        let projected = ledger
-            .balance(&account(id), &usd())
-            .await
-            .unwrap()
-            .minor_units();
+        let projected = ledger.balance(id, &usd()).await.unwrap().minor_units();
         assert_eq!(
             projected, authoritative,
             "projected balance for account {id} diverged from the live sum"
@@ -152,26 +140,19 @@ async fn append_cache_point_snapshots_balance_and_preserves_answer() {
 
     ledger
         .projection()
-        .append_cache_point(&account(1), &usd())
+        .append_cache_point(1, &usd())
         .await
         .unwrap();
 
     // The cache point holds account 1's balance (1000 - 250 - 100) directly.
     let cache_point = ledger
         .store()
-        .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+        .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
         .await
         .unwrap()
         .expect("a cache point exists after append");
     assert_eq!(cache_point.balance, money(usd(), 650));
-    assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        650
-    );
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 650);
     assert_projection_matches(&ledger, &[1, 2]).await;
 }
 
@@ -191,7 +172,7 @@ async fn commit_does_not_write_cache_point() {
     assert!(
         ledger
             .store()
-            .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
             .await
             .unwrap()
             .is_none()
@@ -219,11 +200,7 @@ async fn read_appends_cache_point_after_interval() {
     pay(&ledger, 1, 2, 250).await;
 
     // This read folds >= 1 credit/debit for account 1, so it spawns an append.
-    let _ = ledger
-        .balance(&account(1), &usd())
-        .await
-        .unwrap()
-        .minor_units();
+    let _ = ledger.balance(1, &usd()).await.unwrap().minor_units();
 
     // Let the background append run, then confirm a cache point exists.
     let mut appeared = false;
@@ -231,7 +208,7 @@ async fn read_appends_cache_point_after_interval() {
         tokio::task::yield_now().await;
         if ledger
             .store()
-            .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
             .await
             .unwrap()
             .is_some()
@@ -245,16 +222,8 @@ async fn read_appends_cache_point_after_interval() {
         "a read past the interval should append a cache point"
     );
     assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        ledger
-            .balance_exact(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units()
+        ledger.balance(1, &usd()).await.unwrap().minor_units(),
+        ledger.balance_exact(1, &usd()).await.unwrap().minor_units()
     );
 }
 
@@ -284,18 +253,10 @@ async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
     pay(&ledger, 1, 2, 250).await;
 
     // A handful of credits/debits, far below the 1000 interval.
-    let bal = ledger
-        .balance(&account(1), &usd())
-        .await
-        .unwrap()
-        .minor_units();
+    let bal = ledger.balance(1, &usd()).await.unwrap().minor_units();
     assert_eq!(
         bal,
-        ledger
-            .balance_exact(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units()
+        ledger.balance_exact(1, &usd()).await.unwrap().minor_units()
     );
 
     let mut first = None;
@@ -303,7 +264,7 @@ async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
         tokio::task::yield_now().await;
         first = ledger
             .store()
-            .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
             .await
             .unwrap();
         if first.is_some() {
@@ -314,13 +275,13 @@ async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
 
     // Now one exists, so the interval governs: a read with little new activity
     // appends no near-duplicate.
-    let _ = ledger.balance(&account(1), &usd()).await.unwrap();
+    let _ = ledger.balance(1, &usd()).await.unwrap();
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
     let newest = ledger
         .store()
-        .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+        .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
         .await
         .unwrap()
         .expect("the bootstrapped row is still there");
@@ -328,14 +289,7 @@ async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
         newest.id, first.id,
         "a below-interval read must not append a second cache point"
     );
-    assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        bal
-    );
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), bal);
 }
 
 /// Snapshot plus a tail that is genuinely non-empty. A cache point is pinned to
@@ -363,11 +317,11 @@ async fn snapshot_plus_nonempty_tail_matches_live_sum() {
     // authoritative batch-1 sum (folded by the ledger, not by hand); its watermark
     // is a time at or after every batch-1 commit. Appended directly so the
     // watermark is controlled, independent of the lazy read-path grace.
-    let snapshot = ledger.balance_exact(&account(1), &usd()).await.unwrap();
+    let snapshot = ledger.balance_exact(1, &usd()).await.unwrap();
     let watermark = unix_millis_now();
     ledger
         .store()
-        .append_balance_projection(&account(1), snapshot.clone(), watermark)
+        .append_balance_projection(&AccountId::new(1), snapshot.clone(), watermark)
         .await
         .unwrap();
 
@@ -382,16 +336,8 @@ async fn snapshot_plus_nonempty_tail_matches_live_sum() {
     deposit(&ledger, 1, 500).await;
 
     // The read is snapshot + folded tail, and still equals the live sum.
-    let projected = ledger
-        .balance(&account(1), &usd())
-        .await
-        .unwrap()
-        .minor_units();
-    let authoritative = ledger
-        .balance_exact(&account(1), &usd())
-        .await
-        .unwrap()
-        .minor_units();
+    let projected = ledger.balance(1, &usd()).await.unwrap().minor_units();
+    let authoritative = ledger.balance_exact(1, &usd()).await.unwrap().minor_units();
     assert_eq!(
         projected, authoritative,
         "snapshot + non-empty tail diverged from the live sum"
@@ -474,7 +420,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
             .await
             .unwrap();
     }
-    let ext = external();
+    let ext = AccountId::new(99);
     ledger
         .store()
         .create_account(Account::new(ext))
@@ -589,7 +535,7 @@ async fn projection_matches_under_concurrent_commits() {
         let ledger = Arc::clone(&ledger);
         handles.push(tokio::spawn(async move {
             let transfer = TransferBuilder::new()
-                .pay(account(1), account(payee), money(usd(), 10))
+                .pay(1, payee, money(usd(), 10))
                 .build()
                 .unwrap();
             let _ = ledger.commit(transfer).await;
@@ -623,21 +569,14 @@ async fn balance_as_of_excludes_later_commits() {
 
     assert_eq!(
         ledger
-            .balance_as_of(&account(1), &usd(), as_of)
+            .balance_as_of(1, &usd(), as_of)
             .await
             .unwrap()
             .minor_units(),
         750,
         "the as-of read picked up a transfer committed after it"
     );
-    assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        1250
-    );
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 1250);
 }
 
 /// The as-of read takes the closest cache point at or before `as_of`, and folds
@@ -660,11 +599,11 @@ async fn balance_as_of_folds_a_bounded_tail_onto_its_cache_point() {
     deposit(&ledger, 1, 1000).await;
     pay(&ledger, 1, 2, 250).await;
 
-    let snapshot = ledger.balance_exact(&account(1), &usd()).await.unwrap();
+    let snapshot = ledger.balance_exact(1, &usd()).await.unwrap();
     let watermark = unix_millis_now();
     ledger
         .store()
-        .append_balance_projection(&account(1), snapshot.clone(), watermark)
+        .append_balance_projection(&AccountId::new(1), snapshot.clone(), watermark)
         .await
         .unwrap();
 
@@ -677,21 +616,14 @@ async fn balance_as_of_folds_a_bounded_tail_onto_its_cache_point() {
 
     assert_eq!(
         ledger
-            .balance_as_of(&account(1), &usd(), as_of)
+            .balance_as_of(1, &usd(), as_of)
             .await
             .unwrap()
             .minor_units(),
         1250,
         "snapshot plus bounded tail diverged from the total at as_of"
     );
-    assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        1550
-    );
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 1550);
     assert_ne!(
         snapshot.minor_units(),
         1250,
@@ -716,16 +648,16 @@ async fn balance_as_of_ignores_a_cache_point_above_it() {
     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
     deposit(&ledger, 1, 500).await;
 
-    let full = ledger.balance_exact(&account(1), &usd()).await.unwrap();
+    let full = ledger.balance_exact(1, &usd()).await.unwrap();
     ledger
         .store()
-        .append_balance_projection(&account(1), full.clone(), unix_millis_now())
+        .append_balance_projection(&AccountId::new(1), full.clone(), unix_millis_now())
         .await
         .unwrap();
 
     assert_eq!(
         ledger
-            .balance_as_of(&account(1), &usd(), as_of)
+            .balance_as_of(1, &usd(), as_of)
             .await
             .unwrap()
             .minor_units(),
@@ -733,11 +665,7 @@ async fn balance_as_of_ignores_a_cache_point_above_it() {
         "the as-of read used a cache point covering later commits"
     );
     assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
+        ledger.balance(1, &usd()).await.unwrap().minor_units(),
         full.minor_units()
     );
 }
@@ -763,7 +691,7 @@ async fn balance_as_of_appends_no_cache_point() {
     pay(&ledger, 1, 2, 250).await;
 
     let _ = ledger
-        .balance_as_of(&account(1), &usd(), unix_millis_now())
+        .balance_as_of(1, &usd(), unix_millis_now())
         .await
         .unwrap()
         .minor_units();
@@ -774,7 +702,7 @@ async fn balance_as_of_appends_no_cache_point() {
     assert!(
         ledger
             .store()
-            .get_closest_balance_projection(&account(1), &usd(), i64::MAX)
+            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
             .await
             .unwrap()
             .is_none(),
@@ -799,7 +727,7 @@ async fn balance_as_of_outside_the_committed_history() {
 
     assert_eq!(
         ledger
-            .balance_as_of(&account(1), &usd(), before)
+            .balance_as_of(1, &usd(), before)
             .await
             .unwrap()
             .minor_units(),
@@ -807,15 +735,11 @@ async fn balance_as_of_outside_the_committed_history() {
     );
     assert_eq!(
         ledger
-            .balance_as_of(&account(1), &usd(), i64::MAX)
+            .balance_as_of(1, &usd(), i64::MAX)
             .await
             .unwrap()
             .minor_units(),
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units()
+        ledger.balance(1, &usd()).await.unwrap().minor_units()
     );
 }
 
@@ -842,20 +766,20 @@ async fn a_read_compacts_a_fragmented_live_set() {
         deposit(&ledger, 1, amount).await;
     }
     let before = ledger
-        .balance_exact(&external(), &usd())
+        .balance_exact(99, &usd())
         .await
         .unwrap()
         .minor_units();
     assert_eq!(before, -1000);
 
-    let _ = ledger.balance(&external(), &usd()).await.unwrap();
+    let _ = ledger.balance(99, &usd()).await.unwrap();
 
     let mut folded = false;
     for _ in 0..1000 {
         tokio::task::yield_now().await;
         if ledger
             .store()
-            .live_posting_count(&external(), &usd())
+            .live_posting_count(&AccountId::new(99), &usd())
             .await
             .unwrap()
             == 1
@@ -867,18 +791,14 @@ async fn a_read_compacts_a_fragmented_live_set() {
     assert!(folded, "a read past the threshold should compact");
     assert_eq!(
         ledger
-            .balance_exact(&external(), &usd())
+            .balance_exact(99, &usd())
             .await
             .unwrap()
             .minor_units(),
         before
     );
     assert_eq!(
-        ledger
-            .balance(&external(), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
+        ledger.balance(99, &usd()).await.unwrap().minor_units(),
         before
     );
 }
@@ -902,14 +822,14 @@ async fn a_read_below_the_threshold_compacts_nothing() {
     for amount in [100, 200, 300] {
         deposit(&ledger, 1, amount).await;
     }
-    let _ = ledger.balance(&external(), &usd()).await.unwrap();
+    let _ = ledger.balance(99, &usd()).await.unwrap();
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
         ledger
             .store()
-            .live_posting_count(&external(), &usd())
+            .live_posting_count(&AccountId::new(99), &usd())
             .await
             .unwrap(),
         3

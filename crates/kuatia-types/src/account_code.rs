@@ -317,6 +317,32 @@ impl FromStr for AccountId {
     }
 }
 
+/// A code is the form an account arrives in from outside the process, so the
+/// fallible conversions let it reach a call that already returns a `Result`.
+impl TryFrom<&str> for AccountId {
+    type Error = ParseAccountIdError;
+
+    fn try_from(code: &str) -> Result<Self, Self::Error> {
+        code.parse()
+    }
+}
+
+impl TryFrom<String> for AccountId {
+    type Error = ParseAccountIdError;
+
+    fn try_from(code: String) -> Result<Self, Self::Error> {
+        code.parse()
+    }
+}
+
+impl TryFrom<&String> for AccountId {
+    type Error = ParseAccountIdError;
+
+    fn try_from(code: &String) -> Result<Self, Self::Error> {
+        code.parse()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

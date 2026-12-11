@@ -11,8 +11,8 @@ use kuatia::prelude::*;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = Ledger::connect("sqlite::memory:").await?;
 
-    let alice = AccountId::new(1);
-    let external = AccountId::new(99);
+    let alice = 1;
+    let external = 99;
 
     let usd = ledger.asset("USD", "$", 2).await?;
 
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!(
         "after deposit:  alice = {}",
-        ledger.balance(&alice, &usd).await?
+        ledger.balance(alice, &usd).await?
     );
 
     ledger
@@ -43,14 +43,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!(
         "after withdraw: alice = {}",
-        ledger.balance(&alice, &usd).await?
+        ledger.balance(alice, &usd).await?
     );
 
     // The external account carries the offset (negative) side: the mirror of the
     // value that currently sits inside the ledger.
     println!(
         "external boundary: {}",
-        ledger.balance(&external, &usd).await?
+        ledger.balance(external, &usd).await?
     );
 
     Ok(())

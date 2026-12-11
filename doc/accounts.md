@@ -34,6 +34,14 @@ they need no unrelated top-level account. `AccountId` has these helpers:
 `new(id)` for the main account, `with_sub(id, sub)`, `base()` for the main
 account of an id, and `is_main()`.
 
+A public function that names an account takes what the caller holds, and never
+demands an `AccountId`. It accepts the id, a reference to one, an `Account` row,
+a base `id` as a plain `i64`, an `(id, sub)` pair, or the account code as a
+string. A code is parsed, so it reaches a call that returns a `Result` and a
+builder verb whose `build` is fallible. It does not reach `Account::new`, which
+stays infallible. The `Store` traits keep a concrete `&AccountId`, because
+`Ledger` holds `Arc<dyn Store>` and a generic trait method is not object safe.
+
 `AccountId` also has an IBAN-style string form through `Display` and `FromStr`.
 It is a fixed 20 characters: an 18-character base-36 body, then two ISO 7064
 mod-97 check digits at the end. There is no country code. An example is
@@ -53,17 +61,17 @@ width is what caps the subaccount at `SUB_BITS`. See ADR-0015.
 The ledger always reports a balance per subaccount and never sums balances
 across subaccounts:
 
-- `balance(&AccountId, &AssetId)` reads exactly one subaccount.
-- `balances(&AccountId, &AssetId, sub)` returns one entry per non-closed
-  subaccount. `sub = None` spans all of them, and `Some(s)` filters to one.
-- `list_subaccounts(&AccountId)` lists the non-closed subaccounts of a base id.
+- `balance(account, asset)` reads exactly one subaccount.
+- `balances(account, asset, sub)` returns one entry per non-closed subaccount.
+  `sub = None` spans all of them, and `Some(s)` filters to one.
+- `list_subaccounts(account)` lists the non-closed subaccounts of a base id.
 
 A base account does **not** roll up its subaccounts. There is deliberately no
 API that sums across them. An aggregate read takes a base `id: i64` plus an
 optional subaccount filter, as `get_postings_by_account` and
-`get_transfers_for_account` do. An exact entity operation takes the full
-`&AccountId`. Book membership has the base account as its scope, so a book that
-lists a base account admits every subaccount of that account. See
+`get_transfers_for_account` do. An exact entity operation names one
+account. Book membership has the base account as its scope, so a book that lists
+a base account admits every subaccount of that account. See
 [adr/0012-subaccounts.md](adr/0012-subaccounts.md).
 
 ## Balance constraint
@@ -161,11 +169,11 @@ derives. See [adr/0012-subaccounts.md](adr/0012-subaccounts.md).
 The ledger reports a balance **segregated per subaccount** and never sums
 balances across subaccounts:
 
-- `balance(&AccountId, asset)` reads one subaccount.
-- `balances(&AccountId, asset, sub)` returns one entry per non-closed
+- `balance(account, asset)` reads one subaccount.
+- `balances(account, asset, sub)` returns one entry per non-closed
   subaccount. `sub = None` spans all of them, and `Some(s)` filters to one. It
   excludes a closed subaccount.
-- `list_subaccounts(&AccountId)` lists the non-closed subaccounts of a base
+- `list_subaccounts(account)` lists the non-closed subaccounts of a base
   account.
 
 ## Balance Computation

@@ -15,15 +15,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The common case is one line: a version-1 account.
     ledger
-        .create_account(Account::debit_must_not_exceed_credit(AccountId::new(1)))
+        .create_account(Account::debit_must_not_exceed_credit(1))
         .await?;
     ledger
-        .create_account(Account::debit_must_not_exceed_credit(AccountId::new(2)))
+        .create_account(Account::debit_must_not_exceed_credit(2))
         .await?;
     // A system account (fees, settlement, a market maker): no balance floor.
-    ledger
-        .create_account(Account::new(AccountId::new(50)))
-        .await?;
+    ledger.create_account(Account::new(50)).await?;
 
     // The same thing spelled out, so you can see every field of an `Account`.
     // This boundary account is where value enters/leaves the ledger.

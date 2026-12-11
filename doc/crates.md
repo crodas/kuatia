@@ -18,7 +18,7 @@ dependencies (`sha2`, `serde`, `bitflags`).
 
 | Type | Description |
 |------|-------------|
-| `AccountId(i64)` | Stable account identity (snowflake-style, generated in Rust) |
+| `AccountId { id: i64, sub: i64 }` | Stable account identity: a base id plus a subaccount (`sub = 0` is the main account). A public function takes `impl Into<AccountId>`, or `impl TryInto<AccountId>` where a code string can reach it |
 | `AssetId(u32)` | Asset identifier (USD, BTC, etc.). Conservation boundary |
 | `TransferId([u8; 32])` | Content-addressed double-SHA-256 of transfer bytes |
 | `PostingId { transfer, index }` | Identifies a posting by its creating transfer + position |
@@ -32,6 +32,7 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `Amount` | A value with the `Arc<Asset>` it is denominated in, and the only money type on the public surface. Built by conversion, value first: `(500, usd)` is minor units, `("5.00", usd)` the written form, and each also takes `&usd`. Gives up `Display` at the asset's scale, checked arithmetic that refuses two assets, and `minor_units() -> i128` |
 | `Denominate` | `usd.amount("100.00")?` on an `Asset` or an `Arc<Asset>`: the same conversions from the asset's side. A trait, so it must be in scope; the prelude brings it. See [transfers.md](transfers.md#operations) |
 | `AmountError` | `AssetMismatch`, `Overflow`, or `Parse`: why an amount could not be built or combined |
+| `TransferError` | `Amount` or `AccountCode`: which argument of a builder verb could not be converted |
 | `Posting` | Immutable signed amount of one asset owned by one account. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
 | `NewPosting` | Posting to be created (no id yet, assigned during validation) |
 | `Transfer` | Atomic unit: consumes postings + creates postings + metadata |
@@ -164,11 +165,11 @@ A crash leaves no half-applied state, so there is no recovery step.
 
 | Builder method | Description |
 |---------------|-------------|
-| `.pay(from, to, amount)` | Single movement between accounts. `amount` is anything convertible into an [`Amount`](glossary.md#amount) |
+| `.pay(from, to, amount)` | Single movement between accounts. Each endpoint is anything that names an account, and `amount` is anything convertible into an [`Amount`](glossary.md#amount) |
 | `.deposit(to, amount, external)` | Two movements: offset on external + credit on target |
 | `.withdraw(from, amount, external)` | Single movement from account to external |
 | `.movement(from, to, amount)` | Raw movement for custom operations |
-| `.build()` | `Result<Transfer, AmountError>`: the first amount that failed to convert, or the transfer |
+| `.build()` | `Result<Transfer, TransferError>`: the first argument that failed to convert, or the transfer |
 
 #### Account Lifecycle
 

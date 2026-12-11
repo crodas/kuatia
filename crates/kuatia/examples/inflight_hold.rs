@@ -21,10 +21,10 @@ use tokio::time::sleep;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = Ledger::connect("sqlite::memory:").await?;
 
-    let customer = AccountId::new(1);
-    let merchant = AccountId::new(2);
-    let fee = AccountId::new(3);
-    let external = AccountId::new(99);
+    let customer = 1;
+    let merchant = 2;
+    let fee = 3;
+    let external = 99;
 
     let usd = ledger.asset("USD", "$", 2).await?;
 
@@ -112,25 +112,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// A one-leg confirm set, built with the same `.pay()` shape as a transfer:
 /// `from` is the leg's funder, `to` its destination.
 fn confirm_one(
-    from: AccountId,
-    to: AccountId,
+    from: impl Into<AccountId>,
+    to: impl Into<AccountId>,
     amount: (&str, &Arc<Asset>),
-) -> Result<Transfer, AmountError> {
+) -> Result<Transfer, TransferError> {
     TransferBuilder::new().pay(from, to, amount).build()
 }
 
 async fn print_balances(
     ledger: &Ledger,
-    customer: AccountId,
-    merchant: AccountId,
-    fee: AccountId,
+    customer: impl Into<AccountId>,
+    merchant: impl Into<AccountId>,
+    fee: impl Into<AccountId>,
     usd: &Asset,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  customer: {}   merchant: {}   fee: {}",
-        ledger.balance(&customer, usd).await?,
-        ledger.balance(&merchant, usd).await?,
-        ledger.balance(&fee, usd).await?,
+        ledger.balance(customer, usd).await?,
+        ledger.balance(merchant, usd).await?,
+        ledger.balance(fee, usd).await?,
     );
     Ok(())
 }

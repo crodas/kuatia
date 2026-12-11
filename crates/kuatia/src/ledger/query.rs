@@ -21,16 +21,24 @@ impl Ledger {
     }
 
     /// Fetch a single account by id.
-    pub async fn get_account(&self, id: &AccountId) -> Result<Account, LedgerError> {
+    pub async fn get_account(
+        &self,
+        id: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<Account, LedgerError> {
+        let id = id.try_into().map_err(Into::into)?;
         self.store
-            .get_account(id)
+            .get_account(&id)
             .await
-            .map_err(|_| LedgerError::AccountNotFound(*id))
+            .map_err(|_| LedgerError::AccountNotFound(id))
     }
 
     /// Return every transfer the given account takes part in (exact
     /// subaccount).
-    pub async fn history(&self, account: &AccountId) -> Result<Vec<TransferRecord>, LedgerError> {
+    pub async fn history(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<Vec<TransferRecord>, LedgerError> {
+        let account = account.try_into().map_err(Into::into)?;
         Ok(self
             .store
             .get_transfers_for_account(account.id, Some(account.sub))
@@ -46,7 +54,11 @@ impl Ledger {
     }
 
     /// Return all postings (any state) for the given account.
-    pub async fn postings(&self, account: &AccountId) -> Result<Vec<Posting>, LedgerError> {
+    pub async fn postings(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<Vec<Posting>, LedgerError> {
+        let account = account.try_into().map_err(Into::into)?;
         Ok(self
             .store
             .get_postings_by_account(account.id, Some(account.sub), None, PostingFilter::All)
@@ -64,7 +76,7 @@ impl Ledger {
     /// state, which distinguishes an unspent posting from a spent one.
     pub async fn postings_with_state(
         &self,
-        account: &AccountId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
     ) -> Result<Vec<(Posting, PostingState)>, LedgerError> {
         let postings = self.postings(account).await?;
         let ids: Vec<PostingId> = postings.iter().map(|p| p.id).collect();
@@ -78,8 +90,14 @@ impl Ledger {
     }
 
     /// Return the full version history for an account.
-    pub async fn account_history(&self, id: &AccountId) -> Result<Vec<Account>, LedgerError> {
-        Ok(self.store.get_account_history(id).await?)
+    pub async fn account_history(
+        &self,
+        id: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<Vec<Account>, LedgerError> {
+        Ok(self
+            .store
+            .get_account_history(&id.try_into().map_err(Into::into)?)
+            .await?)
     }
 
     /// Create a new book.

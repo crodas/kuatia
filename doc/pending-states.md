@@ -62,7 +62,7 @@ apart:
 
 ```rust
 // The balance read hands back an amount, so it pays straight out again.
-let held = ledger.balance(&escrow_for(agreement), &usd).await?;
+let held = ledger.balance(escrow_for(agreement), &usd).await?;
 ledger.commit(
     TransferBuilder::new()
         .pay(escrow_for(agreement), seller, held)   // or back to buyer

@@ -3,13 +3,14 @@
 //! [`LedgerError`] unifies errors from the pure core (validation, selection)
 //! and from storage, so callers get a single error type from every API.
 
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 
 use kuatia_core::internals::OverflowError;
 use kuatia_core::{
-    AccountId, AmountError, AssetId, BookId, InsufficientFunds, PostingId, ResolveError,
-    TransferId, ValidationError,
+    AccountId, AmountError, AssetId, BookId, InsufficientFunds, ParseAccountIdError, PostingId,
+    ResolveError, TransferError, TransferId, ValidationError,
 };
 use kuatia_storage::error::StoreError;
 
@@ -56,6 +57,9 @@ pub enum LedgerError {
     },
     /// An amount could not be built, or two assets were combined.
     Amount(AmountError),
+    /// An account arrived as a code that does not parse. The checksum rejects a
+    /// mistyped id here, so it never reaches the store.
+    AccountCode(ParseAccountIdError),
     /// An amount named an asset that is not in the registry. An unregistered
     /// asset has no precision, so there is no amount of it to build.
     AssetNotFound(AssetId),
@@ -135,6 +139,7 @@ impl fmt::Display for LedgerError {
                 "account version conflict for {account:?}: could not append version {expected}"
             ),
             Self::Amount(e) => write!(f, "amount: {e}"),
+            Self::AccountCode(e) => write!(f, "account: {e}"),
             Self::AssetNotFound(id) => write!(f, "asset not registered: {id:?}"),
             Self::AssetAlreadyExists(id) => write!(f, "asset already registered: {id:?}"),
             Self::AssetRedefined {
@@ -184,6 +189,7 @@ impl Error for LedgerError {
             Self::Store(e) => Some(e),
             Self::Selection(e) => Some(e),
             Self::Amount(e) => Some(e),
+            Self::AccountCode(e) => Some(e),
             Self::Overflow => Some(&OverflowError),
             Self::CompensationFailed { original, .. } => Some(original.as_ref()),
             _ => None,
@@ -221,5 +227,30 @@ impl From<AmountError> for LedgerError {
 impl From<OverflowError> for LedgerError {
     fn from(_: OverflowError) -> Self {
         LedgerError::Overflow
+    }
+}
+
+impl From<ParseAccountIdError> for LedgerError {
+    fn from(e: ParseAccountIdError) -> Self {
+        Self::AccountCode(e)
+    }
+}
+
+/// Flat rather than nested, so a caller matches an amount failure the same way
+/// whether it came from a builder verb or from an amount it built itself.
+impl From<TransferError> for LedgerError {
+    fn from(e: TransferError) -> Self {
+        match e {
+            TransferError::Amount(e) => Self::Amount(e),
+            TransferError::AccountCode(e) => Self::AccountCode(e),
+        }
+    }
+}
+
+/// Lets an account that needs no parse satisfy a bound that accepts one that
+/// does, so a bare id and an account code reach the same method.
+impl From<Infallible> for LedgerError {
+    fn from(never: Infallible) -> Self {
+        match never {}
     }
 }

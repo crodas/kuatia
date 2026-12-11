@@ -195,10 +195,11 @@ impl Ledger {
     /// the everyday read.
     pub async fn balance_exact(
         &self,
-        account: &AccountId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
         asset: impl Into<AssetId>,
     ) -> Result<Amount, LedgerError> {
-        self.balance_exact_of(account, &asset.into()).await
+        self.balance_exact_of(&account.try_into().map_err(Into::into)?, &asset.into())
+            .await
     }
 
     #[instrument(skip(self), name = "ledger.balance_exact")]
@@ -223,10 +224,11 @@ impl Ledger {
     /// read.
     pub async fn balance(
         &self,
-        account: &AccountId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
         asset: impl Into<AssetId>,
     ) -> Result<Amount, LedgerError> {
-        self.balance_of(account, &asset.into()).await
+        self.balance_of(&account.try_into().map_err(Into::into)?, &asset.into())
+            .await
     }
 
     #[instrument(skip(self), name = "ledger.balance")]
@@ -291,11 +293,16 @@ impl Ledger {
     /// name a window this read never looked at.
     pub async fn balance_as_of(
         &self,
-        account: &AccountId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
         asset: impl Into<AssetId>,
         as_of: i64,
     ) -> Result<Amount, LedgerError> {
-        self.balance_as_of_id(account, &asset.into(), as_of).await
+        self.balance_as_of_id(
+            &account.try_into().map_err(Into::into)?,
+            &asset.into(),
+            as_of,
+        )
+        .await
     }
 
     #[instrument(skip(self), name = "ledger.balance_as_of")]
@@ -334,11 +341,12 @@ impl Ledger {
     /// subaccounts (ADR-0012).
     pub async fn balances(
         &self,
-        account: &AccountId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
         asset: impl Into<AssetId>,
         sub: Option<i64>,
     ) -> Result<Vec<SubAccountBalance>, LedgerError> {
-        self.balances_of(account, &asset.into(), sub).await
+        self.balances_of(&account.try_into().map_err(Into::into)?, &asset.into(), sub)
+            .await
     }
 
     #[instrument(skip(self), name = "ledger.balances")]
@@ -349,7 +357,7 @@ impl Ledger {
         sub: Option<i64>,
     ) -> Result<Vec<SubAccountBalance>, LedgerError> {
         let mut result = Vec::new();
-        for subaccount in self.list_subaccounts(account).await? {
+        for subaccount in self.list_subaccounts_of(account).await? {
             if let Some(s) = sub
                 && subaccount.sub != s
             {
@@ -372,8 +380,16 @@ impl Ledger {
     /// [`balances`](Ledger::balances), so every balance read takes one path.
     /// This one is per registered asset, so the authoritative sum here would
     /// cost one live-set aggregate per asset.
+    pub async fn holdings(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<Vec<Amount>, LedgerError> {
+        self.holdings_of(&account.try_into().map_err(Into::into)?)
+            .await
+    }
+
     #[instrument(skip(self), name = "ledger.holdings")]
-    pub async fn holdings(&self, account: &AccountId) -> Result<Vec<Amount>, LedgerError> {
+    async fn holdings_of(&self, account: &AccountId) -> Result<Vec<Amount>, LedgerError> {
         let mut out = Vec::new();
         for asset in self.list_assets().await? {
             let amount = self.balance_of(account, &asset.id).await?;
@@ -388,8 +404,16 @@ impl Ledger {
     ///
     /// This scans every account row and filters in memory, so it pays for the
     /// subaccounts that were created and later closed (ADR-0012).
-    #[instrument(skip(self), name = "ledger.list_subaccounts")]
     pub async fn list_subaccounts(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<Vec<AccountId>, LedgerError> {
+        self.list_subaccounts_of(&account.try_into().map_err(Into::into)?)
+            .await
+    }
+
+    #[instrument(skip(self), name = "ledger.list_subaccounts")]
+    async fn list_subaccounts_of(
         &self,
         account: &AccountId,
     ) -> Result<Vec<AccountId>, LedgerError> {

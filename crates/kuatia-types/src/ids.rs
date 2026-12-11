@@ -165,6 +165,27 @@ impl From<AccountSnapshotId> for AccountId {
     }
 }
 
+/// An account names itself, so anything that takes an account accepts a base id
+/// or an `(id, sub)` pair as readily as the id type. The `&AccountId` impl is
+/// what lets a caller that already holds one write the call unchanged.
+impl From<&AccountId> for AccountId {
+    fn from(id: &AccountId) -> Self {
+        *id
+    }
+}
+
+impl From<i64> for AccountId {
+    fn from(id: i64) -> Self {
+        Self::new(id)
+    }
+}
+
+impl From<(i64, i64)> for AccountId {
+    fn from((id, sub): (i64, i64)) -> Self {
+        Self::with_sub(id, sub)
+    }
+}
+
 impl AssetId {
     /// Create an `AssetId` from a `u32`.
     pub const fn new(id: u32) -> Self {

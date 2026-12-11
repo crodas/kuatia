@@ -540,7 +540,7 @@ impl Ledger {
     /// Close a holding account once no unspent posting is left on it. A no-op
     /// if the account is already closed, or if it still holds funds.
     async fn close_if_drained(&self, hold: &AccountId) -> Result<(), LedgerError> {
-        if self.has_live_postings(hold).await? {
+        if self.has_live_postings_of(hold).await? {
             return Ok(());
         }
         if !self.get_account(hold).await?.is_closed() {

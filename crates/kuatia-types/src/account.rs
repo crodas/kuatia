@@ -119,15 +119,15 @@ impl Account {
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] to forbid that, or use
     /// [`Account::debit_must_not_exceed_credit`]. Set the other fields
     /// explicitly when you need them.
-    pub fn new(id: AccountId) -> Self {
+    pub fn new(id: impl Into<AccountId>) -> Self {
         Self::new_ref(id)
     }
 
     /// The same as [`Account::new`], named for the subaccount-reference case.
     /// The signature is identical.
-    pub fn new_ref(id: AccountId) -> Self {
+    pub fn new_ref(id: impl Into<AccountId>) -> Self {
         Self {
-            id,
+            id: id.into(),
             version: 1,
             flags: AccountFlags::empty(),
             book: DEFAULT_BOOK,
@@ -139,7 +139,7 @@ impl Account {
     /// balance must not go negative, and it must not hold a negative posting.
     /// Equivalent to `Account::new(id)` with
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] set.
-    pub fn debit_must_not_exceed_credit(id: AccountId) -> Self {
+    pub fn debit_must_not_exceed_credit(id: impl Into<AccountId>) -> Self {
         let mut account = Self::new(id);
         account.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
         account
@@ -161,6 +161,20 @@ impl Account {
     /// Returns `true` if the account has the `CLOSED` flag set.
     pub fn is_closed(&self) -> bool {
         self.flags.contains(AccountFlags::CLOSED)
+    }
+}
+
+/// A record carries its own identity, so a caller that holds the row passes it
+/// where an account is named and reaches for no field.
+impl From<Account> for AccountId {
+    fn from(account: Account) -> Self {
+        account.id
+    }
+}
+
+impl From<&Account> for AccountId {
+    fn from(account: &Account) -> Self {
+        account.id
     }
 }
 

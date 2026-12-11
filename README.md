@@ -80,9 +80,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let usd = ledger.asset("USD", "$", 2).await?;
 
-    let alice = AccountId::new(1);
-    let bob = AccountId::new(2);
-    let external = AccountId::new(99);
+    let alice = 1;
+    let bob = 2;
+    let external = 99;
 
     ledger
         .create_account(Account::debit_must_not_exceed_credit(alice))
@@ -108,8 +108,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
-    println!("alice: {}", ledger.balance(&alice, &usd).await?);
-    println!("bob:   {}", ledger.balance(&bob, &usd).await?);
+    println!("alice: {}", ledger.balance(alice, &usd).await?);
+    println!("bob:   {}", ledger.balance(bob, &usd).await?);
 
     Ok(())
 }

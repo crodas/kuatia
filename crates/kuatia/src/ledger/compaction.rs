@@ -33,10 +33,11 @@ impl Ledger {
     /// folds what is left.
     pub async fn compact(
         &self,
-        account: &AccountId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
         asset: impl Into<AssetId>,
     ) -> Result<Option<Receipt>, LedgerError> {
-        self.compact_of(account, &asset.into()).await
+        self.compact_of(&account.try_into().map_err(Into::into)?, &asset.into())
+            .await
     }
 
     #[instrument(skip(self), name = "ledger.compact")]

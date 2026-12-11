@@ -13,10 +13,10 @@ use kuatia::prelude::*;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = Ledger::connect("sqlite::memory:").await?;
 
-    let treasury = AccountId::new(1);
-    let wallet = AccountId::new(2);
-    let merchant = AccountId::new(3);
-    let external = AccountId::new(99);
+    let treasury = 1;
+    let wallet = 2;
+    let merchant = 3;
+    let external = 99;
 
     let usd = ledger.asset("USD", "$", 2).await?;
 
@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "  commit succeeded, balance {}",
-        ledger.balance(&treasury, &usd).await?
+        ledger.balance(treasury, &usd).await?
     );
     println!("  the 30.00 posting was consumed and a 40.00 shortfall posting created:");
     print_postings(&ledger, treasury, &usd).await?;
@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "  balance unchanged at {}",
-        ledger.balance(&wallet, &usd).await?
+        ledger.balance(wallet, &usd).await?
     );
 
     Ok(())
@@ -93,10 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// created negative are visible side by side rather than inferred from balances.
 async fn print_postings(
     ledger: &Ledger,
-    account: AccountId,
+    account: impl Into<AccountId>,
     asset: &std::sync::Arc<Asset>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for (posting, state) in ledger.postings_with_state(&account).await? {
+    for (posting, state) in ledger.postings_with_state(account).await? {
         if posting.amount.asset_id() == asset.id {
             println!("    {:>12}  {:?}", posting.amount.to_string(), state);
         }

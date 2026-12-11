@@ -50,8 +50,12 @@ pub struct Posting {
 
 impl Posting {
     /// Construct a posting record.
-    pub fn new(id: PostingId, owner: AccountId, amount: Amount) -> Self {
-        Self { id, owner, amount }
+    pub fn new(id: PostingId, owner: impl Into<AccountId>, amount: Amount) -> Self {
+        Self {
+            id,
+            owner: owner.into(),
+            amount,
+        }
     }
 
     /// The asset this posting denominates, which is what storage and the

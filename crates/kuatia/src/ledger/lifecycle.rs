@@ -37,8 +37,15 @@ impl Ledger {
     }
 
     /// Freeze an account, so every transfer on it fails.
+    pub async fn freeze(
+        &self,
+        id: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<(), LedgerError> {
+        self.freeze_of(&id.try_into().map_err(Into::into)?).await
+    }
+
     #[instrument(skip(self), name = "ledger.freeze")]
-    pub async fn freeze(&self, id: &AccountId) -> Result<(), LedgerError> {
+    async fn freeze_of(&self, id: &AccountId) -> Result<(), LedgerError> {
         self.transition(
             id,
             |flags| *flags |= AccountFlags::FROZEN,
@@ -51,8 +58,15 @@ impl Ledger {
     }
 
     /// Unfreeze a previously frozen account.
+    pub async fn unfreeze(
+        &self,
+        id: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<(), LedgerError> {
+        self.unfreeze_of(&id.try_into().map_err(Into::into)?).await
+    }
+
     #[instrument(skip(self), name = "ledger.unfreeze")]
-    pub async fn unfreeze(&self, id: &AccountId) -> Result<(), LedgerError> {
+    async fn unfreeze_of(&self, id: &AccountId) -> Result<(), LedgerError> {
         self.transition(
             id,
             |flags| flags.remove(AccountFlags::FROZEN),
@@ -65,13 +79,20 @@ impl Ledger {
     }
 
     /// Close an account. Must have no live postings.
+    pub async fn close(
+        &self,
+        id: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<(), LedgerError> {
+        self.close_of(&id.try_into().map_err(Into::into)?).await
+    }
+
     #[instrument(skip(self), name = "ledger.close")]
-    pub async fn close(&self, id: &AccountId) -> Result<(), LedgerError> {
+    async fn close_of(&self, id: &AccountId) -> Result<(), LedgerError> {
         // Emptiness is close's own guard, checked before the transition so a
         // non-empty account records nothing. A closed account holds no live
         // postings, so this order still surfaces `AccountAlreadyClosed` (from
         // `transition`) for a re-close.
-        if self.has_live_postings(id).await? {
+        if self.has_live_postings_of(id).await? {
             return Err(LedgerError::AccountNotEmpty(*id));
         }
         self.transition(
@@ -91,8 +112,19 @@ impl Ledger {
     /// Whether `account` (exact base id and subaccount) holds any unspent
     /// posting. This is the emptiness test [`close`](Self::close) gates on, and
     /// the inflight layer uses it to decide when a drained hold can be closed.
+    pub async fn has_live_postings(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+    ) -> Result<bool, LedgerError> {
+        self.has_live_postings_of(&account.try_into().map_err(Into::into)?)
+            .await
+    }
+
     #[instrument(skip(self), name = "ledger.has_live_postings")]
-    pub async fn has_live_postings(&self, account: &AccountId) -> Result<bool, LedgerError> {
+    pub(crate) async fn has_live_postings_of(
+        &self,
+        account: &AccountId,
+    ) -> Result<bool, LedgerError> {
         Ok(!self
             .store
             .get_postings_by_account(account.id, Some(account.sub), None, PostingFilter::Live)

@@ -48,6 +48,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A public function that names an account no longer takes an `AccountId`. It
+  takes whatever names one: the id, a reference to it, an `Account` row, a base
+  `id` as a plain `i64`, an `(id, sub)` pair, or the account code as a string.
+  `AccountId` stays exported, and `AccountId::new` and `AccountId::with_sub`
+  stay, because a `const` needs them. A `Ledger` method and a `TransferBuilder`
+  verb accept a code because each one already reports a failure; `Account::new`,
+  `Posting::new` and `BookBuilder::allow_account` stay infallible and take the
+  forms that need no parse. The `Store` traits keep a concrete `&AccountId`,
+  because `Ledger` holds `Arc<dyn Store>`.
+- `TransferBuilder::build` returns `Result<Transfer, TransferError>`. A verb now
+  converts an account as well as an amount, and either argument can fail, so the
+  deferred error carries both as `TransferError::Amount` and
+  `TransferError::AccountCode`.
+- `LedgerError` has an `AccountCode` variant, for an account code that does not
+  parse.
 - A deposit no longer sums the boundary account's live set. The loader read an
   aggregate for every owner of a created posting, and validation then skipped
   the floor check for an account that permits overdraft, so the largest live set

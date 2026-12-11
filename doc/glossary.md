@@ -51,7 +51,9 @@ independent balances live under one owner, and a caller can address, drain and
 close each one on its own.
 
 An aggregate read takes a base `id` plus an optional subaccount filter. An exact
-entity operation takes the full `AccountId`. Subaccounts let one account hold
+entity operation names one account, and takes it in whatever form the caller
+holds: the id, an `Account` row, a base `i64`, an `(id, sub)` pair, or the
+account code. Subaccounts let one account hold
 many concurrent inflights, because a hold is a subaccount of its destination.
 
 `AccountId` also has an IBAN-style string view through `Display` and `FromStr`.

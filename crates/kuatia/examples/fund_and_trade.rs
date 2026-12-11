@@ -11,9 +11,9 @@ use kuatia::prelude::*;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = Ledger::connect("sqlite::memory:").await?;
 
-    let alice = AccountId::new(1);
-    let bob = AccountId::new(2);
-    let external = AccountId::new(99);
+    let alice = 1;
+    let bob = 2;
+    let external = 99;
 
     let usd = ledger.asset("USD", "$", 2).await?;
     let eur = ledger.asset("EUR", "\u{20ac}", 2).await?;
@@ -66,20 +66,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn print_balances(
     ledger: &Ledger,
-    alice: AccountId,
-    bob: AccountId,
+    alice: impl Into<AccountId>,
+    bob: impl Into<AccountId>,
     usd: &Asset,
     eur: &Asset,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let alice = alice.into();
+    let bob = bob.into();
     println!(
         "  alice: {}, {}",
-        ledger.balance(&alice, usd).await?,
-        ledger.balance(&alice, eur).await?,
+        ledger.balance(alice, usd).await?,
+        ledger.balance(alice, eur).await?,
     );
     println!(
         "  bob:   {}, {}",
-        ledger.balance(&bob, usd).await?,
-        ledger.balance(&bob, eur).await?,
+        ledger.balance(bob, usd).await?,
+        ledger.balance(bob, eur).await?,
     );
     Ok(())
 }

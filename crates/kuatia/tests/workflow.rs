@@ -23,14 +23,6 @@ fn usd() -> AssetId {
     AssetId::new(1)
 }
 
-fn account(id: i64) -> AccountId {
-    AccountId::new(id)
-}
-
-fn external() -> AccountId {
-    AccountId::new(99)
-}
-
 fn make_account(id: i64, flags: AccountFlags) -> Account {
     Account {
         id: AccountId::new(id),
@@ -65,14 +57,14 @@ async fn setup_ledger() -> Arc<Ledger> {
     ledger
 }
 
-fn deposit(to: AccountId, amount: i64) -> Transfer {
+fn deposit(to: impl Into<AccountId>, amount: i64) -> Transfer {
     TransferBuilder::new()
-        .deposit(to, money(usd(), amount), external())
+        .deposit(to, money(usd(), amount), 99)
         .build()
         .unwrap()
 }
 
-fn pay(from: AccountId, to: AccountId, amount: i64) -> Transfer {
+fn pay(from: impl Into<AccountId>, to: impl Into<AccountId>, amount: i64) -> Transfer {
     TransferBuilder::new()
         .pay(from, to, money(usd(), amount))
         .build()
@@ -84,36 +76,15 @@ fn pay(from: AccountId, to: AccountId, amount: i64) -> Transfer {
 async fn workflow_happy_path() {
     let ledger = setup_ledger().await;
 
-    let receipts = run_transfers(
-        &ledger,
-        &[deposit(account(1), 100), pay(account(1), account(2), 60)],
-    )
-    .await
-    .unwrap();
+    let receipts = run_transfers(&ledger, &[deposit(1, 100), pay(1, 2, 60)])
+        .await
+        .unwrap();
     assert_eq!(receipts.len(), 2);
 
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 40);
+    assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 60);
     assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        40
-    );
-    assert_eq!(
-        ledger
-            .balance(&account(2), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        60
-    );
-    assert_eq!(
-        ledger
-            .balance(&external(), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
+        ledger.balance(99, &usd()).await.unwrap().minor_units(),
         -100
     );
 }
@@ -125,34 +96,17 @@ async fn workflow_happy_path() {
 async fn workflow_compensation_on_failure() {
     let ledger = setup_ledger().await;
 
-    let err = run_transfers(
-        &ledger,
-        &[deposit(account(1), 50), pay(account(1), account(2), 100)],
-    )
-    .await
-    .unwrap_err();
+    let err = run_transfers(&ledger, &[deposit(1, 50), pay(1, 2, 100)])
+        .await
+        .unwrap_err();
 
     assert!(
         matches!(err, LedgerError::Selection(InsufficientFunds { .. })),
         "expected typed InsufficientFunds, got {err:?}"
     );
     // The deposit was compensated (reversed); the net effect is zero.
-    assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        0
-    );
-    assert_eq!(
-        ledger
-            .balance(&external(), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        0
-    );
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
+    assert_eq!(ledger.balance(99, &usd()).await.unwrap().minor_units(), 0);
 }
 
 /// A three-movement workflow commits all legs and settles the chain.
@@ -160,40 +114,12 @@ async fn workflow_compensation_on_failure() {
 async fn workflow_three_steps_happy() {
     let ledger = setup_ledger().await;
 
-    let receipts = run_transfers(
-        &ledger,
-        &[
-            deposit(account(1), 100),
-            pay(account(1), account(2), 60),
-            pay(account(2), account(3), 30),
-        ],
-    )
-    .await
-    .unwrap();
+    let receipts = run_transfers(&ledger, &[deposit(1, 100), pay(1, 2, 60), pay(2, 3, 30)])
+        .await
+        .unwrap();
     assert_eq!(receipts.len(), 3);
 
-    assert_eq!(
-        ledger
-            .balance(&account(1), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        40
-    );
-    assert_eq!(
-        ledger
-            .balance(&account(2), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        30
-    );
-    assert_eq!(
-        ledger
-            .balance(&account(3), &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        30
-    );
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 40);
+    assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 30);
+    assert_eq!(ledger.balance(3, &usd()).await.unwrap().minor_units(), 30);
 }

@@ -40,5 +40,5 @@ pub use book::{Book, BookBuilder, BookPolicy};
 pub use envelope::{COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata};
 pub use ids::{AccountId, AccountSnapshotId, AssetId, BookId, DEFAULT_BOOK, PostingId, TransferId};
 pub use posting::{NewPosting, Posting, PostingFilter, PostingState};
-pub use transfer::{Movement, REFERENCE_KEY, Receipt, Transfer, TransferBuilder};
+pub use transfer::{Movement, REFERENCE_KEY, Receipt, Transfer, TransferBuilder, TransferError};
 pub use value_date::{InvalidDate, ValueDate};

@@ -27,9 +27,9 @@ fn escrow_for(agreement: i64) -> AccountId {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = Ledger::connect("sqlite::memory:").await?;
 
-    let buyer = AccountId::new(1);
-    let seller = AccountId::new(2);
-    let bank = AccountId::new(99);
+    let buyer = 1;
+    let seller = 2;
+    let bank = 99;
 
     let usd = ledger.asset("USD", "$", 2).await?;
 
@@ -81,8 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let watched = [
-        ("buyer", buyer),
-        ("seller", seller),
+        ("buyer", buyer.into()),
+        ("seller", seller.into()),
         ("escrow(7001)", escrow_for(sale)),
         ("escrow(7002)", escrow_for(cancelled)),
     ];
@@ -91,12 +91,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Nothing recorded that these are pending. Reading the escrow balance is
     // what tells you, and it is the same read that tells you how much.
     for agreement in [sale, cancelled] {
-        let held = ledger.balance(&escrow_for(agreement), &usd.id).await?;
+        let held = ledger.balance(escrow_for(agreement), &usd.id).await?;
         println!("agreement {agreement}: {held} in escrow");
     }
 
     // The sale closes: release to the seller.
-    let held = ledger.balance(&escrow_for(sale), &usd.id).await?;
+    let held = ledger.balance(escrow_for(sale), &usd.id).await?;
     ledger
         .commit(
             TransferBuilder::new()
@@ -108,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The other falls through: refund the buyer, from the same account, by the
     // same kind of transfer. Only the destination differs.
-    let held = ledger.balance(&escrow_for(cancelled), &usd.id).await?;
+    let held = ledger.balance(escrow_for(cancelled), &usd.id).await?;
     ledger
         .commit(
             TransferBuilder::new()
@@ -123,13 +123,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A drained escrow account holds no live postings, so it can be closed and
     // the agreement is provably finished rather than marked finished.
     for agreement in [sale, cancelled] {
-        ledger.close(&escrow_for(agreement)).await?;
+        ledger.close(escrow_for(agreement)).await?;
         println!(
             "agreement {agreement}: escrow closed = {}",
-            ledger
-                .get_account(&escrow_for(agreement))
-                .await?
-                .is_closed()
+            ledger.get_account(escrow_for(agreement)).await?.is_closed()
         );
     }
 

@@ -30,15 +30,15 @@ impl<'a> Projection<'a> {
     /// adds nothing, because that watermark is already covered.
     pub async fn append_cache_point(
         &self,
-        account: &AccountId,
-        asset: &AssetId,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+        asset: impl Into<AssetId>,
     ) -> Result<(), LedgerError> {
         append_cache_point(
             self.ledger.store(),
             self.ledger.projection.grace_ms,
             0,
             0,
-            account,
+            &account.try_into().map_err(Into::into)?,
             self.ledger.asset_by_id(asset).await?,
         )
         .await
