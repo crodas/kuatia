@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(customer, ("100.00", &usd), external)
+                .transfer(external, customer, ("100.00", &usd))
                 .build()?,
         )
         .await?;
@@ -53,8 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The funds leave the customer and park in one holding account per
     // destination. Nothing has reached the merchant or fee account yet.
     let order = TransferBuilder::new()
-        .pay(customer, merchant, ("90.00", &usd))
-        .pay(customer, fee, ("10.00", &usd))
+        .transfer(customer, merchant, ("90.00", &usd))
+        .transfer(customer, fee, ("10.00", &usd))
         .build()?;
     let auth = ledger.authorize(order).await?;
     println!("\nauthorized (funds now held):");
@@ -86,8 +86,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .confirm(
             &auth.inflight,
             TransferBuilder::new()
-                .pay(customer, merchant, ("20.00", &usd))
-                .pay(customer, fee, ("10.00", &usd))
+                .transfer(customer, merchant, ("20.00", &usd))
+                .transfer(customer, fee, ("10.00", &usd))
                 .build()?,
         )
         .await?;
@@ -109,14 +109,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A one-leg confirm set, built with the same `.pay()` shape as a transfer:
+/// A one-leg confirm set, built with the same `.transfer()` shape as a transfer:
 /// `from` is the leg's funder, `to` its destination.
 fn confirm_one(
     from: impl Into<AccountId>,
     to: impl Into<AccountId>,
     amount: (&str, &Arc<Asset>),
 ) -> Result<Transfer, TransferError> {
-    TransferBuilder::new().pay(from, to, amount).build()
+    TransferBuilder::new().transfer(from, to, amount).build()
 }
 
 async fn print_balances(

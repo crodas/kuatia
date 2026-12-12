@@ -21,8 +21,19 @@ use crate::error::LedgerError;
 
 impl Ledger {
     /// Create a new account and emit an AccountCreated event.
+    ///
+    /// # Errors
+    ///
+    /// Both balance constraints at once leave an account that can take part in
+    /// no transfer at all, so it is refused rather than created. The floor
+    /// forbids a negative posting as well as a negative balance, and the
+    /// ceiling forbids a positive balance, so such an account can hold no
+    /// posting of either sign.
     pub async fn create_account(&self, account: Account) -> Result<(), LedgerError> {
         let id = account.id;
+        if account.forbids_overdraft() && account.forbids_surplus() {
+            return Err(LedgerError::ConflictingBalanceConstraints(id));
+        }
         if self.store.create_account(account).await? == 0 {
             return Err(LedgerError::AccountAlreadyExists(id));
         }

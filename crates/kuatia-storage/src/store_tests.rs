@@ -1299,6 +1299,43 @@ pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
     assert_eq!(state_of(store, create.id).await, PostingState::Missing);
 }
 
+/// The balance ceiling is strict inside the commit, and it is the mirror of the
+/// floor above. A projected positive balance on an account that forbids a
+/// surplus is rejected, and nothing is applied.
+pub async fn commit_atomic_rejects_surplus(store: &(impl Store + 'static)) {
+    store
+        .create_account(make_account(1, AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT))
+        .await
+        .unwrap();
+    let tid = TransferId([0x1E; 32]);
+    let create = make_posting(tid.0, 0, 1, 1, 30);
+    let outcome = store
+        .commit_envelope(CommitRequest {
+            transfer_id: tid,
+            consume: &[],
+            create: std::slice::from_ref(&create),
+            record: TransferRecord {
+                envelope: EnvelopeBuilder::new().build(),
+                receipt: Receipt { transfer_id: tid },
+                created_at: 1000,
+            },
+            involved: &[AccountId::new(1)],
+            event: committed_event(tid),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
+            account,
+            projected,
+            ..
+        }) if account == AccountId::new(1) && projected == Cent::from(30)
+    ));
+    assert!(store.get_transfer(&tid).await.unwrap().is_none());
+    assert_eq!(state_of(store, create.id).await, PostingState::Missing);
+}
+
 /// An atomic transition appends the version and its event.
 pub async fn commit_transition_applies(store: &(impl Store + 'static)) {
     store
@@ -1794,6 +1831,7 @@ macro_rules! store_tests {
             commit_atomic_rejects_frozen,
             commit_atomic_rejects_closed,
             commit_atomic_rejects_overdraft,
+        commit_atomic_rejects_surplus,
             commit_transition_applies,
             commit_transition_idempotent_replay,
             commit_transition_replay_keeps_stored_version,

@@ -260,7 +260,7 @@ pub struct BalanceProjection {
 
 /// Append-only balance cache points (ADR-0019). A disposable, rebuildable read
 /// accelerator. The append-only postings stay the source of truth, and the
-/// validate-time overdraft check never reads this. A cache point is only ever
+/// validate-time balance check never reads this. A cache point is only ever
 /// appended and never updated. A read takes the one closest to the target time,
 /// at or before it, so concurrent appends need no lock.
 #[async_trait]
@@ -299,12 +299,13 @@ pub trait BalanceProjectionStore: Send + Sync {
 /// The pure core validates the transfer first, and this request carries the
 /// validated effects. The store applies them atomically. It also re-enforces
 /// the three *stateful* guards inside the transaction: double-spend,
-/// freeze/close and the overdraft floor. So a concurrent commit or freeze
-/// cannot slip between the check and the write.
+/// freeze/close, and the balance floor and ceiling. So a concurrent commit or
+/// freeze cannot slip between the check and the write.
 pub struct CommitRequest<'a> {
     /// Content-addressed id of the transfer to commit.
     pub transfer_id: TransferId,
-    /// Postings to spend (delete from the live set). Empty for a deposit.
+    /// Postings to spend (delete from the live set). Empty when every debit
+    /// account permits overdraft and so mints its own offset posting.
     pub consume: &'a [PostingId],
     /// New postings to insert and activate.
     pub create: &'a [Posting],
@@ -352,6 +353,16 @@ pub enum CommitRejection {
         /// The negative balance that would result.
         projected: Cent,
     },
+    /// The projected balance of an account that forbids a surplus would go
+    /// positive.
+    SurplusExceeded {
+        /// The account that would hold a surplus.
+        account: AccountId,
+        /// The asset involved.
+        asset: AssetId,
+        /// The positive balance that would result.
+        projected: Cent,
+    },
 }
 
 /// Outcome of an atomic [`CommitStore::commit_transition`].
@@ -391,7 +402,8 @@ pub trait CommitStore: Send + Sync {
     /// Commit a validated transfer atomically. It spends `consume`, inserts and
     /// activates `create`, stores the transfer indexed under `involved`, and
     /// appends `event`. All of that is one transaction, which re-checks
-    /// double-spend, freeze/close and the overdraft floor inside itself.
+    /// double-spend, freeze/close, and the balance floor and ceiling inside
+    /// itself.
     async fn commit_envelope(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError>;
 
     /// Apply one account-version transition atomically. It appends `next` (a

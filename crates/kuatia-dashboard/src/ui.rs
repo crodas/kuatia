@@ -487,10 +487,17 @@ fn account_view(dto: &AccountDto) -> AccountView {
             .unwrap_or_else(|| display_id.clone()),
         display_id,
         version: dto.version,
-        policy_kind: if dto.debit_must_not_exceed_credit {
-            "DebitMustNotExceedCredit"
-        } else {
-            "Overdraft"
+        // Both flags at once are refused at creation, so no stored account
+        // reaches the first arm. It names what a reader would otherwise see as
+        // an ordinary floored account.
+        policy_kind: match (
+            dto.debit_must_not_exceed_credit,
+            dto.credit_must_not_exceed_debit,
+        ) {
+            (true, true) => "ConflictingBounds",
+            (true, false) => "DebitMustNotExceedCredit",
+            (false, true) => "CreditMustNotExceedDebit",
+            (false, false) => "Unbounded",
         },
         frozen: dto.frozen,
         closed: dto.closed,

@@ -1,4 +1,9 @@
-//! Fund an account, then withdraw value out of the ledger.
+//! Fund an account from the boundary, then move value back out of the ledger.
+//!
+//! Both calls are the same verb. The boundary account permits overdraft, so it
+//! mints the negative counterpart of the funding, and it holds the mirror of
+//! whatever value sits inside the ledger. The amounts are in the written form,
+//! parsed at the two decimals of the asset itself.
 //!
 //! Run with:
 //! ```sh
@@ -21,13 +26,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     ledger.create_account(Account::new(external)).await?;
 
-    // Written form, parsed at the asset's own two decimals.
     ledger
-        .commit(
-            TransferBuilder::new()
-                .deposit(alice, ("100.00", &usd), external)
-                .build()?,
-        )
+        .transfer(external, alice, ("100.00", &usd), "deposit-1")
         .await?;
     println!(
         "after deposit:  alice = {}",
@@ -35,19 +35,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     ledger
-        .commit(
-            TransferBuilder::new()
-                .withdraw(alice, ("30.00", &usd), external)
-                .build()?,
-        )
+        .transfer(alice, external, ("30.00", &usd), "withdrawal-1")
         .await?;
     println!(
         "after withdraw: alice = {}",
         ledger.balance(alice, &usd).await?
     );
 
-    // The external account carries the offset (negative) side: the mirror of the
-    // value that currently sits inside the ledger.
     println!(
         "external boundary: {}",
         ledger.balance(external, &usd).await?

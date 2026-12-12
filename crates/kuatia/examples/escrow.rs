@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(buyer, ("500.00", &usd), bank)
+                .transfer(bank, buyer, ("500.00", &usd))
                 .reference("funding-buyer")
                 .build()?,
         )
@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(buyer, escrow_for(sale), ("120.00", &usd))
+                .transfer(buyer, escrow_for(sale), ("120.00", &usd))
                 .reference("escrow-in-7001")
                 .build()?,
         )
@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(buyer, escrow_for(cancelled), ("80.00", &usd))
+                .transfer(buyer, escrow_for(cancelled), ("80.00", &usd))
                 .reference("escrow-in-7002")
                 .build()?,
         )
@@ -100,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(escrow_for(sale), seller, held)
+                .transfer(escrow_for(sale), seller, held)
                 .reference("escrow-release-7001")
                 .build()?,
         )
@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .pay(escrow_for(cancelled), buyer, held)
+                .transfer(escrow_for(cancelled), buyer, held)
                 .reference("escrow-refund-7002")
                 .build()?,
         )

@@ -6,7 +6,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use kuatia::ledger::Ledger;
-use kuatia_core::{Account, AccountId, Asset, TransferBuilder};
+use kuatia_core::{Account, AccountId, TransferBuilder};
 
 /// Well-known account ids used by the demo.
 pub const TREASURY: AccountId = AccountId::new(1);
@@ -76,65 +76,52 @@ pub async fn populate(ledger: &Arc<Ledger>) -> Result<(), Box<dyn Error>> {
 
     // Fund accounts from the external boundary. Each string is parsed at its
     // asset's own scale, so the 8-decimal BTC amount needs no special case.
-    // Each carries a distinct reference, which is what a deposit needs to be
-    // its own transfer: one consumes nothing, so two of the same amount to the
-    // same account would otherwise be byte-identical and the second a replay.
-    deposit(ledger, ALICE, ("1000.00", &usd), "funding:alice-usd").await?;
-    deposit(ledger, BOB, ("500.00", &eur), "funding:bob-eur").await?;
-    deposit(ledger, ALICE, ("0.50000000", &btc), "funding:alice-btc").await?;
-    deposit(ledger, CAROL, ("200.00", &usd), "funding:carol-usd").await?;
+    // Each carries a distinct reference, which is what funding needs to be its
+    // own transfer: the boundary account consumes nothing, so two of the same
+    // amount to the same account would otherwise be byte-identical and the
+    // second a replay.
+    for (to, amount, reference) in [
+        (ALICE, ("1000.00", &usd), "funding:alice-usd"),
+        (BOB, ("500.00", &eur), "funding:bob-eur"),
+        (ALICE, ("0.50000000", &btc), "funding:alice-btc"),
+        (CAROL, ("200.00", &usd), "funding:carol-usd"),
+    ] {
+        ledger.transfer(EXTERNAL, to, amount, reference).await?;
+    }
 
-    // Ordinary payments between held balances.
-    pay(
-        ledger,
-        ALICE,
-        BOB,
-        ("150.00", &usd),
-        "payment:alice-bob-usd",
-    )
-    .await?;
-    pay(
-        ledger,
-        BOB,
-        MERCHANT,
-        ("80.00", &eur),
-        "payment:bob-merchant-eur",
-    )
-    .await?;
-    pay(
-        ledger,
-        ALICE,
-        MERCHANT,
-        ("0.10000000", &btc),
-        "payment:alice-merchant-btc",
-    )
-    .await?;
-
-    // Carol spends past her balance, into overdraft.
-    pay(
-        ledger,
-        CAROL,
-        MERCHANT,
-        ("250.00", &usd),
-        "payment:carol-merchant-usd",
-    )
-    .await?;
-
-    // Alice earmarks part of her balance into her savings subaccount. The two
-    // balances stay segregated under the same base id.
-    pay(
-        ledger,
-        ALICE,
-        ALICE_SAVINGS,
-        ("300.00", &usd),
-        "earmark:alice-savings",
-    )
-    .await?;
+    // Ordinary payments between held balances, then Carol spending past her
+    // balance into overdraft, then Alice earmarking part of her balance into
+    // her savings subaccount. The two subaccount balances stay segregated under
+    // the same base id.
+    for (from, to, amount, reference) in [
+        (ALICE, BOB, ("150.00", &usd), "payment:alice-bob-usd"),
+        (BOB, MERCHANT, ("80.00", &eur), "payment:bob-merchant-eur"),
+        (
+            ALICE,
+            MERCHANT,
+            ("0.10000000", &btc),
+            "payment:alice-merchant-btc",
+        ),
+        (
+            CAROL,
+            MERCHANT,
+            ("250.00", &usd),
+            "payment:carol-merchant-usd",
+        ),
+        (
+            ALICE,
+            ALICE_SAVINGS,
+            ("300.00", &usd),
+            "earmark:alice-savings",
+        ),
+    ] {
+        ledger.transfer(from, to, amount, reference).await?;
+    }
 
     // Atomic multi-asset trade: Alice buys EUR from Bob with USD.
     let trade = TransferBuilder::new()
-        .pay(ALICE, BOB, ("100.00", &usd))
-        .pay(BOB, ALICE, ("90.00", &eur))
+        .transfer(ALICE, BOB, ("100.00", &usd))
+        .transfer(BOB, ALICE, ("90.00", &eur))
         .reference("trade:alice-bob-usd-eur")
         .build()?;
     ledger.commit(trade).await?;
@@ -153,34 +140,5 @@ async fn create(
         Account::new(id)
     };
     ledger.create_account(account).await?;
-    Ok(())
-}
-
-async fn deposit(
-    ledger: &Arc<Ledger>,
-    to: AccountId,
-    amount: (&str, &Arc<Asset>),
-    reference: &str,
-) -> Result<(), Box<dyn Error>> {
-    let transfer = TransferBuilder::new()
-        .deposit(to, amount, EXTERNAL)
-        .reference(reference)
-        .build()?;
-    ledger.commit(transfer).await?;
-    Ok(())
-}
-
-async fn pay(
-    ledger: &Arc<Ledger>,
-    from: AccountId,
-    to: AccountId,
-    amount: (&str, &Arc<Asset>),
-    reference: &str,
-) -> Result<(), Box<dyn Error>> {
-    let transfer = TransferBuilder::new()
-        .pay(from, to, amount)
-        .reference(reference)
-        .build()?;
-    ledger.commit(transfer).await?;
     Ok(())
 }

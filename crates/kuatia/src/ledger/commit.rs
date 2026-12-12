@@ -19,9 +19,11 @@ use kuatia_core::internals::Cent;
 use kuatia_core::{
     Account, AccountId, AccountSnapshotId, AssetId, Book, DEFAULT_BOOK, Envelope, EnvelopeBuilder,
     NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt, ResolveInput,
-    Transfer, TransferId, ValidationError, account_snapshot_id, draft_movements, envelope_id,
-    floor_balance_keys, required_state, resolve_envelope, validate_and_plan,
+    Transfer, TransferBuilder, TransferError, TransferId, ValidationError, account_snapshot_id,
+    constrained_balance_keys, draft_movements, envelope_id, required_state, resolve_envelope,
+    validate_and_plan,
 };
+use kuatia_types::Amount;
 
 use kuatia_storage::error::StoreError;
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
@@ -66,7 +68,7 @@ impl Ledger {
         let accounts: HashMap<AccountId, _> = account_list.into_iter().map(|a| (a.id, a)).collect();
 
         let mut balances = HashMap::new();
-        for (account_id, asset_id) in floor_balance_keys(&required.balances, &accounts) {
+        for (account_id, asset_id) in constrained_balance_keys(&required.balances, &accounts) {
             // The authoritative live sum, taken from the store rather than
             // through `balance_exact`, so validating a transfer needs no
             // registry lookup: an amount cannot be built without a registered
@@ -101,8 +103,9 @@ impl Ledger {
         // crosses the async-loader / pure-core seam, so guard it in every build,
         // not just debug.
         let required = required_state(envelope, &loaded.consumed_postings);
-        if let Some((account, asset)) = floor_balance_keys(&required.balances, &loaded.accounts)
-            .find(|key| !loaded.balances.contains_key(key))
+        if let Some((account, asset)) =
+            constrained_balance_keys(&required.balances, &loaded.accounts)
+                .find(|key| !loaded.balances.contains_key(key))
         {
             return Err(LedgerError::UnderFetchedState { account, asset });
         }
@@ -121,27 +124,35 @@ impl Ledger {
     // Resolve: Transfer (intent) -> Envelope (concrete postings)
     // -----------------------------------------------------------------------
 
-    /// Convert a [`Transfer`] intent into a concrete [`Envelope`]. It selects
-    /// postings for each movement and computes the change.
+    /// Convert a [`Transfer`] intent into a concrete [`Envelope`].
     ///
     /// The decision is pure ([`kuatia_core::draft_movements`] plus
     /// [`kuatia_core::resolve_envelope`]), and this method loads the state
     /// those functions need and nothing else. Pass 1 aggregates net debits, and
-    /// it names the postings and accounts to load. Pass 2 selects postings,
-    /// computes change, and covers any overdraft shortfall. It reads the own
-    /// flag of each account, which is the flag validation reads.
+    /// it names the accounts to load. Pass 2 mints the offset posting for a
+    /// debit account that permits overdraft, and selects postings for one that
+    /// forbids it.
+    ///
+    /// So only an account that forbids overdraft has its live postings read.
+    /// That matters at the boundary of the ledger, where value enters: such an
+    /// account permits overdraft and holds the largest live set there is, and
+    /// reading it on every deposit would be the dominant cost of a deposit.
     #[instrument(skip(self, transfer), name = "ledger.resolve")]
     pub async fn resolve(&self, transfer: &Transfer) -> Result<Envelope, LedgerError> {
         let draft = draft_movements(transfer)?;
 
-        // Load the active postings for each debit and the debit accounts
-        // themselves. Pass 2 reads the overdraft decision off each account's flag,
-        // so we hand it the accounts rather than a re-derived set. A deposit nets
-        // to zero on the system account, so it produces no debit and loads nothing
-        // here.
         let mut available: HashMap<(AccountId, AssetId), Vec<Posting>> = HashMap::new();
         let mut accounts: HashMap<AccountId, Account> = HashMap::new();
         for debit in &draft.debits {
+            if let Entry::Vacant(e) = accounts.entry(debit.account) {
+                e.insert(self.store.get_account(&debit.account).await?);
+            }
+            if !accounts
+                .get(&debit.account)
+                .is_some_and(Account::forbids_overdraft)
+            {
+                continue;
+            }
             let postings = self
                 .store
                 .get_postings_by_account(
@@ -152,9 +163,6 @@ impl Ledger {
                 )
                 .await?;
             available.insert((debit.account, debit.asset()), postings);
-            if let Entry::Vacant(e) = accounts.entry(debit.account) {
-                e.insert(self.store.get_account(&debit.account).await?);
-            }
         }
 
         let mut envelope = resolve_envelope(ResolveInput {
@@ -175,6 +183,38 @@ impl Ledger {
     // Commit: resolve (read-only) then apply atomically
     // -----------------------------------------------------------------------
 
+    /// Move `amount` out of `debit` and into `credit`, and commit it under
+    /// `reference`.
+    ///
+    /// This is the whole API for the common case. A payment, a deposit and a
+    /// withdrawal are this one call, and what tells them apart is the balance
+    /// constraint of the account on the debit side. Reach for
+    /// [`TransferBuilder`] and [`commit`](Self::commit) for a book, a value
+    /// date, or more than one movement in one atomic entry.
+    ///
+    /// The reference is not optional. A transfer id is the hash of its content,
+    /// and a debit account that permits overdraft consumes nothing, so two
+    /// calls of the same amount between the same pair of accounts would be one
+    /// transfer and the second commit would report a replay. Give each one its
+    /// own reference, and repeat a reference to make a retry idempotent.
+    pub async fn transfer<A>(
+        &self,
+        debit: impl TryInto<AccountId, Error: Into<TransferError>>,
+        credit: impl TryInto<AccountId, Error: Into<TransferError>>,
+        amount: A,
+        reference: impl Into<String>,
+    ) -> Result<Receipt, LedgerError>
+    where
+        A: TryInto<Amount>,
+        A::Error: Into<TransferError>,
+    {
+        let transfer = TransferBuilder::new()
+            .transfer(debit, credit, amount)
+            .reference(reference)
+            .build()?;
+        self.commit(transfer).await
+    }
+
     /// Commit a [`Transfer`] intent. It resolves the transfer into a concrete
     /// envelope, then validates and applies it atomically. Resolution is
     /// read-only, and the apply is one store transaction, so a crash leaves no
@@ -192,8 +232,8 @@ impl Ledger {
     ///
     /// That is one transaction. It spends the consumed postings, creates the
     /// new ones, stores the transfer, and appends the committed event. It also
-    /// re-checks double-spend, freeze/close and the overdraft floor inside
-    /// itself.
+    /// re-checks double-spend, freeze/close, and the balance floor and ceiling
+    /// inside itself.
     ///
     /// This is the single commit path. `commit()` and `reverse()` both funnel
     /// through it, and it is idempotent on the content-addressed transfer id.
@@ -356,6 +396,15 @@ fn map_rejection(reason: CommitRejection) -> LedgerError {
             asset,
             projected,
         }),
+        CommitRejection::SurplusExceeded {
+            account,
+            asset,
+            projected,
+        } => LedgerError::Validation(ValidationError::SurplusExceeded {
+            account,
+            asset,
+            projected,
+        }),
     }
 }
 
@@ -403,10 +452,10 @@ mod tests {
             .await
             .unwrap();
         let deposit = TransferBuilder::new()
-            .deposit(
+            .transfer(
+                AccountId::new(99),
                 AccountId::new(1),
                 money(AssetId::new(1), 100),
-                AccountId::new(99),
             )
             .build()
             .unwrap();
@@ -416,7 +465,7 @@ mod tests {
 
     fn pay_transfer() -> Transfer {
         TransferBuilder::new()
-            .pay(
+            .transfer(
                 AccountId::new(1),
                 AccountId::new(2),
                 money(AssetId::new(1), 40),
@@ -476,10 +525,10 @@ mod tests {
     async fn load_reads_no_balance_for_an_overdraft_permitting_owner() -> Result<(), LedgerError> {
         let ledger = funded_ledger().await;
         let deposit = TransferBuilder::new()
-            .deposit(
+            .transfer(
+                AccountId::new(99),
                 AccountId::new(1),
                 money(AssetId::new(1), 250),
-                AccountId::new(99),
             )
             .build()
             .unwrap();

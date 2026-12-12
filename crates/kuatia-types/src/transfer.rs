@@ -18,23 +18,24 @@ pub struct Receipt {
     pub transfer_id: TransferId,
 }
 
-/// A single movement within a transfer: move value from one account to another.
+/// One line of a transfer: value moves out of one account and into another.
 ///
-/// Every operation (pay, deposit, withdraw) is expressed as one or more
-/// movements.  The resolve step aggregates net debits per account and selects
-/// postings only for accounts with a positive net debit.
+/// The resolve step aggregates the net debit for each (account, asset) pair, and
+/// it selects postings for a pair that owes value and forbids overdraft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Movement {
     /// The account (subaccount) to debit.
     pub from: AccountId,
     /// The account (subaccount) to credit.
     pub to: AccountId,
-    /// What moves. Negative for the offset leg of a deposit, where value enters
-    /// the ledger instead of a move inside it.
+    /// What moves. Always positive: the sign of a posting comes from the side
+    /// it lands on, and not from the intent a caller wrote.
     pub amount: Amount,
 }
 
-/// A transfer intent: one or more movements to execute atomically.
+/// A transfer intent: one or more movements to execute atomically. It is one
+/// journal entry, and a compound entry is one that holds more than one
+/// movement.
 ///
 /// `resolve` turns the movements into the concrete postings of an
 /// [`Envelope`](crate::Envelope) at commit time. A caller states *what* to do,
@@ -57,15 +58,17 @@ pub struct Transfer {
 /// straight into [`Transfer::metadata`] are the same field.
 pub const REFERENCE_KEY: &str = "reference";
 
-/// An argument a builder verb could not convert. One type, because a verb
-/// takes an account and an amount, and either one can arrive in a form that
-/// does not parse.
+/// An argument the builder could not accept. One type, because the verb takes
+/// an account and an amount, and either one can arrive in a form it refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferError {
     /// The amount could not be built, or two assets were combined.
     Amount(AmountError),
     /// The account code did not parse.
     AccountCode(ParseAccountIdError),
+    /// The amount was zero or negative. Caught here because the same value
+    /// reaches commit as a conservation failure, which names the wrong cause.
+    NonPositiveAmount(Amount),
 }
 
 impl fmt::Display for TransferError {
@@ -73,6 +76,7 @@ impl fmt::Display for TransferError {
         match self {
             Self::Amount(e) => write!(f, "{e}"),
             Self::AccountCode(e) => write!(f, "{e}"),
+            Self::NonPositiveAmount(a) => write!(f, "amount must be positive, got {a}"),
         }
     }
 }
@@ -82,6 +86,7 @@ impl Error for TransferError {
         match self {
             Self::Amount(e) => Some(e),
             Self::AccountCode(e) => Some(e),
+            Self::NonPositiveAmount(_) => None,
         }
     }
 }
@@ -108,7 +113,7 @@ impl From<Infallible> for TransferError {
 
 /// The builder that assembles a [`Transfer`].
 ///
-/// Every verb takes what the caller holds. An account arrives as an
+/// The verb takes what the caller holds. An account arrives as an
 /// [`AccountId`], a reference to one, an [`Account`](crate::Account) row, a
 /// base id, an `(id, sub)` pair or an account code. An amount arrives as
 /// anything that converts into an [`Amount`]: `(500, usd)` for minor units,
@@ -130,26 +135,35 @@ impl TransferBuilder {
         Self::default()
     }
 
-    /// Add a movement. The neutral form, for a leg that is not a payment, such
-    /// as each side of an exchange.
-    pub fn movement<A>(
+    /// Add one transfer: move `amount` out of `debit` and into `credit`.
+    ///
+    /// This is the only verb. A payment, a deposit and a withdrawal are the
+    /// same call, and what makes them differ is the balance constraint of the
+    /// account on the debit side. A debit account that permits overdraft mints
+    /// the negative counterpart of the amount, so value enters the ledger at
+    /// that account. One that forbids overdraft must cover the amount from its
+    /// own live postings.
+    ///
+    /// The amount must be positive. The debit side carries the sign, so a
+    /// caller never writes one.
+    pub fn transfer<A>(
         mut self,
-        from: impl TryInto<AccountId, Error: Into<TransferError>>,
-        to: impl TryInto<AccountId, Error: Into<TransferError>>,
+        debit: impl TryInto<AccountId, Error: Into<TransferError>>,
+        credit: impl TryInto<AccountId, Error: Into<TransferError>>,
         amount: A,
     ) -> Self
     where
         A: TryInto<Amount>,
         A::Error: Into<TransferError>,
     {
-        let from = match from.try_into() {
+        let from = match debit.try_into() {
             Ok(from) => from,
             Err(e) => {
                 self.remember(e.into());
                 return self;
             }
         };
-        let to = match to.try_into() {
+        let to = match credit.try_into() {
             Ok(to) => to,
             Err(e) => {
                 self.remember(e.into());
@@ -157,78 +171,13 @@ impl TransferBuilder {
             }
         };
         match amount.try_into() {
-            Ok(amount) => self.transfer.movements.push(Movement { from, to, amount }),
+            Ok(amount) if amount.is_positive() => {
+                self.transfer.movements.push(Movement { from, to, amount })
+            }
+            Ok(amount) => self.remember(TransferError::NonPositiveAmount(amount)),
             Err(e) => self.remember(e.into()),
         }
         self
-    }
-
-    /// Add a payment. Both endpoints carry their own subaccount, so this spans
-    /// subaccounts as readily as main accounts.
-    pub fn pay<A>(
-        self,
-        from: impl TryInto<AccountId, Error: Into<TransferError>>,
-        to: impl TryInto<AccountId, Error: Into<TransferError>>,
-        amount: A,
-    ) -> Self
-    where
-        A: TryInto<Amount>,
-        A::Error: Into<TransferError>,
-    {
-        self.movement(from, to, amount)
-    }
-
-    /// Add a deposit. It creates an offset posting on the external account and
-    /// credits the target account. It pushes two movements whose net debit on
-    /// the external account is zero.
-    pub fn deposit<A>(
-        mut self,
-        to: impl TryInto<AccountId, Error: Into<TransferError>>,
-        amount: A,
-        external: impl TryInto<AccountId, Error: Into<TransferError>>,
-    ) -> Self
-    where
-        A: TryInto<Amount>,
-        A::Error: Into<TransferError>,
-    {
-        let external = match external.try_into() {
-            Ok(external) => external,
-            Err(e) => {
-                self.remember(e.into());
-                return self;
-            }
-        };
-        let amount = match amount.try_into() {
-            Ok(amount) => amount,
-            Err(e) => {
-                self.remember(e.into());
-                return self;
-            }
-        };
-        let offset = match amount.checked_neg() {
-            Ok(offset) => offset,
-            Err(e) => {
-                self.remember(e.into());
-                return self;
-            }
-        };
-        self.movement(external, external, offset)
-            .movement(external, to, amount)
-    }
-
-    /// Add a withdrawal, which moves value from an account to an external
-    /// destination.
-    pub fn withdraw<A>(
-        self,
-        from: impl TryInto<AccountId, Error: Into<TransferError>>,
-        amount: A,
-        external: impl TryInto<AccountId, Error: Into<TransferError>>,
-    ) -> Self
-    where
-        A: TryInto<Amount>,
-        A::Error: Into<TransferError>,
-    {
-        self.movement(from, external, amount)
     }
 
     fn remember(&mut self, error: TransferError) {
@@ -318,16 +267,16 @@ mod tests {
     }
 
     #[test]
-    fn every_form_that_names_an_account_reaches_a_verb() {
+    fn every_form_that_names_an_account_reaches_the_verb() {
         let usd = usd();
         let alice = AccountId::new(1);
         let row = Account::new(2);
         let transfer = TransferBuilder::new()
-            .pay(1, 2, ("1.00", &usd))
-            .pay(alice, &row, ("1.00", &usd))
-            .pay(&alice, row.clone(), ("1.00", &usd))
-            .pay((1, 5), alice.to_string(), ("1.00", &usd))
-            .pay(alice.to_grouped(), (2, 7), ("1.00", &usd))
+            .transfer(1, 2, ("1.00", &usd))
+            .transfer(alice, &row, ("1.00", &usd))
+            .transfer(&alice, row.clone(), ("1.00", &usd))
+            .transfer((1, 5), alice.to_string(), ("1.00", &usd))
+            .transfer(alice.to_grouped(), (2, 7), ("1.00", &usd))
             .build()
             .expect("every form converts");
         assert_eq!(transfer.movements.len(), 5);
@@ -342,7 +291,7 @@ mod tests {
     fn an_account_code_that_does_not_parse_surfaces_at_build() {
         let usd = usd();
         let error = TransferBuilder::new()
-            .pay("not-an-account-code", 2, ("1.00", &usd))
+            .transfer("not-an-account-code", 2, ("1.00", &usd))
             .build()
             .expect_err("a bad code must not build");
         assert_eq!(error, TransferError::AccountCode(ParseAccountIdError));
@@ -352,24 +301,35 @@ mod tests {
     fn the_first_failure_wins_whichever_argument_it_came_from() {
         let usd = usd();
         let error = TransferBuilder::new()
-            .pay(1, 2, ("not-an-amount", &usd))
-            .pay("not-an-account-code", 2, ("1.00", &usd))
+            .transfer(1, 2, ("not-an-amount", &usd))
+            .transfer("not-an-account-code", 2, ("1.00", &usd))
             .build()
             .expect_err("a bad amount must not build");
         assert!(matches!(error, TransferError::Amount(_)));
     }
 
     #[test]
-    fn a_deposit_names_its_external_account_in_any_form() {
+    fn an_amount_that_is_not_positive_is_refused() {
+        let usd = usd();
+        for value in ["0.00", "-1.00"] {
+            let error = TransferBuilder::new()
+                .transfer(1, 2, (value, &usd))
+                .build()
+                .expect_err("only a positive amount names a transfer");
+            assert!(matches!(error, TransferError::NonPositiveAmount(_)));
+        }
+    }
+
+    #[test]
+    fn a_deposit_is_the_same_verb_with_the_boundary_on_the_debit_side() {
         let usd = usd();
         let external = AccountId::new(99);
         let transfer = TransferBuilder::new()
-            .deposit(1, ("100.00", &usd), external.to_string())
+            .transfer(external.to_string(), 1, ("100.00", &usd))
             .build()
-            .expect("a code names the external account");
-        assert_eq!(transfer.movements.len(), 2);
+            .expect("a code names the boundary account");
+        assert_eq!(transfer.movements.len(), 1);
         assert_eq!(transfer.movements[0].from, external);
-        assert_eq!(transfer.movements[0].to, external);
-        assert_eq!(transfer.movements[1].from, external);
+        assert_eq!(transfer.movements[0].to, AccountId::new(1));
     }
 }

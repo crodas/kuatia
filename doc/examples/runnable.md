@@ -45,15 +45,19 @@ transfer. Each asset conserves on its own, so a swap needs no special verb.
 
 ## Withdraw
 
+Value leaves the ledger through the same verb that brings it in.
+
 ```rust
 {{#include ../../crates/kuatia/examples/withdraw.rs}}
 ```
 
-## Overdraft
+## The balance constraints
 
-A shortfall becomes a negative posting on an account that permits one. On an
-account that does not permit one it becomes `InsufficientFunds`. The
-[overdraft](overdraft.md) chapter describes both.
+An account that permits overdraft mints a negative posting for its whole debit.
+An account that forbids overdraft must cover the debit, and it fails with
+`InsufficientFunds` when it cannot. An account that forbids a surplus refuses
+the credit that would leave it holding value. The [balance
+constraints](overdraft.md) chapter describes all three.
 
 ```rust
 {{#include ../../crates/kuatia/examples/overdraft.rs}}
@@ -78,9 +82,9 @@ The [Pending states](../pending-states.md) chapter explains this one.
 
 ## Compaction
 
-The boundary account of a deposit keeps the offset posting it took, and nothing
-ever consumes it. One entry folds the pile into its net; see
-[compaction](../architecture.md#compaction).
+An account that permits overdraft mints a posting rather than spending one, so
+nothing consumes its live set and that set only grows. One entry folds the pile
+into its net; see [compaction](../architecture.md#compaction).
 
 ```rust
 {{#include ../../crates/kuatia/examples/compaction.rs}}

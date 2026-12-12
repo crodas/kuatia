@@ -159,24 +159,24 @@ pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> Req
 /// The balance keys of [`RequiredState`] that validation reads, which is a
 /// subset of the keys it names.
 ///
-/// Only an account that forbids overdraft has a floor to check, so a balance
-/// loaded for any other owner is dropped unread. That matters on a boundary
-/// account: it permits overdraft and its live set is the largest in the ledger,
-/// so every deposit was paying for one aggregate over it and then discarding
-/// the answer.
+/// Only an account with a floor or a ceiling has a bound to check, so a balance
+/// loaded for any other owner is dropped unread. That matters on an account
+/// with neither: its live set can be the largest in the ledger, and an
+/// aggregate over it costs the same whether or not anything reads the answer.
 ///
-/// The loader and its under-fetch guard both filter through here, and the floor
-/// check below reads the same flag, so the three cannot drift. An account
-/// absent from `accounts` yields no key, because step 5 has already refused the
-/// envelope by the time the floor is checked.
-pub fn floor_balance_keys<'a>(
+/// The loader and its under-fetch guard both filter through here, and the
+/// balance check below reads the same two flags, so the three cannot drift. An
+/// account absent from `accounts` yields no key, because step 5 has already
+/// refused the envelope by the time the balance is checked.
+pub fn constrained_balance_keys<'a>(
     balances: &'a [(AccountId, AssetId)],
     accounts: &'a HashMap<AccountId, Account>,
 ) -> impl Iterator<Item = (AccountId, AssetId)> + 'a {
-    balances
-        .iter()
-        .copied()
-        .filter(move |(account, _)| accounts.get(account).is_some_and(|a| a.forbids_overdraft()))
+    balances.iter().copied().filter(move |(account, _)| {
+        accounts
+            .get(account)
+            .is_some_and(|a| a.forbids_overdraft() || a.forbids_surplus())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -226,6 +226,17 @@ pub enum ValidationError {
         /// The asset involved.
         asset: AssetId,
         /// The negative balance that would result from this transfer.
+        projected: Cent,
+    },
+    /// Projected balance would go positive on an account that forbids a
+    /// surplus. The mirror of [`ValidationError::OverdraftExceeded`], and a
+    /// ceiling at zero with nothing configurable about it either.
+    SurplusExceeded {
+        /// The account that would hold a surplus.
+        account: AccountId,
+        /// The asset involved.
+        asset: AssetId,
+        /// The positive balance that would result from this transfer.
         projected: Cent,
     },
     /// Account snapshot hash does not match current state (stale read).
@@ -305,6 +316,16 @@ impl fmt::Display for ValidationError {
                 write!(
                     f,
                     "overdraft forbidden for {account:?}/{asset:?}: projected {projected}"
+                )
+            }
+            Self::SurplusExceeded {
+                account,
+                asset,
+                projected,
+            } => {
+                write!(
+                    f,
+                    "surplus forbidden for {account:?}/{asset:?}: projected {projected}"
                 )
             }
             Self::AccountVersionMismatch {
@@ -530,7 +551,8 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     }
 
     // 8. An account that forbids overdraft must not project to a negative
-    //    balance. Accounts that permit overdraft are unbounded below.
+    //    balance, and one that forbids a surplus must not project to a positive
+    //    one. An account with neither flag is unbounded in both directions.
     let mut deltas: HashMap<(AccountId, AssetId), Cent> = HashMap::new();
     for pid in envelope.consumes() {
         let posting = consumed_by_id[pid];
@@ -546,7 +568,7 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
 
     for ((account_id, asset_id), delta) in &deltas {
         let account = &input.accounts[account_id];
-        if !account.forbids_overdraft() {
+        if !account.forbids_overdraft() && !account.forbids_surplus() {
             continue;
         }
         let current_balance = input
@@ -555,8 +577,15 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
             .copied()
             .unwrap_or(Cent::ZERO);
         let projected = current_balance.checked_add(*delta)?;
-        if projected.is_negative() {
+        if account.forbids_overdraft() && projected.is_negative() {
             return Err(ValidationError::OverdraftExceeded {
+                account: *account_id,
+                asset: *asset_id,
+                projected,
+            });
+        }
+        if account.forbids_surplus() && projected.is_positive() {
+            return Err(ValidationError::SurplusExceeded {
                 account: *account_id,
                 asset: *asset_id,
                 projected,
@@ -1281,7 +1310,7 @@ mod tests {
     /// key is named by `required_state` and then dropped here. That is the
     /// aggregate every deposit used to pay for.
     #[test]
-    fn floor_balance_keys_keeps_only_the_accounts_with_a_floor() {
+    fn constrained_balance_keys_keeps_only_the_accounts_with_a_floor() {
         let bounded = AccountId::new(1);
         let unbounded = AccountId::new(99);
         let asset = AssetId::new(1);
@@ -1290,16 +1319,16 @@ mod tests {
             Account::new(unbounded),
         ]);
         let keys: Vec<(AccountId, AssetId)> =
-            floor_balance_keys(&[(bounded, asset), (unbounded, asset)], &accounts).collect();
+            constrained_balance_keys(&[(bounded, asset), (unbounded, asset)], &accounts).collect();
         assert_eq!(keys, vec![(bounded, asset)]);
     }
 
     /// An owner the loader never fetched yields no key, because step 5 refuses
     /// the envelope before any floor is read.
     #[test]
-    fn floor_balance_keys_skips_an_unknown_account() {
+    fn constrained_balance_keys_skips_an_unknown_account() {
         let keys: Vec<(AccountId, AssetId)> =
-            floor_balance_keys(&[(AccountId::new(404), AssetId::new(1))], &HashMap::new())
+            constrained_balance_keys(&[(AccountId::new(404), AssetId::new(1))], &HashMap::new())
                 .collect();
         assert!(keys.is_empty());
     }

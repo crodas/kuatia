@@ -154,7 +154,7 @@ updated in place. `metadata` is JSON.
 | `id` | `BIGINT` | PK | Base account id. |
 | `subaccount` | `BIGINT` | PK | Subaccount code (`0` = base). |
 | `version` | `BIGINT` | PK | Monotonic version; the chain is gap-free. |
-| `flags` | `INTEGER` | | `AccountFlags` bitfield (frozen/closed/inflight, `DEBIT_MUST_NOT_EXCEED_CREDIT`). |
+| `flags` | `INTEGER` | | `AccountFlags` bitfield (frozen/closed/inflight, `DEBIT_MUST_NOT_EXCEED_CREDIT`, `CREDIT_MUST_NOT_EXCEED_DEBIT`). |
 | `book` | `BIGINT` | | Owning book id. |
 | `metadata` | `TEXT` | | JSON key/value metadata. |
 

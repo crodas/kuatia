@@ -40,8 +40,8 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `REFERENCE_KEY` | Reserved metadata key for a caller's transfer reference, set via `TransferBuilder::reference` |
 | `Envelope::reference()` | The caller's reference bytes from the reserved key, or `None`. Bytes, not a string: a caller writing the metadata map directly is not held to UTF-8 |
 | `ValueDate` | The day an entry takes effect, as days since 1970-01-01. A calendar day rather than an instant, so no timezone shifts it. `ValueDate::new(y, m, d)` rejects a date that does not exist |
-| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` allows overdraft by default; `Account::debit_must_not_exceed_credit(id)` forbids it; `Account::forbids_overdraft()` queries the constraint |
-| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (when set, the account's debits must not exceed its credits: the balance stays `>= 0` and the account holds no negative posting) |
+| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions; `Account::debit_must_not_exceed_credit(id)` forbids a negative balance and `Account::credit_must_not_exceed_debit(id)` forbids a positive one; `forbids_overdraft()` and `forbids_surplus()` query them |
+| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `INFLIGHT`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (the balance stays `>= 0` and the account holds no negative posting) and `CREDIT_MUST_NOT_EXCEED_DEBIT` (the balance stays `<= 0`). Both set is refused at `create_account` |
 | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form key-value data |
 | `Receipt` | Confirmation of a committed transfer (contains `transfer_id`) |
 | `AutoId` | Snowflake-inspired i64 ID generator: `[0][40-bit ms][23-bit CRC32 or counter]`. The ms field counts from `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), giving ~34.8 years forward. Lives in `kuatia-types::autoid` |
@@ -81,8 +81,9 @@ graph TD
    account that forbids overdraft, which is an account with the
    `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that permits overdraft can
    hold one
-9. **Balance-constraint enforcement**: for an account that forbids overdraft,
-   the projected balance stays `>= 0`
+9. **Balance-constraint enforcement**: for an account that forbids overdraft the
+   projected balance stays `>= 0`, and for an account that forbids a surplus it
+   stays `<= 0`
 
 The output is a `Plan`. It holds `transfer_id`, `postings_to_deactivate` and
 `postings_to_create`.
@@ -165,11 +166,15 @@ A crash leaves no half-applied state, so there is no recovery step.
 
 | Builder method | Description |
 |---------------|-------------|
-| `.pay(from, to, amount)` | Single movement between accounts. Each endpoint is anything that names an account, and `amount` is anything convertible into an [`Amount`](glossary.md#amount) |
-| `.deposit(to, amount, external)` | Two movements: offset on external + credit on target |
-| `.withdraw(from, amount, external)` | Single movement from account to external |
-| `.movement(from, to, amount)` | Raw movement for custom operations |
+| `.transfer(debit, credit, amount)` | The only verb. One movement: value leaves `debit` and arrives at `credit`. Each endpoint is anything that names an account, and `amount` is anything convertible into a positive [`Amount`](glossary.md#amount) |
+| `.reference(text)` | The caller's own reference, which makes a repeatable transfer its own transfer |
+| `.book(id)` | The book that gates the transfer |
+| `.value_date(day)` | The day the entry takes effect, when that differs from the day it commits |
+| `.metadata(map)` | Replaces the whole metadata map, the reference included |
 | `.build()` | `Result<Transfer, TransferError>`: the first argument that failed to convert, or the transfer |
+
+`ledger.transfer(debit, credit, amount, reference)` commits a single-movement
+transfer with no builder. The reference is mandatory there (ADR-0033).
 
 #### Account Lifecycle
 
@@ -321,8 +326,8 @@ already atomic in the store, so this is a plain runner and not a saga machine.
 use kuatia::workflow::run_transfers;
 
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, ("50.00", &usd), bank).build()?,
-    TransferBuilder::new().pay(alice, bob, ("20.00", &usd)).build()?,
+    TransferBuilder::new().transfer(bank, alice, ("50.00", &usd)).build()?,
+    TransferBuilder::new().transfer(alice, bob, ("20.00", &usd)).build()?,
 ])
 .await?;
 ```

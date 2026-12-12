@@ -1,5 +1,9 @@
-//! Overdraft: a shortfall becomes a negative posting on an account that permits
-//! it, and `InsufficientFunds` on an account that does not.
+//! The two balance constraints, and the default that has neither.
+//!
+//! An account with no flag is unbounded in both directions. It proves nothing,
+//! so it mints the negative counterpart of whatever it owes. An account that
+//! forbids overdraft must cover its debit from its own postings, and one that
+//! forbids a surplus must not end up holding value.
 //!
 //! Run with:
 //! ```sh
@@ -17,6 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wallet = 2;
     let merchant = 3;
     let external = 99;
+    let vault = 4;
 
     let usd = ledger.asset("USD", "$", 2).await?;
 
@@ -28,14 +33,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .create_account(Account::debit_must_not_exceed_credit(merchant))
         .await?;
     ledger.create_account(Account::new(external)).await?;
+    ledger
+        .create_account(Account::credit_must_not_exceed_debit(vault))
+        .await?;
 
-    for account in [treasury, wallet] {
+    for (account, reference) in [(treasury, "fund-treasury"), (wallet, "fund-wallet")] {
         ledger
-            .commit(
-                TransferBuilder::new()
-                    .deposit(account, ("30.00", &usd), external)
-                    .build()?,
-            )
+            .transfer(external, account, ("30.00", &usd), reference)
             .await?;
     }
 
@@ -45,29 +49,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_postings(&ledger, treasury, &usd).await?;
 
     ledger
-        .commit(
-            TransferBuilder::new()
-                .pay(treasury, merchant, ("70.00", &usd))
-                .build()?,
-        )
+        .transfer(treasury, merchant, ("70.00", &usd), "treasury-pays")
         .await?;
 
     println!(
         "  commit succeeded, balance {}",
         ledger.balance(treasury, &usd).await?
     );
-    println!("  the 30.00 posting was consumed and a 40.00 shortfall posting created:");
+    println!("  it proved nothing, so the 30.00 posting stands and 70.00 was minted:");
     print_postings(&ledger, treasury, &usd).await?;
 
-    println!("\nwallet forbids it (Account::debit_must_not_exceed_credit):");
+    println!("\nwallet forbids overdraft (Account::debit_must_not_exceed_credit):");
     print_postings(&ledger, wallet, &usd).await?;
 
     let refused = ledger
-        .commit(
-            TransferBuilder::new()
-                .pay(wallet, merchant, ("70.00", &usd))
-                .build()?,
-        )
+        .transfer(wallet, merchant, ("70.00", &usd), "wallet-pays")
         .await;
 
     match refused {
@@ -84,6 +80,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  balance unchanged at {}",
         ledger.balance(wallet, &usd).await?
+    );
+
+    println!("\nvault forbids a surplus (Account::credit_must_not_exceed_debit):");
+    let refused = ledger
+        .transfer(external, vault, ("10.00", &usd), "fund-vault")
+        .await;
+
+    match refused {
+        Err(LedgerError::Validation(ValidationError::SurplusExceeded { projected, .. })) => {
+            println!("  commit refused: that is a surplus of {projected} minor units")
+        }
+        Err(other) => println!("  commit refused for another reason: {other}"),
+        Ok(_) => println!("  commit succeeded, which it should not have"),
+    }
+
+    println!(
+        "  balance unchanged at {}",
+        ledger.balance(vault, &usd).await?
     );
 
     Ok(())

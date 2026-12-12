@@ -91,7 +91,7 @@ async fn deposit(
     ext: impl Into<AccountId>,
 ) -> Receipt {
     let transfer = TransferBuilder::new()
-        .deposit(to, money(asset, amount), ext)
+        .transfer(ext, to, money(asset, amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap()
@@ -106,7 +106,7 @@ async fn pay(
     amount: i64,
 ) -> Receipt {
     let transfer = TransferBuilder::new()
-        .pay(from, to, money(asset, amount))
+        .transfer(from, to, money(asset, amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap()
@@ -121,7 +121,7 @@ async fn withdraw(
     ext: impl Into<AccountId>,
 ) -> Receipt {
     let transfer = TransferBuilder::new()
-        .withdraw(from, money(asset, amount), ext)
+        .transfer(from, ext, money(asset, amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap()
@@ -256,7 +256,7 @@ async fn identical_deposits_need_a_reference_to_both_land() {
     let ledger = setup_ledger().await;
     let plain = || {
         TransferBuilder::new()
-            .deposit(1, money(usd(), 100), 99)
+            .transfer(99, 1, money(usd(), 100))
             .build()
             .unwrap()
     };
@@ -275,7 +275,7 @@ async fn identical_deposits_need_a_reference_to_both_land() {
 
     let referenced = |r: &str| {
         TransferBuilder::new()
-            .deposit(1, money(usd(), 100), 99)
+            .transfer(99, 1, money(usd(), 100))
             .reference(r)
             .build()
             .unwrap()
@@ -304,7 +304,7 @@ async fn identical_payments_are_distinct_without_a_reference() {
 
     let pay_ten = || {
         TransferBuilder::new()
-            .pay(1, 2, money(usd(), 10))
+            .transfer(1, 2, money(usd(), 10))
             .build()
             .unwrap()
     };
@@ -323,7 +323,7 @@ async fn value_date_distinguishes_otherwise_identical_transfers() {
     let ledger = setup_ledger().await;
     let dated = |y, m, d| {
         TransferBuilder::new()
-            .deposit(1, money(usd(), 100), 99)
+            .transfer(99, 1, money(usd(), 100))
             .value_date(ValueDate::new(y, m, d).unwrap())
             .build()
             .unwrap()
@@ -351,7 +351,7 @@ async fn transfers_filter_by_value_date_not_commit_time() {
         ledger
             .commit(
                 TransferBuilder::new()
-                    .deposit(1, money(usd(), amount), 99)
+                    .transfer(99, 1, money(usd(), amount))
                     .value_date(ValueDate::new(2026, 11, day).unwrap())
                     .build()
                     .unwrap(),
@@ -385,7 +385,7 @@ async fn reversal_keeps_the_original_value_date() {
     let receipt = ledger
         .commit(
             TransferBuilder::new()
-                .deposit(1, money(usd(), 100), 99)
+                .transfer(99, 1, money(usd(), 100))
                 .value_date(valued)
                 .build()
                 .unwrap(),
@@ -419,7 +419,7 @@ async fn overdraft_rejected() {
 
     deposit(&ledger, 1, usd(), 50, 99).await;
     let transfer = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 100))
+        .transfer(1, 2, money(usd(), 100))
         .build()
         .unwrap();
     let result = ledger.commit(transfer).await;
@@ -470,7 +470,7 @@ async fn frozen_account_rejected() {
         .unwrap();
 
     let transfer = TransferBuilder::new()
-        .deposit(1, money(usd(), 100), 99)
+        .transfer(99, 1, money(usd(), 100))
         .build()
         .unwrap();
     let result = ledger.commit(transfer).await;
@@ -576,7 +576,7 @@ async fn freeze_blocks_transfers() {
 
     // Paying from a frozen account should fail
     let transfer = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 50))
+        .transfer(1, 2, money(usd(), 50))
         .build()
         .unwrap();
     let result = ledger.commit(transfer).await;
@@ -607,7 +607,7 @@ async fn close_account_with_zero_balance() {
 
     // Closed account rejects deposits
     let transfer = TransferBuilder::new()
-        .deposit(3, money(usd(), 100), 99)
+        .transfer(99, 3, money(usd(), 100))
         .build()
         .unwrap();
     let result = ledger.commit(transfer).await;
@@ -636,7 +636,7 @@ async fn close_succeeds_once_postings_are_spent() {
 
     deposit(&ledger, 1, usd(), 100, 99).await;
     let transfer = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 100))
+        .transfer(1, 2, money(usd(), 100))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap();
@@ -884,20 +884,25 @@ async fn overdraft_creates_negative_posting() {
             .unwrap();
     }
 
-    // Fund account 10 with 50, then pay 100: overdraft covers the 50 shortfall.
+    // Fund account 10 with 50, then pay 100. Account 10 permits overdraft, so
+    // it proves nothing and mints the whole 100 as one negative posting.
     deposit(&ledger, 10, usd(), 50, 99).await;
     pay(&ledger, 10, 2, usd(), 100).await;
 
     assert_eq!(ledger.balance(10, &usd()).await.unwrap().minor_units(), -50);
     assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 100);
 
-    // A negative posting now backs the overdraft.
-    let postings = ledger
+    // The funding posting is untouched, and the minted one carries the debit.
+    let mut values: Vec<i128> = ledger
         .store()
         .get_postings_by_account(10, None, Some(&usd()), PostingFilter::Live)
         .await
-        .unwrap();
-    assert!(postings.iter().any(|p| p.amount.minor_units() == -50));
+        .unwrap()
+        .iter()
+        .map(|p| p.amount.minor_units())
+        .collect();
+    values.sort();
+    assert_eq!(values, vec![-100, 50]);
 }
 
 #[tokio::test]
@@ -919,7 +924,7 @@ async fn debit_must_not_exceed_credit_rejects_overspend() {
 
     // Account 10 forbids overdraft, so paying 100 from an empty balance fails.
     let transfer = TransferBuilder::new()
-        .pay(10, 2, money(usd(), 100))
+        .transfer(10, 2, money(usd(), 100))
         .build()
         .unwrap();
     assert!(ledger.commit(transfer).await.is_err());
@@ -969,7 +974,7 @@ async fn book_policy_rejects_disallowed_asset() {
     // Paying USD under a EUR-only book is rejected, balance unchanged.
     let transfer = TransferBuilder::new()
         .book(BookId::new(5))
-        .pay(1, 2, money(usd(), 50))
+        .transfer(1, 2, money(usd(), 50))
         .build()
         .unwrap();
     assert!(ledger.commit(transfer).await.is_err());
@@ -983,7 +988,7 @@ async fn transfer_in_missing_named_book_is_rejected() {
 
     let transfer = TransferBuilder::new()
         .book(BookId::new(404))
-        .pay(1, 2, money(usd(), 50))
+        .transfer(1, 2, money(usd(), 50))
         .build()
         .unwrap();
     assert!(ledger.commit(transfer).await.is_err());
@@ -998,11 +1003,11 @@ async fn transfer_in_missing_named_book_is_rejected() {
 async fn identical_transfers_share_transfer_id() {
     // Two independently-built default-book transfers must hash identically.
     let a = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 10))
+        .transfer(1, 2, money(usd(), 10))
         .build()
         .unwrap();
     let b = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 10))
+        .transfer(1, 2, money(usd(), 10))
         .build()
         .unwrap();
     assert_eq!(a.book, b.book, "default book must be deterministic");
@@ -1206,7 +1211,7 @@ async fn insufficient_funds_names_the_asset() {
     let err = ledger
         .commit(
             TransferBuilder::new()
-                .pay(1, 2, money(usd(), 100))
+                .transfer(1, 2, money(usd(), 100))
                 .build()
                 .unwrap(),
         )
@@ -1231,7 +1236,7 @@ async fn committing_an_unregistered_asset_is_refused() {
     let err = ledger
         .commit(
             TransferBuilder::new()
-                .deposit(1, money(unknown, 100), 99)
+                .transfer(99, 1, money(unknown, 100))
                 .build()
                 .unwrap(),
         )
@@ -1698,4 +1703,148 @@ async fn a_code_names_a_subaccount_too() {
         40
     );
     assert_eq!(ledger.get_account(sub.to_string()).await.unwrap().id, sub);
+}
+
+#[tokio::test]
+async fn credit_must_not_exceed_debit_rejects_a_credit_that_would_hold_value() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    for (id, flags) in [
+        (10, AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT),
+        (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+        (99, AccountFlags::empty()),
+    ] {
+        ledger
+            .store()
+            .create_account(make_account(id, flags))
+            .await
+            .unwrap();
+    }
+
+    let refused = ledger
+        .transfer(99, 10, money(usd(), 100), "fund-the-ceiling")
+        .await;
+    assert!(matches!(
+        refused,
+        Err(LedgerError::Validation(ValidationError::SurplusExceeded {
+            account,
+            ..
+        })) if account == AccountId::new(10)
+    ));
+    assert_eq!(ledger.balance(10, &usd()).await.unwrap().minor_units(), 0);
+
+    // It is a ceiling and not a freeze: a debit takes the balance away from it.
+    ledger
+        .transfer(10, 2, money(usd(), 100), "spend-from-the-ceiling")
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.balance(10, &usd()).await.unwrap().minor_units(),
+        -100
+    );
+
+    // And a credit back up to zero is allowed.
+    ledger
+        .transfer(2, 10, money(usd(), 100), "return-to-zero")
+        .await
+        .unwrap();
+    assert_eq!(ledger.balance(10, &usd()).await.unwrap().minor_units(), 0);
+}
+
+#[tokio::test]
+async fn an_account_cannot_carry_both_balance_constraints() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    let both =
+        AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT | AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT;
+    let refused = ledger.create_account(make_account(10, both)).await;
+    assert!(matches!(
+        refused,
+        Err(LedgerError::ConflictingBalanceConstraints(id)) if id == AccountId::new(10)
+    ));
+    // Nothing was created, so the id is still free.
+    ledger
+        .create_account(make_account(10, AccountFlags::empty()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_one_shot_transfer_carries_its_reference_so_two_identical_calls_both_land() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    for id in [10, 99] {
+        ledger
+            .store()
+            .create_account(make_account(id, AccountFlags::empty()))
+            .await
+            .unwrap();
+    }
+
+    let first = ledger
+        .transfer(99, 10, money(usd(), 100), "funding-1")
+        .await
+        .unwrap();
+    let second = ledger
+        .transfer(99, 10, money(usd(), 100), "funding-2")
+        .await
+        .unwrap();
+    assert_ne!(first.transfer_id, second.transfer_id);
+    assert_eq!(ledger.balance(10, &usd()).await.unwrap().minor_units(), 200);
+
+    // The same reference is the retry, and it collapses onto the transfer it
+    // already committed rather than funding twice.
+    let replay = ledger
+        .transfer(99, 10, money(usd(), 100), "funding-1")
+        .await
+        .unwrap();
+    assert_eq!(replay.transfer_id, first.transfer_id);
+    assert_eq!(ledger.balance(10, &usd()).await.unwrap().minor_units(), 200);
+}
+
+#[tokio::test]
+async fn a_transfer_of_a_non_positive_amount_is_refused_before_it_commits() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    for id in [10, 99] {
+        ledger
+            .store()
+            .create_account(make_account(id, AccountFlags::empty()))
+            .await
+            .unwrap();
+    }
+
+    for amount in [0, -100] {
+        let refused = ledger
+            .transfer(99, 10, money(usd(), amount), "bad-amount")
+            .await;
+        assert!(matches!(refused, Err(LedgerError::NonPositiveAmount(_))));
+    }
+}
+
+#[tokio::test]
+async fn an_unfloored_debit_consumes_nothing_and_creates_a_balanced_pair() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    for id in [10, 99] {
+        ledger
+            .store()
+            .create_account(make_account(id, AccountFlags::empty()))
+            .await
+            .unwrap();
+    }
+
+    let transfer = TransferBuilder::new()
+        .transfer(99, 10, money(usd(), 100))
+        .reference("funding")
+        .build()
+        .unwrap();
+    let envelope = ledger.resolve(&transfer).await.unwrap();
+    assert!(envelope.consumes().is_empty());
+    let created: i128 = envelope
+        .creates()
+        .iter()
+        .map(|p| p.amount.minor_units())
+        .sum();
+    assert_eq!(created, 0);
+    assert_eq!(envelope.creates().len(), 2);
 }

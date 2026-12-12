@@ -107,8 +107,8 @@ classDiagram
 
 `CommitStore::commit_envelope` commits a whole transfer atomically, so there is
 one atomic commit boundary. The store enforces the stateful guards inside that
-transaction, which are double-spend, freeze and close, and the overdraft floor.
-The pure core validates everything else first.
+transaction, which are double-spend, freeze and close, and the balance floor
+and ceiling. The pure core validates everything else first.
 
 Validation and the resolve decision live in the Ledger and in `kuatia-core`. A
 sum of an account's live postings is the one thing a backend can do itself,
@@ -132,7 +132,7 @@ sequenceDiagram
     L->>L: resolve(transfer) → envelope   [read-only]
     L->>L: load + validate_and_plan()     [pure core]
     L->>S: commit_envelope(consume, create, record, involved, event)
-    Note over S: one transaction —<br/>idempotency check, freeze/close,<br/>double-spend (delete-affected-count),<br/>overdraft floor, then apply
+    Note over S: one transaction —<br/>idempotency check, freeze/close,<br/>double-spend (delete-affected-count),<br/>balance floor and ceiling, then apply
     S-->>L: Committed | AlreadyCommitted | Rejected
     L-->>C: Receipt (or mapped error)
 ```
@@ -228,20 +228,33 @@ The single per-account balance constraint is the `AccountFlags` bit
 
 | Flag | Balance | Negative postings |
 |------|---------|-------------------|
-| unset (default) | can go negative, unbounded | Yes (unbounded) |
+| unset (default) | unbounded in both directions | Yes |
 | `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | No |
+| `CREDIT_MUST_NOT_EXCEED_DEBIT` | `<= 0` | Yes |
+| both | refused at creation | n/a |
 
-By default the ledger allows overdraft. An overdraft is a **negative posting**
-that the ledger assigns to the account to cover a shortfall. A debit short of
-the account's positive postings takes a negative offset posting to cover it. The
-ledger then records the transfer, if it conserves value per asset. A credit-line
-limit is an application concern, and the ledger does not enforce one.
+By default the ledger allows overdraft. Selection exists to prove that an
+account holds what it owes, so an unbounded account proves nothing: resolve
+creates one **negative posting** for its whole debit and consumes none of the
+postings it holds. The ledger then records the transfer, if it conserves value
+per asset, and nothing consumed against nothing created does (ADR-0034). A
+credit-line limit is an application concern, and the ledger does not enforce
+one.
 
-With the flag set, the account's debits must not exceed its credits. Its balance
-must not go negative, and it must not hold a negative posting. Validation
-rejects a negative posting on such an account. Use
-`Account::debit_must_not_exceed_credit(id)` to set the flag and
-`Account::forbids_overdraft()` to query it.
+With `DEBIT_MUST_NOT_EXCEED_CREDIT` the account's debits must not exceed its
+credits. Its balance must not go negative, and it must not hold a negative
+posting. Validation rejects a negative posting on such an account. It is also
+the only kind of account resolve selects postings for.
+
+`CREDIT_MUST_NOT_EXCEED_DEBIT` is the mirror, and it bounds the balance alone: a
+positive posting is what every credit creates, so an account that could hold
+none could never receive value. That asymmetry is why `create_account` refuses
+both flags at once: the pair would leave an account unable to hold a posting of
+either sign (ADR-0035).
+
+Use `Account::debit_must_not_exceed_credit(id)` and
+`Account::credit_must_not_exceed_debit(id)` to set a flag, and
+`Account::forbids_overdraft()` and `Account::forbids_surplus()` to query one.
 
 ## The Debit-Must-Not-Exceed-Credit Constraint Under Concurrency
 
@@ -328,7 +341,7 @@ See [ADR-0025](adr/0025-one-live-set-no-reservations.md).
 
 ## Compaction
 
-Selection breaks a balance into postings, and nothing puts them back. An account that permits overdraft is the worst case: a deposit nets to zero on the boundary account, so selection never visits it, and a negative posting is never a selection candidate anyway. That account gains a posting per deposit and a posting per withdrawal, and the two signs never cancel. Every read that sums or lists the set pays for the growth.
+Selection breaks a balance into postings, and nothing puts them back. An account that permits overdraft is the worst case: resolve never selects for it, so it mints a posting on every debit rather than spending one, and nothing consumes what it already holds. The two signs never cancel. Every read that sums or lists the set pays for the growth.
 
 `ledger.compact(account, asset)` consumes the live set of one `(account, asset)` and creates one posting of its net sum.
 
@@ -343,7 +356,7 @@ A compaction moves no money, so no balance read changes its answer. It is an ord
 
 Two routes run it. A caller runs the method. The background task that a balance read already spawns for the cache point also folds, when the live set is at `compaction_threshold`. Both are best effort: a concurrent spend of a posting the fold chose makes the double-spend guard reject the entry, nothing is applied, and the next run folds what is left. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
 
-The fold does not run inside `resolve`. Netting a credit against an account's offsets on every transfer would make two concurrent deposits consume the same rows, so one of them would be rejected on an account that every deposit touches.
+The fold does not run inside `resolve`. Netting a credit against an account's offsets on every transfer would make two concurrent transfers consume the same rows, so one of them would be rejected on an account that every one of them touches. Minting instead of selecting (ADR-0034) exists for the same reason.
 
 ## Multi-Transfer Composition
 
@@ -360,14 +373,15 @@ use kuatia::workflow::run_transfers;
 
 let ledger: Ledger = /* ... */;
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, ("100.00", &usd), bank).build()?,
-    TransferBuilder::new().pay(alice, bob, ("40.00", &usd)).build()?,
+    TransferBuilder::new().transfer(bank, alice, ("100.00", &usd)).build()?,
+    TransferBuilder::new().transfer(alice, bob, ("40.00", &usd)).build()?,
 ])
 .await?;
 ```
 
-If the pay fails, the runner reverses the deposit and returns the original
-error. A reversal that fails surfaces as `LedgerError::CompensationFailed`.
+If the second transfer fails, the runner reverses the first one and returns the
+original error. A reversal that fails surfaces as
+`LedgerError::CompensationFailed`.
 
 ### Reversal
 

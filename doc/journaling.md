@@ -48,7 +48,7 @@ A minimal two-account entry:
 
 ```rust
 let transfer = TransferBuilder::new()
-    .pay(alice, bob, ("50.00", &usd))
+    .transfer(alice, bob, ("50.00", &usd))
     .build()?;
 ```
 
@@ -75,8 +75,8 @@ The same business effects as one Kuatia transfer:
 ```rust
 let transfer = TransferBuilder::new()
     .book(sales_book)
-    .pay(customer, revenue, ("100.00", &usd))
-    .pay(customer, tax_payable, ("15.00", &usd))
+    .transfer(customer, revenue, ("100.00", &usd))
+    .transfer(customer, tax_payable, ("15.00", &usd))
     .build()?;
 // One Transfer -> one Envelope -> one TransferRecord in the transfer log.
 ```

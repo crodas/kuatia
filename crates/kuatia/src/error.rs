@@ -9,8 +9,8 @@ use std::fmt;
 
 use kuatia_core::internals::OverflowError;
 use kuatia_core::{
-    AccountId, AmountError, AssetId, BookId, InsufficientFunds, ParseAccountIdError, PostingId,
-    ResolveError, TransferError, TransferId, ValidationError,
+    AccountId, Amount, AmountError, AssetId, BookId, InsufficientFunds, ParseAccountIdError,
+    PostingId, ResolveError, TransferError, TransferId, ValidationError,
 };
 use kuatia_storage::error::StoreError;
 
@@ -46,6 +46,11 @@ pub enum LedgerError {
     AccountAlreadyClosed(AccountId),
     /// An account with this id already exists.
     AccountAlreadyExists(AccountId),
+    /// An account named both balance constraints. The floor forbids a negative
+    /// posting as well as a negative balance, and the ceiling forbids a
+    /// positive balance, so such an account could hold no posting of either
+    /// sign and could take part in no transfer.
+    ConflictingBalanceConstraints(AccountId),
     /// An account-version append did not land. The head was not at
     /// `expected - 1` when the append ran, because a concurrent transition
     /// moved it. Carries the version this call aimed at.
@@ -57,6 +62,9 @@ pub enum LedgerError {
     },
     /// An amount could not be built, or two assets were combined.
     Amount(AmountError),
+    /// A transfer named an amount that is zero or negative. The debit side
+    /// carries the sign, so a caller never writes one.
+    NonPositiveAmount(Amount),
     /// An account arrived as a code that does not parse. The checksum rejects a
     /// mistyped id here, so it never reaches the store.
     AccountCode(ParseAccountIdError),
@@ -134,11 +142,16 @@ impl fmt::Display for LedgerError {
             Self::AccountNotEmpty(id) => write!(f, "account not empty: {id:?}"),
             Self::AccountAlreadyClosed(id) => write!(f, "account already closed: {id:?}"),
             Self::AccountAlreadyExists(id) => write!(f, "account already exists: {id:?}"),
+            Self::ConflictingBalanceConstraints(id) => write!(
+                f,
+                "account {id:?} forbids both overdraft and surplus, so it could hold no posting"
+            ),
             Self::AccountVersionConflict { account, expected } => write!(
                 f,
                 "account version conflict for {account:?}: could not append version {expected}"
             ),
             Self::Amount(e) => write!(f, "amount: {e}"),
+            Self::NonPositiveAmount(a) => write!(f, "amount must be positive, got {a}"),
             Self::AccountCode(e) => write!(f, "account: {e}"),
             Self::AssetNotFound(id) => write!(f, "asset not registered: {id:?}"),
             Self::AssetAlreadyExists(id) => write!(f, "asset already registered: {id:?}"),
@@ -189,6 +202,7 @@ impl Error for LedgerError {
             Self::Store(e) => Some(e),
             Self::Selection(e) => Some(e),
             Self::Amount(e) => Some(e),
+            Self::NonPositiveAmount(_) => None,
             Self::AccountCode(e) => Some(e),
             Self::Overflow => Some(&OverflowError),
             Self::CompensationFailed { original, .. } => Some(original.as_ref()),
@@ -243,6 +257,7 @@ impl From<TransferError> for LedgerError {
         match e {
             TransferError::Amount(e) => Self::Amount(e),
             TransferError::AccountCode(e) => Self::AccountCode(e),
+            TransferError::NonPositiveAmount(a) => Self::NonPositiveAmount(a),
         }
     }
 }

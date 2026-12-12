@@ -53,6 +53,10 @@ pub struct AccountDto {
     /// Whether the account carries the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag, so
     /// its balance must not go negative. When `false` the account can overdraw.
     pub debit_must_not_exceed_credit: bool,
+    /// Whether the account carries the `CREDIT_MUST_NOT_EXCEED_DEBIT` flag, so
+    /// its balance must not go positive. When `false` the balance can rise
+    /// without bound.
+    pub credit_must_not_exceed_debit: bool,
     pub frozen: bool,
     pub closed: bool,
     pub balances: Vec<Amount>,
@@ -236,6 +240,7 @@ async fn account_dto(state: &AppState, account: &Account) -> Result<AccountDto, 
         label: account_label(account.id),
         version: account.version,
         debit_must_not_exceed_credit: account.forbids_overdraft(),
+        credit_must_not_exceed_debit: account.forbids_surplus(),
         frozen: account.is_frozen(),
         closed: account.is_closed(),
         balances,

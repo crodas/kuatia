@@ -207,7 +207,7 @@ impl Ledger {
                 funder: m.from,
                 amount: m.amount.clone(),
             });
-            builder = builder.movement(m.from, hold, m.amount.clone());
+            builder = builder.transfer(m.from, hold, m.amount.clone());
         }
         let mut md = transfer.metadata.clone();
         md.insert(
@@ -257,8 +257,8 @@ impl Ledger {
     }
 
     /// Confirm one or more legs in a single call. Each movement takes the same
-    /// `(from, to, asset, amount)` shape as [`TransferBuilder::pay`], where
-    /// `from` is the funder of the leg and `to` is its destination. Build the
+    /// shape as [`TransferBuilder::transfer`], where the debit side is the
+    /// funder of the leg and the credit side is its destination. Build the
     /// set with `TransferBuilder` and pass the [`Transfer`] it returns. Its
     /// book, user data and metadata are ignored.
     ///
@@ -531,7 +531,7 @@ impl Ledger {
         };
         let tx = TransferBuilder::new()
             .book(book)
-            .pay(hold, target, amount)
+            .transfer(hold, target, amount)
             .metadata(meta_map(&meta)?)
             .build()?;
         self.commit(tx).await
@@ -586,7 +586,7 @@ mod tests {
 
     fn pay_trade(amount: i64) -> Transfer {
         TransferBuilder::new()
-            .pay(
+            .transfer(
                 AccountId::new(1),
                 AccountId::new(2),
                 money(AssetId::new(1), amount),

@@ -31,14 +31,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(alice, ("100.00", &usd), external)
+                .transfer(external, alice, ("100.00", &usd))
                 .build()?,
         )
         .await?;
     ledger
         .commit(
             TransferBuilder::new()
-                .deposit(bob, ("90.00", &eur), external)
+                .transfer(external, bob, ("90.00", &eur))
                 .build()?,
         )
         .await?;
@@ -53,8 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Both reach the same conversion; `amount` needs the `Denominate` trait in
     // scope, which the prelude brings.
     let trade = TransferBuilder::new()
-        .movement(alice, bob, usd.amount("100.00")?)
-        .movement(bob, alice, ("90.00", &eur))
+        .transfer(alice, bob, usd.amount("100.00")?)
+        .transfer(bob, alice, ("90.00", &eur))
         .build()?;
     ledger.commit(trade).await?;
 

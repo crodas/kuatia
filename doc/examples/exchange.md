@@ -51,7 +51,7 @@ exchange_pool.book = trading_book.id;
 ```rust
 let deposit = TransferBuilder::new()
     .book(deposits_book.id)
-    .deposit(alice.id, ("100.00", &usd), bank.id)
+    .transfer(bank.id, alice.id, ("100.00", &usd))
     .build()?;
 ledger.commit(deposit).await?;
 // Alice: +$100.00
@@ -63,8 +63,8 @@ ledger.commit(deposit).await?;
 ```rust
 let trade = TransferBuilder::new()
     .book(trading_book.id)
-    .pay(alice.id, exchange_pool, ("50.00", &usd))
-    .pay(exchange_pool, alice.id, ("46.00", &eur))
+    .transfer(alice.id, exchange_pool, ("50.00", &usd))
+    .transfer(exchange_pool, alice.id, ("46.00", &eur))
     .build()?;
 ledger.commit(trade).await?;
 // Alice: $50.00 + 46.00 EUR
@@ -76,7 +76,7 @@ ledger.commit(trade).await?;
 ```rust
 let withdrawal = TransferBuilder::new()
     .book(deposits_book.id)
-    .withdraw(alice.id, ("46.00", &eur), bank.id)
+    .transfer(alice.id, bank.id, ("46.00", &eur))
     .build()?;
 ledger.commit(withdrawal).await?;
 // Alice: $50.00, 0.00 EUR

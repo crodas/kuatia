@@ -2,6 +2,9 @@
 //! other. Needs no database and no feature, so it is the shortest whole program
 //! the ledger has.
 //!
+//! Alice and Bob must never go negative, and the boundary account must, because
+//! it holds the mirror of every unit of value inside the ledger.
+//!
 //! Run with:
 //! ```sh
 //! cargo run -p kuatia --example quickstart
@@ -28,19 +31,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger.create_account(Account::new(external)).await?;
 
     ledger
-        .commit(
-            TransferBuilder::new()
-                .deposit(alice, ("100.00", &usd), external)
-                .build()?,
-        )
+        .transfer(external, alice, ("100.00", &usd), "funding-1")
         .await?;
-
     ledger
-        .commit(
-            TransferBuilder::new()
-                .pay(alice, bob, ("25.00", &usd))
-                .build()?,
-        )
+        .transfer(alice, bob, ("25.00", &usd), "order-1")
         .await?;
 
     println!("alice: {}", ledger.balance(alice, &usd).await?);

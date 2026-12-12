@@ -50,7 +50,7 @@ Entry into escrow is an ordinary payment. It is final the moment it commits:
 ```rust
 ledger.commit(
     TransferBuilder::new()
-        .pay(buyer, escrow_for(agreement), ("120.00", &usd))
+        .transfer(buyer, escrow_for(agreement), ("120.00", &usd))
         .reference("escrow-in-7001")
         .build()?,
 ).await?;
@@ -65,7 +65,7 @@ apart:
 let held = ledger.balance(escrow_for(agreement), &usd).await?;
 ledger.commit(
     TransferBuilder::new()
-        .pay(escrow_for(agreement), seller, held)   // or back to buyer
+        .transfer(escrow_for(agreement), seller, held)   // or back to buyer
         .reference("escrow-release-7001")
         .build()?,
 ).await?;

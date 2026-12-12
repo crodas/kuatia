@@ -408,13 +408,16 @@ impl CommitStore for InMemoryStore {
             }
         }
 
-        // Overdraft floor for accounts that forbid it: the projected live balance
-        // per touched (owner, asset) must stay non-negative. Computed from the
-        // surviving active rows (post-consume) plus created deltas, in Rust with
-        // checked arithmetic, segregated by subaccount.
+        // Balance floor and ceiling for accounts that carry one: the projected
+        // live balance per touched (owner, asset) must stay inside it. Computed
+        // from the surviving active rows (post-consume) plus created deltas, in
+        // Rust with checked arithmetic, segregated by subaccount.
         let consumed_set: HashSet<PostingId> = req.consume.iter().copied().collect();
         for aid in req.involved {
-            if !account_of(aid)?.forbids_overdraft() {
+            let account = account_of(aid)?;
+            let (forbids_overdraft, forbids_surplus) =
+                (account.forbids_overdraft(), account.forbids_surplus());
+            if !forbids_overdraft && !forbids_surplus {
                 continue;
             }
             let mut assets: HashSet<AssetId> = HashSet::new();
@@ -445,7 +448,7 @@ impl CommitStore for InMemoryStore {
                 )
                 .map_err(|_| overflow())?;
                 let projected = live_sum.checked_add(created_sum).map_err(|_| overflow())?;
-                if projected.is_negative() {
+                if forbids_overdraft && projected.is_negative() {
                     return Ok(CommitOutcome::Rejected(
                         CommitRejection::OverdraftExceeded {
                             account: *aid,
@@ -453,6 +456,13 @@ impl CommitStore for InMemoryStore {
                             projected,
                         },
                     ));
+                }
+                if forbids_surplus && projected.is_positive() {
+                    return Ok(CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
+                        account: *aid,
+                        asset,
+                        projected,
+                    }));
                 }
             }
         }

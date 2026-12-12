@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Ledger::transfer(debit, credit, amount, reference)` commits a
+  single-movement transfer with no builder. The reference is an argument and not
+  an option, because a transfer id is the hash of its content and a debit
+  account that permits overdraft consumes nothing, so two calls of the same
+  amount between the same pair of accounts would be one transfer and the second
+  commit would report a replay. Reach for `TransferBuilder` and
+  `Ledger::commit` for a book, a value date, or a compound entry.
+- `AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`, a balance ceiling at zero, with
+  `Account::credit_must_not_exceed_debit(id)` and `Account::forbids_surplus()`.
+  ADR-0018 recorded the missing mirror of the floor, and this closes it. Set it
+  on the account at the boundary of the ledger to say that the ledger must never
+  owe value to the outside world. It bounds the balance alone and never a
+  posting, because a positive posting is what every credit creates. That
+  asymmetry is why `Ledger::create_account` refuses both flags at once, as
+  `LedgerError::ConflictingBalanceConstraints`: the pair would leave an account
+  unable to hold a posting of either sign. The store re-checks it inside the commit
+  transaction, as `CommitRejection::SurplusExceeded`, so it is strict and not
+  best-effort. There is no migration: `accounts.flags` already held the bit and
+  `CANONICAL_VERSION` does not move.
+
 - `Ledger::compact(account, asset)` folds the live postings of one
   `(account, asset)` into a single posting of their net sum, through the same
   commit path a transfer takes. An account that permits overdraft gathered
@@ -47,6 +67,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that `TransferBuilder::reference` writes.
 
 ### Changed
+
+- `TransferBuilder` has one verb, `transfer(debit, credit, amount)`. `pay`,
+  `deposit`, `withdraw` and `movement` are gone. All four pushed the same
+  `Movement`, and three of them put the debit and the credit side in a different
+  argument position, so the name had to be read before the arguments meant
+  anything. A payment, a deposit and a withdrawal are the same call now, and the
+  balance constraint of the account on the debit side is what tells them apart.
+  A movement amount must be positive: a posting takes its sign from the side it
+  lands on, and `build` returns `TransferError::NonPositiveAmount` rather than
+  letting the commit fail as a conservation violation.
+- An account that permits overdraft no longer selects postings. Selection exists
+  to prove that an account holds what it owes, and an account with no floor has
+  nothing to prove, so resolve creates one negative posting for its whole net
+  debit and consumes nothing. Three things follow. A deposit reads one account
+  row and no postings, where it used to need the `deposit` verb's zero-net-debit
+  trick to avoid reading the largest live set in the ledger. Two deposits claim
+  no common row, so they cannot race on the double-spend guard. And a funded
+  account that permits overdraft keeps its positive postings and takes a
+  negative one beside them, so its balance is unchanged but its live set only
+  grows: `Ledger::compact` and the read-triggered fold net it. An application
+  that read `InsufficientFunds` as a credit limit must set
+  `DEBIT_MUST_NOT_EXCEED_CREDIT` instead, because only an account with that flag
+  can return it now.
+- `kuatia_core::floor_balance_keys` is `constrained_balance_keys`. It names the
+  accounts with either balance flag, so the loader, its under-fetch guard and
+  the check cannot drift.
 
 - A public function that names an account no longer takes an `AccountId`. It
   takes whatever names one: the id, a reference to it, an `Account` row, a base

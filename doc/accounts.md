@@ -78,31 +78,52 @@ a base account admits every subaccount of that account. See
 
 An account carries one balance rule, and its flags hold that rule:
 
-| State | Balance floor | Negative postings |
-|-------|--------------|-------------------|
-| default (no flag) | none | yes (overdraft allowed, unbounded) |
+| State | Balance | Negative postings |
+|-------|---------|-------------------|
+| default (no flag) | unbounded in both directions | yes |
 | `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | no |
+| `CREDIT_MUST_NOT_EXCEED_DEBIT` | `<= 0` | yes |
+| both | refused at creation | n/a |
 
-By default an account can overdraw without bound. An overdraft is a negative
-posting, which is an offset position, and the ledger assigns it to the account
-to cover a shortfall. The account's positive postings are sometimes not enough
-for a debit. The resolve step then consumes all of them and creates a negative
-posting for the remainder. The ledger records the transfer if it conserves value
-per asset.
+By default an account is unbounded. It proves nothing when it is debited, so
+resolve creates a negative posting for the whole debit and consumes none of the
+positive postings the account holds (ADR-0034). A negative posting is an offset
+position, and the ledger records the transfer if it conserves value per asset.
 
-`DEBIT_MUST_NOT_EXCEED_CREDIT` forbids this. The account's debits must never
+`DEBIT_MUST_NOT_EXCEED_CREDIT` forbids that. The account's debits must never
 exceed its credits, so its balance must not go negative and it must not hold a
 negative posting. Validation rejects any transfer that creates a negative
 posting on such an account, and any transfer that projects its balance below
-zero.
+zero. Such an account is also the only one resolve selects postings for, so it
+is the only one that can fail with `InsufficientFunds`.
 
-The convenience constructor `Account::debit_must_not_exceed_credit(id)` names
-the invariant directly, and `Account::forbids_overdraft()` reports it. There is
-no bounded "credit line" floor between the two states. The application above the
-ledger enforces a credit-line limit if it needs one.
+`CREDIT_MUST_NOT_EXCEED_DEBIT` is the mirror, and it is a ceiling at zero. The
+account's credits must never exceed its debits, so its balance must not go
+positive. Set it on the account at the boundary of the ledger to say that the
+ledger must never owe value to the outside world: no transfer can take out more
+than went in.
 
-The commit transaction re-checks the zero floor over the live rows that survive
-the spend, so the check is strict and not best-effort. Double-spend safety comes
+The ceiling bounds the balance alone, and not a posting. A positive posting is
+what every credit creates, so an account that could hold none could never
+receive value at all.
+
+`Ledger::create_account` refuses an account with both flags. A balance pinned at
+zero sounds like a clearing account, and the asymmetry above makes it an inert
+one: the floor forbids a negative posting too, so such an account could hold no
+posting of either sign and could take part in no transfer.
+`LedgerError::ConflictingBalanceConstraints` says so at creation rather than
+letting every later transfer fail.
+
+The convenience constructors `Account::debit_must_not_exceed_credit(id)` and
+`Account::credit_must_not_exceed_debit(id)` name the invariant directly, and
+`Account::forbids_overdraft()` and `Account::forbids_surplus()` report it. There
+is no bounded "credit line" floor and no bounded ceiling. The application above
+the ledger enforces a limit if it needs one. See
+[ADR-0035](adr/0035-a-balance-ceiling.md).
+
+The commit transaction re-checks a bound over the live rows that survive the
+spend, so the check is strict and not best-effort. An account with neither flag
+is not read there at all. Double-spend safety comes
 from the same transaction. The delete of a consumed live row is the atomic
 single-winner claim, so nothing can consume a posting twice. See
 [accounting-mapping.md](accounting-mapping.md) and the ADR at
@@ -222,21 +243,21 @@ it does not hold. Construct one with
 
 ### Overdraft-permitting accounts (default)
 
-An ordinary `Account::new(id)` can go negative without bound. This covers:
+An ordinary `Account::new(id)` is unbounded in both directions. This covers:
 
 - **Issuance and system balance**: a revenue, COGS or fee account, or an
   internal account that holds an offset position.
-- **Ledger boundary**: the counterparty in a deposit and in a withdrawal, where
-  value enters or leaves the ledger. It takes on a negative balance to offset
-  the value that the ledger credits elsewhere. This is normal and not a bug.
+- **Ledger boundary**: the counterparty of the transfer that brings value into
+  the ledger or takes it out. It takes on a negative balance to offset the value
+  that the ledger credits elsewhere. This is normal and not a bug. Add
+  `CREDIT_MUST_NOT_EXCEED_DEBIT` to state that its balance must stay there.
 - **Credit-like accounts**: an account whose balance can go below zero. The
   ledger enforces no upper bound on the overdraft. A specific credit limit is
   the application's responsibility.
 
-The positive postings of such an account are sometimes not enough for a debit. A
-negative posting then covers the shortfall.
-
-Such an account also collects postings that nothing consumes. Selection consumes positive postings alone, so the negative ones stay, and a deposit nets to zero on a boundary account, so selection never visits it at all. Its live set grows with every transfer that touches it. `ledger.compact(account, asset)` folds that set into one posting of its net sum, and a balance read compacts on its own once the set is past `compaction_threshold`. The fold moves no money. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md) and the compaction section of [architecture.md](architecture.md#compaction).
+Such an account collects postings that nothing consumes. Resolve never selects
+for it, so its own debits add a negative posting rather than spending a positive
+one, and its live set grows with every transfer that touches it. `ledger.compact(account, asset)` folds that set into one posting of its net sum, and a balance read compacts on its own once the set is past `compaction_threshold`. The fold moves no money. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md) and the compaction section of [architecture.md](architecture.md#compaction).
 
 ## Accounts carry no accounting class
 

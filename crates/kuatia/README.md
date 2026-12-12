@@ -21,20 +21,28 @@ Build transfers with `TransferBuilder`, then commit them:
 ```rust
 let usd = ledger.asset("USD", "$", 2).await?;
 let transfer = TransferBuilder::new()
-    .deposit(alice, ("100.00", &usd), bank)
+    .transfer(bank, alice, ("100.00", &usd))
     .build()?;
 let receipt = ledger.commit(transfer).await?;
 ```
 
-Every verb takes one `amount`, which carries the asset it is denominated in, so
-`build()` is where a bad amount surfaces.
+There is one verb. A payment, a funding and a withdrawal are the same call, and
+what tells them apart is the balance constraint of the account on the debit
+side. The amount carries the asset it is denominated in, so `build()` is where a
+bad amount surfaces.
 
 | Builder method | Description |
 |---------------|-------------|
-| `.pay(from, to, amount)` | Transfer with automatic posting selection and change |
-| `.deposit(to, amount, external)` | Fund an account from an external source |
-| `.withdraw(from, amount, external)` | Send value to an external destination |
-| `.movement(from, to, amount)` | Raw movement for custom operations |
+| `.transfer(debit, credit, amount)` | One movement: value leaves `debit` and arrives at `credit` |
+| `.reference(text)` | The caller's own reference, which makes a repeatable transfer its own transfer |
+| `.book(id)`, `.value_date(day)`, `.metadata(map)` | The rest of the entry |
+| `.build()` | The transfer, or the first argument that failed to convert |
+
+A single-movement transfer needs no builder:
+
+```rust
+ledger.transfer(alice, bob, ("25.00", &usd), "order-91").await?;
+```
 
 ### Commit
 
@@ -46,7 +54,7 @@ Every commit is **atomic** — one store transaction:
   state in the pure core, then calls `store.commit_envelope(..)`, which in one
   transaction spends the consumed postings, inserts the created ones, stores the
   transfer, and appends the committed event — re-checking double-spend,
-  freeze/close, and the overdraft floor inside it.
+  freeze/close, and the balance floor and ceiling inside it.
 - `reverse(id)` — builds a reversal envelope and runs the same path.
 
 A domain refusal (double-spend, frozen, closed, overdraft) comes back as a typed
@@ -82,8 +90,8 @@ commits them in order and reverses the committed ones LIFO on failure:
 use kuatia::workflow::run_transfers;
 
 let receipts = run_transfers(&ledger, &[
-    TransferBuilder::new().deposit(alice, ("100.00", &usd), bank).build()?,
-    TransferBuilder::new().pay(alice, bob, ("40.00", &usd)).build()?,
+    TransferBuilder::new().transfer(bank, alice, ("100.00", &usd)).build()?,
+    TransferBuilder::new().transfer(alice, bob, ("40.00", &usd)).build()?,
 ])
 .await?;
 ```
@@ -104,7 +112,7 @@ The rest in [`examples/`](examples/) open a real SQLite-backed ledger with
 cargo run -p kuatia --features sqlite --example create_accounts   # user/system/external accounts
 cargo run -p kuatia --features sqlite --example fund_and_trade    # fund two assets, then swap
 cargo run -p kuatia --features sqlite --example withdraw          # withdraw out of the ledger
-cargo run -p kuatia --features sqlite --example overdraft         # the shortfall posting
+cargo run -p kuatia --features sqlite --example overdraft         # the two balance constraints
 cargo run -p kuatia --features sqlite --example inflight_hold     # authorize, confirm, void
 cargo run -p kuatia --features sqlite --example escrow            # per-agreement subaccounts
 ```

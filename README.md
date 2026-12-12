@@ -93,19 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ledger.create_account(Account::new(external)).await?;
 
     ledger
-        .commit(
-            TransferBuilder::new()
-                .deposit(alice, ("100.00", &usd), external)
-                .build()?,
-        )
+        .transfer(external, alice, ("100.00", &usd), "funding-1")
         .await?;
-
     ledger
-        .commit(
-            TransferBuilder::new()
-                .pay(alice, bob, ("25.00", &usd))
-                .build()?,
-        )
+        .transfer(alice, bob, ("25.00", &usd), "order-1")
         .await?;
 
     println!("alice: {}", ledger.balance(alice, &usd).await?);

@@ -13,7 +13,7 @@
 # Examples
 
 - [Examples](examples/README.md)
-  - [Overdraft and the shortfall posting](examples/overdraft.md)
+  - [The two balance constraints](examples/overdraft.md)
   - [Currency exchange](examples/exchange.md)
   - [Retail point of sale](examples/retail.md)
   - [Runnable programs](examples/runnable.md)
@@ -93,4 +93,9 @@
     accounts](adr/0031-every-read-is-account-scoped.md)
   - [0032: Compaction: fold an account's live postings into
     one](adr/0032-compaction-of-an-accounts-live-postings.md)
+  - [0033: One verb for a transfer](adr/0033-one-transfer-verb.md)
+  - [0034: An account with no floor mints its offset instead of selecting
+    postings](adr/0034-mint-the-offset-for-an-unfloored-account.md)
+  - [0035: A balance ceiling: credits must not exceed
+    debits](adr/0035-a-balance-ceiling.md)
   - [ADR template](adr/template.md)

@@ -22,7 +22,7 @@ A movement is the fundamental unit. A caller states one as an
 
 ```rust
 TransferBuilder::new()
-    .pay(from, to, ("50.00", usd))
+    .transfer(debit, credit, ("50.00", usd))
     .build()?
 ```
 
@@ -37,9 +37,13 @@ The stored movement holds the same thing:
 struct Movement {
     from: AccountId,  // account being debited
     to: AccountId,    // account being credited
-    amount: Amount,   // negative for the offset leg of a deposit
+    amount: Amount,   // always positive
 }
 ```
+
+The amount is always positive. The sign of a posting comes from the side it
+lands on, so a caller never writes one, and `build` refuses an amount that is
+zero or negative.
 
 An amount serializes with its asset's definition beside the value. So a stored
 movement reads back whole, and nothing has to consult the registry (ADR-0029).
@@ -47,13 +51,17 @@ The content address is the exception. It hashes the asset's id and the value
 alone. So a code or a symbol that someone writes differently cannot re-identify
 a transfer.
 
-Every operation is one or more movements, and that holds for pay, deposit and
-withdraw. The resolve step aggregates the net debit per (account, asset) pair.
-It then selects postings only for an account with a positive net debit.
+Every operation is one or more movements. The resolve step aggregates the net
+debit per (account, asset) pair, and it then selects postings for a pair that
+owes value and forbids overdraft.
 
-## Operations
+## The verb
 
-Every verb takes one `amount`, which is anything that converts into an
+There is one verb. A payment, a deposit and a withdrawal are the same call, and
+what tells them apart is the balance constraint of the account on the debit side
+(ADR-0033).
+
+It takes one `amount`, which is anything that converts into an
 [`Amount`](glossary.md#amount):
 
 | Written | Means |
@@ -72,13 +80,11 @@ The value comes first. A person speaks the money in that order. `usd` is an
 import. A conversion that fails waits until `build`, which is the reason the `?`
 sits there.
 
-### Pay
-
-Transfer value between two accounts.
+### A transfer
 
 ```rust
 TransferBuilder::new()
-    .pay(from, to, amount)
+    .transfer(debit, credit, amount)
     .build()?
 ```
 
@@ -88,67 +94,70 @@ Produces one movement:
 |------|----|-------|--------|
 | A | B | USD | 50 |
 
-Resolve selects postings from A to cover 50 and creates a +50 posting on B. It
-returns change to A if the selected postings exceed 50.
+What resolve does with it depends on account A alone:
 
-### Deposit
+| A forbids overdraft | What resolve does |
+|---|---|
+| yes | Selects postings from A to cover 50, and returns the change to A. Fails with `InsufficientFunds` when the postings do not cover it. |
+| no | Creates a -50 posting on A and consumes nothing. |
 
-Fund an account from a boundary source account. The source is an ordinary
-account that permits overdraft, which means an account without the
-`DEBIT_MUST_NOT_EXCEED_CREDIT` flag. So it can hold the negative offset posting.
-The operation creates an offset posting on the source and a credit on the
-target.
+Either way it creates a +50 posting on B.
+
+### The one-line form
+
+A transfer of one movement needs no builder:
 
 ```rust
-TransferBuilder::new()
-    .deposit(to, amount, external)
-    .build()?
+ledger.transfer(debit, credit, ("50.00", &usd), "order-91").await?;
 ```
 
-Produces two movements:
+The reference is not optional here. A transfer id is the hash of its content,
+and a debit account that permits overdraft consumes nothing, so two calls of the
+same amount between the same pair of accounts are one transfer and the second
+commit reports a replay. See [Identity](#identity-and-the-reference) below. Use
+`TransferBuilder` and `ledger.commit` for a book, a value date, or more than one
+movement in one atomic entry.
 
-| from | to | asset | amount |
-|------|----|-------|--------|
-| external | external | USD | -100 |
-| external | to | USD | +100 |
+### A payment
 
-The first movement creates a -100 offset posting on the external account. The
-second creates a +100 posting on the target account.
+Both accounts forbid overdraft, so both must hold what they spend.
 
-Net debit on the external account: -100 + 100 = **0**. No posting selection is
-necessary, because the operation creates the offset directly.
+```rust
+ledger.transfer(alice, bob, ("50.00", &usd), "order-91").await?;
+```
+
+Resolve selects postings from Alice to cover 50 and creates a +50 posting on
+Bob. It returns the change to Alice when the selected postings exceed 50.
+
+### A deposit
+
+The debit account is the boundary of the ledger, where value enters. It is an
+ordinary account that permits overdraft, which means an account without the
+`DEBIT_MUST_NOT_EXCEED_CREDIT` flag.
+
+```rust
+ledger.transfer(external, alice, ("100.00", &usd), "deposit-1").await?;
+```
+
+The external account proves nothing, so resolve creates a -100 posting on it
+and a +100 posting on Alice, and it consumes nothing.
 
 Conservation: created sum = -100 + 100 = 0. Consumed sum = 0. Both sides
-balance.
+balance (ADR-0034).
 
-### Withdraw
+This reads no postings at all. The boundary account holds the largest live set
+in the ledger, and nothing in the deposit path touches it.
 
-Move value from an account to an external destination.
+### A withdrawal
 
-```rust
-TransferBuilder::new()
-    .withdraw(from, amount, external)
-    .build()?
-```
-
-Produces one movement:
-
-| from | to | asset | amount |
-|------|----|-------|--------|
-| A | external | USD | 50 |
-
-Resolve selects postings from A to cover 50, creates a +50 posting on the
-external account, and returns change to A.
-
-### Raw movement
-
-For an operation that does not fit the convenience methods:
+The same call with the boundary account on the credit side.
 
 ```rust
-TransferBuilder::new()
-    .movement(from, to, amount)
-    .build()?
+ledger.transfer(alice, external, ("30.00", &usd), "withdrawal-1").await?;
 ```
+
+Resolve selects postings from Alice to cover 30, creates a +30 posting on the
+external account, and returns the change to Alice.
 
 ## Resolve Algorithm
 
@@ -162,24 +171,26 @@ For each movement:
    `payer: Some(from)` when `from != to`.
 2. Add the movement's amount into a net debit map, keyed by `(from, asset)`.
 
-### Pass 2: Select postings for accounts with positive net debit
+### Pass 2: Pay each debit
+
+Selection exists to prove that an account holds what it owes, so only an account
+with a floor runs it (ADR-0034).
 
 For each `(account, asset)` pair where the net debit is above 0:
-1. Query the live postings for that account and that asset.
-2. The positive postings sometimes cover the net debit. Then run a greedy
-   largest-first selection and compute `change = selected sum − net debit`. If
-   the change is above 0, create a change posting that returns the remainder to
-   the account.
-3. The positive postings are sometimes **not enough**:
-   - For an account that permits overdraft, which has no
-     `DEBIT_MUST_NOT_EXCEED_CREDIT` flag: consume every positive posting. Then
-     create a **negative posting** for the shortfall,
-     `net_debit − total_positive`.
-   - For an account that forbids overdraft, which is an account with the flag:
-     fail with `InsufficientFunds`.
 
-A pair with a net debit of 0 or below needs no posting selection, so resolve
-skips it. In a deposit, the account that permits overdraft is one such pair.
+1. Read the flag of the account. An account absent from the loaded set counts as
+   one that forbids overdraft, so an under-fetch refuses the transfer and never
+   mints value.
+2. The account permits overdraft, which means it has no
+   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. Then create one **negative posting** for
+   the whole net debit and consume nothing. This reads no postings.
+3. The account forbids overdraft. Then query its live postings for that asset.
+   - The positive postings cover the net debit: run a greedy largest-first
+     selection and compute `change = selected sum − net debit`. Create a change
+     posting for a change above 0, which returns the remainder to the account.
+   - The positive postings do not cover it: fail with `InsufficientFunds`.
+
+A pair with a net debit of 0 or below needs no work at all, so resolve skips it.
 
 ### Aggregation benefit
 
@@ -206,7 +217,7 @@ The envelope is content-addressed. Its `TransferId` is the double-SHA-256 of its
 canonical binary serialization. This gives idempotency, because a second commit
 of the same envelope returns the cached receipt. It also gives tamper evidence.
 
-## Transfer identity: give every distinct transfer a reference
+## Identity and the reference
 
 The id is the hash of the content, so two transfers with identical content **are
 one transfer**. The second commit returns the receipt of the first one and
@@ -217,19 +228,23 @@ content, and the second payment consumes what the first one left behind. So two
 payments of the same amount to the same account are two transfers, and the
 caller does nothing to make that true.
 
-A transfer that consumes nothing cannot distinguish itself. A deposit creates
-value at the boundary, so two deposits of the same amount to the same account
-are byte-identical. The ledger discards the second one as a replay. The same
-holds for any issuance.
+A transfer that consumes nothing cannot distinguish itself. A debit account
+that permits overdraft mints its posting instead of spending one, so two
+transfers of the same amount out of it into the same account are byte-identical.
+The ledger discards the second one as a replay. That covers every deposit and
+every issuance.
 
 Set `reference` on anything that can legitimately repeat:
 
 ```rust
 let top_up = TransferBuilder::new()
-    .deposit(alice, ("50.00", usd), bank)
-    .reference("top-up-8f21c4")   // this payment, not the last identical one
+    .transfer(bank, alice, ("50.00", usd))
+    .reference("top-up-8f21c4")   // this top-up, not the last identical one
     .build()?;
 ```
+
+`ledger.transfer` takes the reference as an argument, so the one-line form
+cannot omit it.
 
 Read the other way, this is retry safety. Repeat the same reference, and a
 redelivered request collapses onto the transfer it already committed. That is
@@ -257,7 +272,7 @@ are all such entries:
 
 ```rust
 let correction = TransferBuilder::new()
-    .pay(alice, bob, (amount, usd))
+    .transfer(alice, bob, (amount, usd))
     .value_date(ValueDate::new(2026, 11, 20)?)
     .build()?;
 ```
@@ -268,7 +283,7 @@ method itself infallible.
 
 The value date is part of the content address, so two entries that differ only
 in the day they take effect are two transfers. That closes the duplicate trap
-above for a dated entry, because a backdated deposit repeats safely without a
+above for a dated entry, because a backdated funding repeats safely without a
 reference.
 
 It also means that nothing can correct a value date in place. The ledger
@@ -287,15 +302,15 @@ The `TransferBuilder` gives a fluent API for the construction of a transfer:
 
 ```rust
 let transfer = TransferBuilder::new()
-    .deposit(alice, (1000, usd), bank)
-    .pay(alice, bob, (200, usd))
+    .transfer(bank, alice, (1000, usd))
+    .transfer(alice, bob, (200, usd))
     .book(sales_book)
     .metadata(metadata)
     .build()?;
 ```
 
-One transfer can hold several movements of different types, and all of them run
-atomically. A transfer with several movements is a compound journal entry. See
+One transfer can hold several movements, and all of them run atomically. A
+transfer with several movements is a compound journal entry. See
 [journaling.md](journaling.md).
 
 ## Commit Path
@@ -309,8 +324,8 @@ core, then hands the result to `CommitStore::commit_envelope`. That is one
 transaction, and it spends the consumed postings, inserts the created ones,
 stores the transfer and appends the event.
 
-The transaction re-checks double-spend, freeze and close, and the overdraft
-floor inside itself. So those guards are strict rather than best-effort
+The transaction re-checks double-spend, freeze and close, and the balance floor
+and ceiling inside itself. So those guards are strict rather than best-effort
 (ADR-0023).
 
 `ledger.commit_envelope(envelope)` takes the same path for an envelope that you
@@ -355,8 +370,9 @@ These are the validation steps:
 8. Negative postings forbidden only on an account that forbids overdraft, which
    is an account with the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that
    permits overdraft can hold one
-9. Balance-constraint enforcement: for an account that forbids overdraft, the
-   projected balance stays `>= 0`
+9. Balance-constraint enforcement. For an account that forbids overdraft, the
+   projected balance stays `>= 0`. For an account that forbids a surplus, which
+   is one with the `CREDIT_MUST_NOT_EXCEED_DEBIT` flag, it stays `<= 0`
 
 Steps 1-7 run in the pure core before the write. `store.commit_envelope(..)`
 then applies the effects in one transaction, and that transaction re-checks the
@@ -365,12 +381,14 @@ stateful guards inside itself. The guards are:
 - Double-spend. The delete of a consumed live posting is the atomic
   single-winner claim.
 - Freeze and close.
-- The zero floor of an account that forbids overdraft, which is steps 8 and 9.
-  It is one exact aggregate over the post-commit live rows.
+- The floor and the ceiling of an account that carries one, which is steps 8
+  and 9. Each is one exact aggregate over the post-commit live rows. An account
+  with neither flag is not read at all.
 
-The checks and the writes share the transaction, so the floor is **strict** and
-not best-effort. Two transfers cannot both pass and together push an account
-below zero (ADR-0023, which supersedes the best-effort floor of ADR-0003). A
+The checks and the writes share the transaction, so a balance bound is
+**strict** and not best-effort. Two transfers cannot both pass and together push
+an account past it (ADR-0023, which supersedes the best-effort floor of
+ADR-0003). A
 crash leaves no half-applied state, so there is no write-ahead record and no
 recovery. See `crates/kuatia/tests/concurrency.rs` for the asserted guarantees,
 and [architecture.md](architecture.md).

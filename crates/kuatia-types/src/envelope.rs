@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn reference_reads_back_what_the_builder_wrote() {
         let transfer = TransferBuilder::new()
-            .pay(AccountId::new(1), AccountId::new(2), (100, &usd()))
+            .transfer(AccountId::new(1), AccountId::new(2), (100, &usd()))
             .reference("sale_document:7")
             .build()
             .expect("amounts convert");

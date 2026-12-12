@@ -59,14 +59,14 @@ async fn setup_ledger() -> Arc<Ledger> {
 
 fn deposit(to: impl Into<AccountId>, amount: i64) -> Transfer {
     TransferBuilder::new()
-        .deposit(to, money(usd(), amount), 99)
+        .transfer(99, to, money(usd(), amount))
         .build()
         .unwrap()
 }
 
 fn pay(from: impl Into<AccountId>, to: impl Into<AccountId>, amount: i64) -> Transfer {
     TransferBuilder::new()
-        .pay(from, to, money(usd(), amount))
+        .transfer(from, to, money(usd(), amount))
         .build()
         .unwrap()
 }

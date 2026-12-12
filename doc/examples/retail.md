@@ -64,7 +64,7 @@ bank.flags |= BANK;
 ```rust
 let receipt = TransferBuilder::new()
     .book(inventory_book.id)
-    .pay(world, warehouse.id, ("50.000", &product_a))
+    .transfer(world, warehouse.id, ("50.000", &product_a))
     .build()?;
 ledger.commit(receipt).await?;
 // Warehouse: +50.000 rice
@@ -77,13 +77,13 @@ ledger.commit(receipt).await?;
 let sale = TransferBuilder::new()
     .book(sales_book.id)
     // Move product from warehouse to customer (consumed by sale)
-    .pay(warehouse.id, customer.id, ("2.000", &product_a))
+    .transfer(warehouse.id, customer.id, ("2.000", &product_a))
     // Customer pays cash
-    .pay(customer.id, cash_register.id, ("30000", &gs))
+    .transfer(customer.id, cash_register.id, ("30000", &gs))
     // Record revenue
-    .pay(world, revenue.id, ("30000", &gs))
+    .transfer(world, revenue.id, ("30000", &gs))
     // Record COGS (cost was 10,000 Gs per unit)
-    .pay(world, cogs.id, ("20000", &gs))
+    .transfer(world, cogs.id, ("20000", &gs))
     .build()?;
 ledger.commit(sale).await?;
 ```
@@ -93,7 +93,7 @@ ledger.commit(sale).await?;
 ```rust
 let deposit = TransferBuilder::new()
     .book(banking_book.id)
-    .pay(cash_register.id, bank.id, ("30000", &gs))
+    .transfer(cash_register.id, bank.id, ("30000", &gs))
     .build()?;
 ledger.commit(deposit).await?;
 ```

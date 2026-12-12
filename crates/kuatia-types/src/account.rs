@@ -8,9 +8,10 @@ bitflags::bitflags! {
     /// Lifecycle and balance-constraint flags for an [`Account`].
     ///
     /// Bits 0 to 7 are the system range. Bits 0 to 2 are the lifecycle
-    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), and bit 3 is the balance constraint
-    /// (`DEBIT_MUST_NOT_EXCEED_CREDIT`). Bits 4 to 7
-    /// (`RESERVED_4..RESERVED_7`) are held for a future system flag.
+    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), and bits 3 and 4 are the two balance
+    /// constraints (`DEBIT_MUST_NOT_EXCEED_CREDIT`,
+    /// `CREDIT_MUST_NOT_EXCEED_DEBIT`). Bits 5 to 7
+    /// (`RESERVED_5..RESERVED_7`) are held for a future system flag.
     ///
     /// Bits 8 to 31 are the user range (`USER_0..USER_23`). Combine them with
     /// [`BookPolicy::allowed_flags`](crate::BookPolicy::allowed_flags) to scope
@@ -37,8 +38,21 @@ bitflags::bitflags! {
         /// shortfall, and the ledger records the transfer if it conserves value
         /// per asset.
         const DEBIT_MUST_NOT_EXCEED_CREDIT = 1 << 3;
-        /// Reserved for a future system flag; not for user assignment.
-        const RESERVED_4 = 1 << 4;
+        /// The credits of the account must never exceed its debits. Its balance
+        /// must not go positive, which is a ceiling at zero and the mirror of
+        /// the flag above.
+        ///
+        /// Set it on the account at the boundary of the ledger to say that the
+        /// ledger must never owe value to the outside world: no transfer can
+        /// take out more than went in. Never set both flags: the floor forbids
+        /// a negative posting as well as a negative balance, so an account with
+        /// both could hold no posting of either sign, and
+        /// `Ledger::create_account` refuses one.
+        ///
+        /// Unlike the floor, this is a rule on the balance alone and not on a
+        /// posting. A positive posting is what every credit creates, so an
+        /// account that could hold none could never receive value at all.
+        const CREDIT_MUST_NOT_EXCEED_DEBIT = 1 << 4;
         /// Reserved for a future system flag; not for user assignment.
         const RESERVED_5 = 1 << 5;
         /// Reserved for a future system flag; not for user assignment.
@@ -103,8 +117,9 @@ pub struct Account {
     pub id: AccountId,
     /// Version number, one higher on each append, and 1 at creation.
     pub version: u64,
-    /// Lifecycle and balance-constraint flags. The balance constraint lives in
-    /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`].
+    /// Lifecycle and balance-constraint flags. The two balance constraints are
+    /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] and
+    /// [`AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`].
     pub flags: AccountFlags,
     /// Book this entity belongs to.
     pub book: BookId,
@@ -145,12 +160,29 @@ impl Account {
         account
     }
 
+    /// A version-1 account whose credits must never exceed its debits, so its
+    /// balance must not go positive. Equivalent to `Account::new(id)` with
+    /// [`AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`] set.
+    pub fn credit_must_not_exceed_debit(id: impl Into<AccountId>) -> Self {
+        let mut account = Self::new(id);
+        account.flags |= AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT;
+        account
+    }
+
     /// Whether this account forbids overdraft, which means it carries the
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] flag. When `false`, the
     /// default, the account can overdraw without bound.
     pub fn forbids_overdraft(&self) -> bool {
         self.flags
             .contains(AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT)
+    }
+
+    /// Whether this account forbids a surplus, which means it carries the
+    /// [`AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`] flag. When `false`, the
+    /// default, the balance can rise without bound.
+    pub fn forbids_surplus(&self) -> bool {
+        self.flags
+            .contains(AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT)
     }
 
     /// Returns `true` if the account has the `FROZEN` flag set.
@@ -242,5 +274,36 @@ mod tests {
     #[test]
     fn debit_must_not_exceed_credit_bit_is_bit_3() {
         assert_eq!(AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT.bits(), 1 << 3);
+    }
+
+    #[test]
+    fn credit_must_not_exceed_debit_bit_is_bit_4() {
+        assert_eq!(AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT.bits(), 1 << 4);
+    }
+
+    #[test]
+    fn credit_must_not_exceed_debit_sets_the_flag() {
+        let id = AccountId::new(100);
+        let acc = Account::credit_must_not_exceed_debit(id);
+        assert!(acc.forbids_surplus());
+        assert!(!acc.forbids_overdraft());
+        let mut expected = Account::new(id);
+        expected.flags |= AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT;
+        assert_eq!(acc, expected);
+    }
+
+    #[test]
+    fn the_two_constraints_are_independent_bits() {
+        // The record can hold both. `Ledger::create_account` is what refuses
+        // the pair, because the combination leaves an account inert.
+        let mut acc = Account::debit_must_not_exceed_credit(AccountId::new(101));
+        acc.flags |= AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT;
+        assert!(acc.forbids_overdraft());
+        assert!(acc.forbids_surplus());
+    }
+
+    #[test]
+    fn new_account_allows_a_surplus_by_default() {
+        assert!(!Account::new(AccountId::new(102)).forbids_surplus());
     }
 }

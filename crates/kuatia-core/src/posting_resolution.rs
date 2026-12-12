@@ -6,14 +6,13 @@
 //! 1. [`draft_movements`] aggregates movements into output postings and
 //!    per-(account, asset) net debits. It tells the async layer exactly which
 //!    postings to load and which accounts to fetch.
-//! 2. [`resolve_envelope`] selects postings for each debit, computes change,
-//!    and covers an overdraft shortfall with a negative offset posting. The
-//!    [`Account::forbids_overdraft`] flag says whether an account can overdraw,
-//!    and validation reads the same accessor, so the two passes cannot
-//!    disagree.
+//! 2. [`resolve_envelope`] mints the offset posting for a debit account that
+//!    permits overdraft, and selects postings and computes change for one that
+//!    forbids it. The [`Account::forbids_overdraft`] flag decides which, and
+//!    validation reads the same accessor, so the two passes cannot disagree.
 //!
 //! The async ledger loads state; this module decides. The change branch and the
-//! shortfall branch are the parts a property test is most worth on. Here a test
+//! mint branch are the parts a property test is most worth on. Here a test
 //! reaches them with no store at all.
 
 use std::collections::HashMap;
@@ -34,11 +33,10 @@ use kuatia_types::{
 
 /// Available postings do not cover a requested amount.
 ///
-/// When a caller uses `pay` or `withdraw` they specify an amount, not which
-/// postings to consume. Selection picks the postings; when a non-overdraft
-/// account cannot cover the amount it fails with this. Selection has this one
-/// failure mode, so it is a struct, not an enum; overflow is reported
-/// separately by [`ResolveError`].
+/// A caller names an amount, not the postings to consume. Selection picks them,
+/// and an account that forbids overdraft and cannot cover the amount fails with
+/// this. Selection has this one failure mode, so it is a struct and not an
+/// enum; overflow is reported separately by [`ResolveError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsufficientFunds {
     /// What the eligible postings came to. Carries the asset, so the pair below
@@ -175,25 +173,29 @@ pub struct ResolveInput<'a> {
     /// `debits` drive selection.
     pub draft: MovementDraft,
     /// Active postings available for the (account, asset) of each debit. An
-    /// absent or empty entry means no positive postings to draw on.
+    /// absent or empty entry means no positive postings to draw on. A debit
+    /// account that permits overdraft needs no entry at all.
     pub available: &'a HashMap<(AccountId, AssetId), Vec<Posting>>,
-    /// The debit accounts, keyed by id. A debit short of positive postings gets
-    /// a negative offset posting only if its account permits overdraft. Such an
-    /// account does *not* carry `DEBIT_MUST_NOT_EXCEED_CREDIT`, read through
-    /// [`Account::forbids_overdraft`]. An account that forbids overdraft fails
-    /// with [`InsufficientFunds`] instead.
-    ///
-    /// This is the same flag validation reads, so resolve and validate cannot
-    /// disagree. An absent account counts as one that forbids overdraft, so an
-    /// unknown account never gets an offset posting.
+    /// The debit accounts, keyed by id. The flag of each one decides whether it
+    /// mints its offset posting or selects from `available`. It is read through
+    /// [`Account::forbids_overdraft`], the same accessor validation reads, so
+    /// resolve and validate cannot disagree. An absent account counts as one
+    /// that forbids overdraft, so an unknown account never mints value.
     pub accounts: &'a HashMap<AccountId, Account>,
 }
 
-/// Pass 2: for each debit, select postings and compute change. For an overdraft
-/// account short of funds, consume every positive posting instead, and create a
-/// negative offset posting for the shortfall. The floor is enforced later, in
-/// validation. Returns the concrete envelope with no account snapshots pinned;
-/// the caller pins them.
+/// Pass 2: turn each debit into the postings that pay it.
+///
+/// Selection exists to prove that an account holds what it owes. An account
+/// that permits overdraft has nothing to prove, so it mints the negative
+/// counterpart of the whole debit and consumes nothing, and the envelope then
+/// conserves value as zero against zero. An account that forbids overdraft
+/// selects its positive postings largest-first and takes back the change, and
+/// it fails with [`InsufficientFunds`] when they do not cover the debit.
+///
+/// The floor itself is enforced later, in validation and again inside the
+/// commit transaction. Returns the concrete envelope with no account snapshots
+/// pinned, because the caller pins them.
 pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveError> {
     let ResolveInput {
         transfer,
@@ -213,6 +215,19 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
         // which two assets have no answer for.
         let owed = internals::cent(&debit.amount);
         let asset = debit.amount.asset();
+
+        let permits_overdraft = accounts
+            .get(&debit.account)
+            .is_some_and(|a| !a.forbids_overdraft());
+        if permits_overdraft {
+            creates.push(NewPosting {
+                owner: debit.account,
+                amount: Amount::from((owed.checked_neg()?, asset)),
+                payer: None,
+            });
+            continue;
+        }
+
         let avail: &[Posting] = available
             .get(&(debit.account, debit.asset()))
             .map(Vec::as_slice)
@@ -223,61 +238,38 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
                 .filter(|p| internals::cent(&p.amount).is_positive())
                 .map(|p| internals::cent(&p.amount)),
         )?;
+        if total_positive < owed {
+            return Err(ResolveError::Selection(InsufficientFunds {
+                available: Amount::from((total_positive, Arc::clone(asset))),
+                requested: debit.amount.clone(),
+            }));
+        }
 
-        if total_positive >= owed {
-            // Enough positive postings: greedily take them largest-first to
-            // minimise the number consumed (and therefore the change postings
-            // created), summing as we go so we stop once the debit is covered.
-            let mut candidates: Vec<&Posting> = avail
-                .iter()
-                .filter(|p| internals::cent(&p.amount).is_positive())
-                .collect();
-            candidates.sort_by_key(|p| std::cmp::Reverse(internals::cent(&p.amount)));
+        // Enough positive postings: greedily take them largest-first to
+        // minimise the number consumed (and therefore the change postings
+        // created), summing as we go so we stop once the debit is covered.
+        let mut candidates: Vec<&Posting> = avail
+            .iter()
+            .filter(|p| internals::cent(&p.amount).is_positive())
+            .collect();
+        candidates.sort_by_key(|p| std::cmp::Reverse(internals::cent(&p.amount)));
 
-            let mut consumed_sum = Cent::ZERO;
-            for posting in candidates {
-                consumes.push(posting.id);
-                consumed_sum = consumed_sum.checked_add(internals::cent(&posting.amount))?;
-                if consumed_sum >= owed {
-                    break;
-                }
+        let mut consumed_sum = Cent::ZERO;
+        for posting in candidates {
+            consumes.push(posting.id);
+            consumed_sum = consumed_sum.checked_add(internals::cent(&posting.amount))?;
+            if consumed_sum >= owed {
+                break;
             }
+        }
 
-            let change = consumed_sum.checked_sub(owed)?;
-            if change.is_positive() {
-                creates.push(NewPosting {
-                    owner: debit.account,
-                    amount: Amount::from((change, asset)),
-                    payer: None,
-                });
-            }
-        } else {
-            // Not enough positive postings. An account that permits overdraft
-            // covers the shortfall with a negative posting (an offset position);
-            // one that forbids it, or an unknown account, fails. The decision is
-            // the account's own flag, the same one validation reads.
-            let permits_overdraft = accounts
-                .get(&debit.account)
-                .is_some_and(|a| !a.forbids_overdraft());
-            if permits_overdraft {
-                let positives: Vec<PostingId> = avail
-                    .iter()
-                    .filter(|p| internals::cent(&p.amount).is_positive())
-                    .map(|p| p.id)
-                    .collect();
-                consumes.extend_from_slice(&positives);
-                let shortfall = owed.checked_sub(total_positive)?;
-                creates.push(NewPosting {
-                    owner: debit.account,
-                    amount: Amount::from((shortfall.checked_neg()?, asset)),
-                    payer: None,
-                });
-            } else {
-                return Err(ResolveError::Selection(InsufficientFunds {
-                    available: Amount::from((total_positive, Arc::clone(asset))),
-                    requested: debit.amount.clone(),
-                }));
-            }
+        let change = consumed_sum.checked_sub(owed)?;
+        if change.is_positive() {
+            creates.push(NewPosting {
+                owner: debit.account,
+                amount: Amount::from((change, asset)),
+                payer: None,
+            });
         }
     }
 
@@ -324,7 +316,7 @@ mod tests {
 
     fn pay(from: AccountId, to: AccountId, amount: i64) -> Transfer {
         TransferBuilder::new()
-            .pay(from, to, money(AssetId::new(1), Cent::from(amount)))
+            .transfer(from, to, money(AssetId::new(1), Cent::from(amount)))
             .build()
             .unwrap()
     }
@@ -498,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn overdraft_covers_shortfall_with_offset_posting() {
+    fn an_overdraft_account_mints_the_whole_debit_and_keeps_its_postings() {
         let transfer = pay(acct(1), acct(2), 100);
         let draft = draft_movements(&transfer).unwrap();
         let available =
@@ -511,22 +503,19 @@ mod tests {
             accounts: &accounts,
         })
         .unwrap();
-        // The single positive posting is consumed.
-        assert_eq!(env.consumes().len(), 1);
-        // A negative offset posting covers the 70 shortfall on the payer.
+        // The payer proves nothing, so its 30 posting survives untouched.
+        assert!(env.consumes().is_empty());
         let offset: Vec<_> = env
             .creates()
             .iter()
             .filter(|p| p.owner == acct(1))
             .collect();
         assert_eq!(offset.len(), 1);
-        assert_eq!(offset[0].amount.minor_units(), -70);
+        assert_eq!(offset[0].amount.minor_units(), -100);
     }
 
     #[test]
-    fn overdraft_covers_full_shortfall_with_no_positives() {
-        // With no positive postings at all, an overdraft account still gets the
-        // full amount as a negative offset posting.
+    fn an_overdraft_account_needs_no_postings_at_all() {
         let transfer = pay(acct(1), acct(2), 100);
         let draft = draft_movements(&transfer).unwrap();
         let available = HashMap::new();
@@ -548,5 +537,23 @@ mod tests {
                 .minor_units(),
             -100
         );
+    }
+
+    #[test]
+    fn a_minted_envelope_conserves_value_as_zero_against_zero() {
+        let transfer = pay(acct(1), acct(2), 100);
+        let draft = draft_movements(&transfer).unwrap();
+        let available = HashMap::new();
+        let accounts = accounts([Account::new(acct(1))]);
+        let env = resolve_envelope(ResolveInput {
+            transfer: &transfer,
+            draft,
+            available: &available,
+            accounts: &accounts,
+        })
+        .unwrap();
+        let created: i128 = env.creates().iter().map(|p| p.amount.minor_units()).sum();
+        assert!(env.consumes().is_empty());
+        assert_eq!(created, 0);
     }
 }

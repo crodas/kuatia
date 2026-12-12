@@ -24,8 +24,9 @@ so the ledger is auditable by construction.
 reason for its shape, [accounts](accounts.md), [transfers](transfers.md) with
 the resolve algorithm, and [inflight holds](inflight.md).
 
-**Examples** are worked cases: [overdraft](examples/overdraft.md) and the
-shortfall posting, a [currency exchange](examples/exchange.md), and a [retail
+**Examples** are worked cases: the [two balance
+constraints](examples/overdraft.md), a [currency
+exchange](examples/exchange.md), and a [retail
 point of sale](examples/retail.md). The [runnable
 programs](examples/runnable.md) start with `cargo run`.
 

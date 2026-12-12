@@ -46,7 +46,7 @@ fn make_account(id: i64, flags: AccountFlags) -> Account {
 
 async fn deposit(ledger: &Arc<Ledger>, to: impl Into<AccountId>, asset: AssetId, amount: i64) {
     let t = TransferBuilder::new()
-        .deposit(to, money(asset, amount), 99)
+        .transfer(99, to, money(asset, amount))
         .build()
         .unwrap();
     ledger.commit(t).await.unwrap();
@@ -83,10 +83,10 @@ async fn setup() -> Arc<Ledger> {
 
 fn trade() -> Transfer {
     TransferBuilder::new()
-        .pay(1, 2, money(eur(), 100))
-        .pay(2, 1, money(btc(), 10))
-        .pay(1, 3, money(btc(), 1))
-        .pay(2, 3, money(eur(), 1))
+        .transfer(1, 2, money(eur(), 100))
+        .transfer(2, 1, money(btc(), 10))
+        .transfer(1, 3, money(btc(), 1))
+        .transfer(2, 3, money(eur(), 1))
         .build()
         .unwrap()
 }
@@ -95,7 +95,7 @@ async fn bal(ledger: &Arc<Ledger>, account: impl Into<AccountId>, asset: AssetId
     ledger.balance(account, &asset).await.unwrap().minor_units()
 }
 
-/// A one-movement confirm set, built with the same `.pay()` interface as a
+/// A one-movement confirm set, built with the same `.transfer()` interface as a
 /// transfer. `from` is the funder of the leg, and `to` is its destination.
 fn confirm_one(
     from: impl Into<AccountId>,
@@ -104,7 +104,7 @@ fn confirm_one(
     amount: i64,
 ) -> Transfer {
     TransferBuilder::new()
-        .pay(from, to, money(asset, amount))
+        .transfer(from, to, money(asset, amount))
         .build()
         .unwrap()
 }
@@ -274,7 +274,7 @@ async fn over_confirm_is_rejected() {
 }
 
 /// A single confirm call settles several legs at once, built with the same
-/// `.pay()` interface as a transfer.
+/// `.transfer()` interface as a transfer.
 #[tokio::test]
 async fn batch_confirm_multiple_legs() {
     let ledger = setup().await;
@@ -282,8 +282,8 @@ async fn batch_confirm_multiple_legs() {
 
     // Confirm B's EUR leg and A's BTC leg in one call.
     let confirms = TransferBuilder::new()
-        .pay(1, 2, money(eur(), 100))
-        .pay(2, 1, money(btc(), 10))
+        .transfer(1, 2, money(eur(), 100))
+        .transfer(2, 1, money(btc(), 10))
         .build()
         .unwrap();
     let receipts = ledger.confirm(&auth.inflight, confirms).await.unwrap();
@@ -330,7 +330,7 @@ async fn concurrent_inflights_per_account() {
     // inflight under a different subaccount.
     deposit(&ledger, 1, eur(), 10).await;
     let other = TransferBuilder::new()
-        .pay(1, 2, money(eur(), 10))
+        .transfer(1, 2, money(eur(), 10))
         .build()
         .unwrap();
     let auth2 = ledger.authorize(other).await.unwrap();
@@ -357,7 +357,7 @@ async fn reauthorize_after_settlement() {
 
     // B now holds 100 EUR; authorize a new hold of 30 of it to fee.
     let again = TransferBuilder::new()
-        .pay(2, 3, money(eur(), 30))
+        .transfer(2, 3, money(eur(), 30))
         .build()
         .unwrap();
     let auth2 = ledger.authorize(again).await.unwrap();
@@ -448,7 +448,7 @@ async fn expiry_returns_the_remainder_and_leaves_confirmations() {
     let auth = ledger.authorize_until(trade(), 1_000).await.unwrap();
 
     let part = TransferBuilder::new()
-        .pay(1, 2, money(eur(), 40))
+        .transfer(1, 2, money(eur(), 40))
         .build()
         .unwrap();
     ledger.confirm(&auth.inflight, part).await.unwrap();

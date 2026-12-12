@@ -53,7 +53,7 @@ async fn overdraft(ledger: &Arc<Ledger>, id: i64) {
 
 async fn deposit(ledger: &Arc<Ledger>, to: i64, amount: i64) {
     let transfer = TransferBuilder::new()
-        .deposit(to, money(usd(), amount), 99)
+        .transfer(99, to, money(usd(), amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap();
@@ -70,7 +70,7 @@ fn unix_millis_now() -> i64 {
 
 async fn pay(ledger: &Arc<Ledger>, from: i64, to: i64, amount: i64) {
     let transfer = TransferBuilder::new()
-        .pay(from, to, money(usd(), amount))
+        .transfer(from, to, money(usd(), amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap();
@@ -445,7 +445,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
                 let to = accounts[rng.below(accounts.len() as u64) as usize];
                 let amount = 1 + rng.below(500) as i64;
                 let t = TransferBuilder::new()
-                    .deposit(to, money(asset, amount), ext)
+                    .transfer(ext, to, money(asset, amount))
                     .build()
                     .unwrap();
                 if let Ok(r) = ledger.commit(t).await {
@@ -457,7 +457,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
                 let from = accounts[rng.below(accounts.len() as u64) as usize];
                 let amount = 1 + rng.below(200) as i64;
                 let t = TransferBuilder::new()
-                    .withdraw(from, money(asset, amount), ext)
+                    .transfer(from, ext, money(asset, amount))
                     .build()
                     .unwrap();
                 if let Ok(r) = ledger.commit(t).await {
@@ -489,7 +489,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
                 }
                 let amount = 1 + rng.below(300) as i64;
                 let t = TransferBuilder::new()
-                    .pay(from, to, money(asset, amount))
+                    .transfer(from, to, money(asset, amount))
                     .build()
                     .unwrap();
                 if let Ok(r) = ledger.commit(t).await {
@@ -535,7 +535,7 @@ async fn projection_matches_under_concurrent_commits() {
         let ledger = Arc::clone(&ledger);
         handles.push(tokio::spawn(async move {
             let transfer = TransferBuilder::new()
-                .pay(1, payee, money(usd(), 10))
+                .transfer(1, payee, money(usd(), 10))
                 .build()
                 .unwrap();
             let _ = ledger.commit(transfer).await;

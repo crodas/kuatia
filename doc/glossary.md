@@ -16,7 +16,9 @@ leaves the live index, but the record keeps it forever.
 - **Negative posting**: an offset position. Any account that permits overdraft
   can hold one, which is an account without the `DEBIT_MUST_NOT_EXCEED_CREDIT`
   flag. It represents issuance, an external flow, a boundary or system balance,
-  or an overdraft. An account that forbids overdraft must not hold one.
+  or an overdraft. An account that forbids overdraft must not hold one. Resolve
+  mints one for the whole debit of an account that permits one, rather than
+  selecting its positive postings (ADR-0034).
 
 State: `Live` (unspent) → `Spent` (consumed by a committed transfer). The ledger
 derives the state from live-index membership and does not store it. **Balance**
@@ -29,7 +31,7 @@ A versioned entity that owns postings. The ledger never stores a balance. A
 balance is always the sum of the live postings for one (account, asset) pair.
 
 An account has **flags** for the lifecycle, for the
-`DEBIT_MUST_NOT_EXCEED_CREDIT` balance constraint, and for user-defined bits. It
+two balance constraints, and for user-defined bits. It
 also has a **book** assignment. An account carries no accounting class, so a
 class lives in metadata or in a user flag bit: see [accounts carry no accounting
 class](accounts.md#accounts-carry-no-accounting-class).
@@ -138,7 +140,7 @@ build one directly and commit it with `commit_envelope(envelope)`.
 The design where a whole transfer commits in one store transaction, through
 `CommitStore::commit_envelope`. The pure core validates first. The transaction
 then re-checks the stateful guards inside itself: double-spend, freeze and
-close, and the overdraft floor. It applies the effects all-or-nothing. A crash
+close, and the balance floor and ceiling. It applies the effects all-or-nothing. A crash
 leaves no half-applied state, so there is no write-ahead log and no recovery.
 
 See ADR-0023, which supersedes ADR-0003. The other posting and account write
@@ -181,7 +183,7 @@ nothing destroys value. Value only moves.
 
 ### Compaction
 
-One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because selection breaks a balance into postings and consumes positive ones alone, so an account that permits overdraft gathers postings nothing would ever take. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
+One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because resolve never selects for an account that permits overdraft, so such an account mints a posting on every debit and gathers postings nothing would ever take. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
 
 ### AutoId
 
@@ -196,7 +198,8 @@ assigns an id.
 ## Usage examples
 
 The worked examples moved to their own section:
-[overdraft](examples/overdraft.md), [currency exchange](examples/exchange.md),
+[balance constraints](examples/overdraft.md), [currency
+exchange](examples/exchange.md),
 [retail point of sale](examples/retail.md), and the [runnable
 programs](examples/runnable.md).
 

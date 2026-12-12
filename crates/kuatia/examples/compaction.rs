@@ -1,6 +1,10 @@
 //! Compaction: an account that permits overdraft gathers postings nothing
 //! consumes, and one entry folds them into their net.
 //!
+//! Such an account proves nothing when it is debited, so it mints a posting
+//! rather than spending one. Its live set therefore only grows, and this is how
+//! a caller nets it back down.
+//!
 //! Run with:
 //! ```sh
 //! cargo run -p kuatia --features sqlite --example compaction
@@ -21,25 +25,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     ledger.create_account(Account::new(external)).await?;
 
-    // Four deposits and one withdrawal. Each amount differs, because two
-    // identical entries are one content-addressed transfer.
     for amount in ["100.00", "200.00", "300.00", "400.00"] {
         ledger
-            .commit(
-                TransferBuilder::new()
-                    .deposit(customer, (amount, &usd), external)
-                    .reference(format!("deposit {amount}"))
-                    .build()?,
+            .transfer(
+                external,
+                customer,
+                (amount, &usd),
+                format!("deposit {amount}"),
             )
             .await?;
     }
     ledger
-        .commit(
-            TransferBuilder::new()
-                .withdraw(customer, ("150.00", &usd), external)
-                .reference("withdrawal")
-                .build()?,
-        )
+        .transfer(customer, external, ("150.00", &usd), "withdrawal")
         .await?;
 
     println!("The boundary account funded every deposit and took the withdrawal:");

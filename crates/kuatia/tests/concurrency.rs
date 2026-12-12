@@ -75,7 +75,7 @@ async fn ledger_with_accounts(n: i64) -> Arc<Ledger> {
 
 async fn deposit(ledger: &Arc<Ledger>, to: impl Into<AccountId>, amount: i64) {
     let transfer = TransferBuilder::new()
-        .deposit(to, money(usd(), amount), 99)
+        .transfer(99, to, money(usd(), amount))
         .build()
         .unwrap();
     ledger.commit(transfer).await.unwrap();
@@ -104,7 +104,7 @@ async fn concurrent_double_spend_has_one_winner() {
         let ledger = Arc::clone(&ledger);
         handles.push(tokio::spawn(async move {
             let transfer = TransferBuilder::new()
-                .pay(1, recipient, money(usd(), 100))
+                .transfer(1, recipient, money(usd(), 100))
                 .build()
                 .unwrap();
             ledger.commit(transfer).await
@@ -152,7 +152,7 @@ async fn recommit_same_envelope_is_idempotent() {
     deposit(&ledger, 1, 100).await;
 
     let transfer = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 50))
+        .transfer(1, 2, money(usd(), 50))
         .build()
         .unwrap();
     let envelope = ledger.resolve(&transfer).await.unwrap();
@@ -177,7 +177,7 @@ async fn concurrent_identical_commits_move_value_once() {
     deposit(&ledger, 1, 100).await;
 
     let transfer = TransferBuilder::new()
-        .pay(1, 2, money(usd(), 50))
+        .transfer(1, 2, money(usd(), 50))
         .build()
         .unwrap();
     let envelope = ledger.resolve(&transfer).await.unwrap();
@@ -248,7 +248,7 @@ async fn freeze_during_commit_stays_consistent() {
             let ledger = Arc::clone(&ledger);
             tokio::spawn(async move {
                 let transfer = TransferBuilder::new()
-                    .pay(1, 2, money(usd(), 50))
+                    .transfer(1, 2, money(usd(), 50))
                     .build()
                     .unwrap();
                 ledger.commit(transfer).await
@@ -277,7 +277,7 @@ async fn freeze_during_commit_stays_consistent() {
         // The account is frozen either way; no further payment may leave it.
         assert!(ledger.get_account(1).await.unwrap().is_frozen());
         let after = TransferBuilder::new()
-            .pay(1, 2, money(usd(), 10))
+            .transfer(1, 2, money(usd(), 10))
             .build()
             .unwrap();
         assert!(
@@ -309,7 +309,7 @@ async fn disjoint_transfers_all_commit_and_conserve() {
         let ledger = Arc::clone(&ledger);
         handles.push(tokio::spawn(async move {
             let transfer = TransferBuilder::new()
-                .pay(2 * k + 1, 2 * k + 2, money(usd(), 100))
+                .transfer(2 * k + 1, 2 * k + 2, money(usd(), 100))
                 .build()
                 .unwrap();
             ledger.commit(transfer).await
@@ -370,7 +370,7 @@ async fn concurrent_overdraft_conserves_value() {
             let ledger = Arc::clone(&ledger);
             handles.push(tokio::spawn(async move {
                 let transfer = TransferBuilder::new()
-                    .pay(1, payee, money(usd(), 60))
+                    .transfer(1, payee, money(usd(), 60))
                     .build()
                     .unwrap();
                 ledger.commit(transfer).await
@@ -419,7 +419,7 @@ async fn compaction_racing_a_spend_conserves_value() {
         // ends up with several live postings to fold or to spend.
         for amount in [100, 200, 300] {
             let t = TransferBuilder::new()
-                .deposit(1, money(usd(), amount), 99)
+                .transfer(99, 1, money(usd(), amount))
                 .build()
                 .unwrap();
             ledger.commit(t).await.unwrap();
@@ -430,7 +430,7 @@ async fn compaction_racing_a_spend_conserves_value() {
         let a = tokio::spawn(async move { compactor.compact(1, usd()).await });
         let b = tokio::spawn(async move {
             let t = TransferBuilder::new()
-                .pay(1, 2, money(usd(), 250))
+                .transfer(1, 2, money(usd(), 250))
                 .build()
                 .unwrap();
             spender.commit(t).await

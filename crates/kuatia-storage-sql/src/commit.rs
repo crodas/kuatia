@@ -263,21 +263,22 @@ impl CommitStore for SqlStore {
             touched.insert((p.owner, p.asset()));
         }
 
-        // Overdraft floor: with consumed rows deleted and created rows inserted,
-        // the live set already reflects the post-commit balance. For each
-        // overdraft-forbidding owner touched, its projected balance must be
-        // non-negative.
+        // Balance floor and ceiling: with consumed rows deleted and created rows
+        // inserted, the live set already reflects the post-commit balance. For
+        // each touched owner that carries a bound, its projected balance must
+        // stay inside it.
         for (owner, asset) in &touched {
-            let forbids = self
+            let bounds = self
                 .locked_account(&mut tx, owner)
                 .await?
-                .map(|a| a.forbids_overdraft())
-                .unwrap_or(false);
-            if !forbids {
+                .map(|a| (a.forbids_overdraft(), a.forbids_surplus()))
+                .unwrap_or((false, false));
+            let (forbids_overdraft, forbids_surplus) = bounds;
+            if !forbids_overdraft && !forbids_surplus {
                 continue;
             }
             let projected = self.live_balance(&mut tx, owner, asset).await?;
-            if projected.is_negative() {
+            if forbids_overdraft && projected.is_negative() {
                 return Ok(CommitOutcome::Rejected(
                     CommitRejection::OverdraftExceeded {
                         account: *owner,
@@ -285,6 +286,13 @@ impl CommitStore for SqlStore {
                         projected,
                     },
                 ));
+            }
+            if forbids_surplus && projected.is_positive() {
+                return Ok(CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
+                    account: *owner,
+                    asset: *asset,
+                    projected,
+                }));
             }
         }
 

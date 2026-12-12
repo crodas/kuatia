@@ -21,6 +21,6 @@ pub use posting_resolution::{
     resolve_envelope,
 };
 pub use validate::{
-    Plan, PlanInput, RequiredState, ValidationError, floor_balance_keys, required_state,
+    Plan, PlanInput, RequiredState, ValidationError, constrained_balance_keys, required_state,
     validate_and_plan,
 };
