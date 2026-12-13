@@ -2,8 +2,9 @@
 //!
 //! [`run_transfers`] commits a sequence of transfers in order. On the first
 //! failure it reverses the committed ones in LIFO order, through
-//! [`Ledger::reverse`]. So several transfers behave as one all-or-nothing
-//! workflow, such as an FX trade or a multi-leg settlement.
+//! [`Ledger::reverse`]. Reach for it when the legs cannot be one entry: a leg
+//! that needs its own value date, a leg that must reverse without the others,
+//! or a floored account that pays out what an earlier leg delivered.
 //!
 //! Each single commit is already atomic in the store (ADR-0023). This adds the
 //! cross-transfer unwind alone, which is why it needs no state of its own.

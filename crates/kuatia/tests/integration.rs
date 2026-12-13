@@ -502,16 +502,18 @@ async fn multi_asset_independent_balances() {
 // §4.4 FX trade via market account
 // ---------------------------------------------------------------------------
 
+/// The same exchange that `fx_trade_with_fees_as_one_transfer` commits through
+/// the builder, built by hand instead. It is the one direct `commit_envelope`
+/// test for an envelope that spans two assets.
 #[tokio::test]
 async fn fx_trade_via_market_account() {
     let store = InMemoryStore::new();
     let ledger = Arc::new(Ledger::new(store));
     register_assets(&ledger).await;
 
-    // Setup accounts
     for (id, policy) in [
         (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-        (50, AccountFlags::empty()), // FX market account
+        (50, AccountFlags::empty()),
         (99, AccountFlags::empty()),
     ] {
         ledger
@@ -521,12 +523,9 @@ async fn fx_trade_via_market_account() {
             .unwrap();
     }
 
-    // Seed: account1 has 100 USD, fx has 92 EUR
     deposit(&ledger, 1, usd(), 100, 99).await;
     deposit(&ledger, 50, eur(), 92, 99).await;
 
-    // FX trade: account1 sells 100 USD, buys 92 EUR
-    // Build the atomic envelope manually since it spans two assets
     let a1_usd_postings = ledger
         .store()
         .get_postings_by_account(1, None, Some(&usd()), PostingFilter::Live)
@@ -556,11 +555,54 @@ async fn fx_trade_via_market_account() {
 
     ledger.commit_envelope(envelope).await.unwrap();
 
-    // Verify
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
     assert_eq!(ledger.balance(1, &eur()).await.unwrap().minor_units(), 92);
     assert_eq!(ledger.balance(50, &usd()).await.unwrap().minor_units(), 100);
     assert_eq!(ledger.balance(50, &eur()).await.unwrap().minor_units(), 0);
+}
+
+/// A currency exchange is one entry, fees included. Each side pays in the
+/// currency that it already holds, so no movement waits on what another
+/// movement in the same entry delivers.
+#[tokio::test]
+async fn fx_trade_with_fees_as_one_transfer() {
+    let store = InMemoryStore::new();
+    let ledger = Arc::new(Ledger::new(store));
+    register_assets(&ledger).await;
+
+    for (id, policy) in [
+        (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+        (50, AccountFlags::empty()),
+        (51, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+        (99, AccountFlags::empty()),
+    ] {
+        ledger
+            .store()
+            .create_account(make_account(id, policy))
+            .await
+            .unwrap();
+    }
+
+    deposit(&ledger, 1, usd(), 101, 99).await;
+    deposit(&ledger, 50, eur(), 93, 99).await;
+
+    let transfer = TransferBuilder::new()
+        .transfer(1, 50, money(usd(), 100))
+        .transfer(50, 1, money(eur(), 92))
+        .transfer(1, 51, money(usd(), 1))
+        .transfer(50, 51, money(eur(), 1))
+        .reference("fx-0001")
+        .build()
+        .unwrap();
+
+    ledger.commit(transfer).await.unwrap();
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
+    assert_eq!(ledger.balance(1, &eur()).await.unwrap().minor_units(), 92);
+    assert_eq!(ledger.balance(50, &usd()).await.unwrap().minor_units(), 100);
+    assert_eq!(ledger.balance(50, &eur()).await.unwrap().minor_units(), 0);
+    assert_eq!(ledger.balance(51, &usd()).await.unwrap().minor_units(), 1);
+    assert_eq!(ledger.balance(51, &eur()).await.unwrap().minor_units(), 1);
 }
 
 // ---------------------------------------------------------------------------
