@@ -30,7 +30,6 @@ use crate::dialect::Dialect;
 mod account;
 mod asset;
 mod book;
-mod commit;
 mod dialect;
 mod event;
 mod migrate;
@@ -40,6 +39,7 @@ mod row;
 #[cfg(feature = "sqlite")]
 mod sqlite_ext;
 mod transfer;
+mod tx;
 
 /// Install the `sqlx::Any` drivers and, when the `sqlite` feature is on, the
 /// SQLite money functions.
@@ -66,10 +66,10 @@ pub fn install_sqlite_extensions() -> Result<(), StoreError> {
 
 /// SQL-backed [`Store`](kuatia_storage::store::Store) implementation.
 pub struct SqlStore {
-    pool: Pool<Any>,
-    autoid: AutoId,
+    pub(crate) pool: Pool<Any>,
+    pub(crate) autoid: AutoId,
     /// Which backend this store talks to; resolved once at construction.
-    dialect: Dialect,
+    pub(crate) dialect: Dialect,
 }
 
 impl SqlStore {

@@ -783,6 +783,45 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
     );
 }
 
+/// The set read answers in input order, and it agrees with the per-key read at
+/// every key, a key with no live posting included: a grouped aggregate returns
+/// no row for an empty group, and that key is zero and not missing.
+pub async fn live_balances_agree_with_the_single_read(store: &(impl Store + 'static)) {
+    for id in [1, 2] {
+        store.create_asset(seed_asset(id)).await.unwrap();
+    }
+    seed_live(
+        store,
+        0xC9,
+        &[
+            make_posting([0xC9; 32], 0, 71, 1, 900),
+            make_posting([0xC9; 32], 1, 71, 1, -250),
+            make_posting([0xC9; 32], 2, 71, 2, 77),
+            make_posting_sub([0xC9; 32], 3, 71, 9, 1, 500),
+        ],
+    )
+    .await;
+
+    let keys = [
+        (AccountId::new(71), AssetId::new(2)),
+        (AccountId::with_sub(71, 9), AssetId::new(1)),
+        (AccountId::new(71), AssetId::new(1)),
+        (AccountId::new(404), AssetId::new(1)),
+    ];
+    let set = store.live_balances(&keys).await.unwrap();
+
+    assert_eq!(set.len(), keys.len());
+    for ((account, asset), balance) in keys.iter().zip(&set) {
+        assert_eq!(
+            *balance,
+            store.live_balance(account, asset).await.unwrap(),
+            "live_balances disagreed for {account:?} / {asset:?}"
+        );
+    }
+    assert_eq!(set[0], money(2, 77));
+    assert_eq!(set[3], money(1, 0));
+}
+
 /// A commit indexes its transfer under exactly the `involved` set the caller
 /// supplies, and derives participation from nowhere else. Account 7 owns no
 /// posting at all. So the transfer is found for it only if the backend trusts
@@ -1336,6 +1375,183 @@ pub async fn commit_atomic_rejects_surplus(store: &(impl Store + 'static)) {
     assert_eq!(state_of(store, create.id).await, PostingState::Missing);
 }
 
+// ---------------------------------------------------------------------------
+// LedgerTx (the transaction a commit runs in) tests
+// ---------------------------------------------------------------------------
+
+/// Dropping a handle without a commit puts back everything it changed.
+///
+/// The sequence rejects a transfer part way through and relies on exactly this:
+/// a rejection leaves nothing behind. A store with no rollback of its own has
+/// to make that true some other way, so the contract is tested here and not
+/// left to the backend.
+pub async fn tx_rolls_back_on_drop(store: &(impl Store + 'static)) {
+    store
+        .create_account(seed_account(AccountId::new(1)))
+        .await
+        .unwrap();
+    store.create_asset(seed_asset(1)).await.unwrap();
+    let funded = make_posting([0xD0; 32], 0, 1, 1, 100);
+    seed_live(store, 10, std::slice::from_ref(&funded)).await;
+
+    let created = make_posting([0xD1; 32], 0, 1, 1, 40);
+    {
+        let mut tx = store.begin().await.unwrap();
+        let spent = tx.spend_live(&[funded.id]).await.unwrap();
+        assert_eq!(spent.len(), 1);
+        tx.create_postings(std::slice::from_ref(&created))
+            .await
+            .unwrap();
+        // Dropped with no commit.
+    }
+
+    assert_eq!(state_of(store, funded.id).await, PostingState::Live);
+    assert_eq!(state_of(store, created.id).await, PostingState::Missing);
+}
+
+/// A committed handle keeps its writes.
+pub async fn tx_commit_persists_its_writes(store: &(impl Store + 'static)) {
+    store
+        .create_account(seed_account(AccountId::new(1)))
+        .await
+        .unwrap();
+    store.create_asset(seed_asset(1)).await.unwrap();
+
+    let created = make_posting([0xD2; 32], 0, 1, 1, 70);
+    {
+        let mut tx = store.begin().await.unwrap();
+        tx.create_postings(std::slice::from_ref(&created))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    assert_eq!(state_of(store, created.id).await, PostingState::Live);
+}
+
+/// A spend reports the rows it actually took, and nothing else. That set is the
+/// single-winner claim the sequence reads a double spend from, so an id that
+/// was never live must be absent from it rather than silently counted.
+pub async fn tx_spend_live_reports_only_what_it_took(store: &(impl Store + 'static)) {
+    store
+        .create_account(seed_account(AccountId::new(1)))
+        .await
+        .unwrap();
+    store.create_asset(seed_asset(1)).await.unwrap();
+    let live = make_posting([0xD3; 32], 0, 1, 1, 100);
+    seed_live(store, 11, std::slice::from_ref(&live)).await;
+    let never = make_posting([0xD4; 32], 0, 1, 1, 50);
+
+    let mut tx = store.begin().await.unwrap();
+    let spent = tx.spend_live(&[live.id, never.id]).await.unwrap();
+    drop(tx);
+
+    assert_eq!(spent.len(), 1);
+    assert_eq!(spent[0].id, live.id);
+    assert_eq!(spent[0].owner, AccountId::new(1));
+    assert_eq!(spent[0].asset, AssetId::new(1));
+}
+
+/// A balance read inside the transaction sees the writes of that same
+/// transaction. The sequence checks the floor after it applies the spends and
+/// the creates, so a backend that reported the committed balance instead would
+/// approve an overdraft.
+pub async fn tx_live_balance_sees_its_own_writes(store: &(impl Store + 'static)) {
+    store
+        .create_account(seed_account(AccountId::new(1)))
+        .await
+        .unwrap();
+    store.create_asset(seed_asset(1)).await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let before = tx
+        .live_balance(&AccountId::new(1), &AssetId::new(1))
+        .await
+        .unwrap();
+    tx.create_postings(&[make_posting([0xD5; 32], 0, 1, 1, 90)])
+        .await
+        .unwrap();
+    let after = tx
+        .live_balance(&AccountId::new(1), &AssetId::new(1))
+        .await
+        .unwrap();
+    drop(tx);
+
+    assert_eq!(before, Cent::from(0));
+    assert_eq!(after, Cent::from(90));
+}
+
+/// The lock a transaction takes on an account reports its head version, which
+/// is the version every guard of the sequence reads.
+pub async fn tx_lock_account_reports_the_head(store: &(impl Store + 'static)) {
+    store
+        .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
+        .await
+        .unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let locked = tx.lock_account(&AccountId::new(1)).await.unwrap();
+    let absent = tx.lock_account(&AccountId::new(404)).await.unwrap();
+    drop(tx);
+
+    let locked = locked.expect("account 1 was created");
+    assert_eq!(locked.version, 1);
+    assert!(locked.forbids_overdraft());
+    assert!(absent.is_none(), "an unknown account must not resolve");
+}
+
+/// The set form answers in input order, with a hole where an account is absent,
+/// so the sequence can name the id that is missing rather than guess at it.
+pub async fn tx_lock_accounts_answers_in_input_order(store: &(impl Store + 'static)) {
+    store
+        .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
+        .await
+        .unwrap();
+    store
+        .create_account(make_account(2, AccountFlags::empty()))
+        .await
+        .unwrap();
+
+    let ids = [AccountId::new(2), AccountId::new(404), AccountId::new(1)];
+    let mut tx = store.begin().await.unwrap();
+    let locked = tx.lock_accounts(&ids).await.unwrap();
+    drop(tx);
+
+    assert_eq!(locked.len(), ids.len());
+    assert_eq!(locked[0].as_ref().map(|a| a.id), Some(AccountId::new(2)));
+    assert!(locked[1].is_none(), "an unknown account must not resolve");
+    let first = locked[2].as_ref().expect("account 1 was created");
+    assert_eq!(first.id, AccountId::new(1));
+    assert!(first.forbids_overdraft());
+}
+
+/// The set form inside the transaction sees that transaction's own writes, like
+/// the single read, and reports zero for a key with no live posting. The
+/// sequence reads every bounded key through it after it applies the postings, so
+/// a backend that answered from the committed state would approve an overdraft.
+pub async fn tx_live_balances_see_their_own_writes(store: &(impl Store + 'static)) {
+    store
+        .create_account(seed_account(AccountId::new(1)))
+        .await
+        .unwrap();
+    for id in [1, 2] {
+        store.create_asset(seed_asset(id)).await.unwrap();
+    }
+
+    let keys = [
+        (AccountId::new(1), AssetId::new(1)),
+        (AccountId::new(1), AssetId::new(2)),
+    ];
+    let mut tx = store.begin().await.unwrap();
+    tx.create_postings(&[make_posting([0xD6; 32], 0, 1, 1, 90)])
+        .await
+        .unwrap();
+    let balances = tx.live_balances(&keys).await.unwrap();
+    drop(tx);
+
+    assert_eq!(balances, vec![Cent::from(90), Cent::from(0)]);
+}
+
 /// An atomic transition appends the version and its event.
 pub async fn commit_transition_applies(store: &(impl Store + 'static)) {
     store
@@ -1809,6 +2025,7 @@ macro_rules! store_tests {
             spent_posting_remains_in_immutable_table,
             get_postings_by_account_live_filter,
             live_balance_matches_rust_sum,
+            live_balances_agree_with_the_single_read,
             live_posting_count_counts_one_account_and_asset,
             commit_folds_a_live_set_into_one_posting,
             commit_indexes_involved_accounts,
@@ -1837,6 +2054,14 @@ macro_rules! store_tests {
             commit_transition_replay_keeps_stored_version,
             commit_transition_version_conflict,
             commit_transition_rejects_closed,
+            // LedgerTx (the transaction a commit runs in)
+            tx_rolls_back_on_drop,
+            tx_commit_persists_its_writes,
+            tx_spend_live_reports_only_what_it_took,
+            tx_live_balance_sees_its_own_writes,
+            tx_lock_account_reports_the_head,
+            tx_lock_accounts_answers_in_input_order,
+            tx_live_balances_see_their_own_writes,
             // EventStore
             append_and_query_events,
             events_sequence_ordering,

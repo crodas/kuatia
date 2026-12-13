@@ -12,44 +12,21 @@ use crate::row::{deserialize_json, serialize_json};
 
 #[async_trait]
 impl AssetStore for SqlStore {
+    /// Same single-statement shape as `create_book`: the `ON CONFLICT DO
+    /// NOTHING` affected count decides the winner, and no probing read runs in
+    /// front of it.
     async fn create_asset(&self, asset: Asset) -> Result<u64, StoreError> {
-        // Pessimistic locking, same shape as create_book: lock any existing row
-        // with `SELECT ... FOR UPDATE` inside the transaction, then insert with
-        // `ON CONFLICT DO NOTHING` as the portable backstop.
-        let lock = self.dialect.lock_clause();
         let data = serialize_json(&asset)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-
-        let existing = sqlx::query(&format!("SELECT 1 FROM assets WHERE id = $1 LIMIT 1{lock}"))
-            .bind(asset.id.0 as i32)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if existing.is_some() {
-            return Ok(0);
-        }
-
         let res = sqlx::query(
             "INSERT INTO assets (id, code, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING",
         )
         .bind(asset.id.0 as i32)
         .bind(&asset.code)
         .bind(&data)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if res.rows_affected() == 0 {
-            return Ok(0);
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(1)
+        Ok(res.rows_affected())
     }
 
     async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError> {

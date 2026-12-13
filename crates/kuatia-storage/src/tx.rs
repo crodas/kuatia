@@ -1,0 +1,287 @@
+//! The transaction a commit runs in, and the sequence that drives it.
+//!
+//! [`CommitStore`](crate::store::CommitStore) used to take a whole transfer and
+//! leave each backend to enforce the guards itself. Both backends then carried
+//! the same six phases in the same order, and they had already drifted: one
+//! derived the projected balance before the apply and the other read it after.
+//! A guard written two times is a guard that can disagree with itself.
+//!
+//! A backend now opens a transaction and answers small mechanical questions.
+//! [`apply_envelope`] and [`apply_transition`] hold the sequence, once, over
+//! [`LedgerTx`]. The transaction is still the store's, so a commit is still one
+//! `BEGIN..COMMIT` and still all-or-nothing (ADR-0023). What moved is who writes
+//! the order, not where the atomicity lives.
+
+use std::collections::HashSet;
+
+use async_trait::async_trait;
+
+use kuatia_types::internals::Cent;
+use kuatia_types::{Account, AccountId, AssetId, Posting, PostingId, Receipt, TransferId};
+
+use crate::error::StoreError;
+use crate::events::LedgerEvent;
+use crate::store::{
+    CommitOutcome, CommitRejection, CommitRequest, TransferRecord, TransitionOutcome,
+    TransitionRejection,
+};
+
+/// What a spend took: enough to name the row and the balance it moved.
+///
+/// The amount is deliberately absent. The sequence needs the key alone, and the
+/// claiming delete that reports these rows can name only its own table, so the
+/// asset registry is out of reach there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentPosting {
+    /// The posting that was removed from the live index.
+    pub id: PostingId,
+    /// The account that owned it.
+    pub owner: AccountId,
+    /// The asset it was denominated in.
+    pub asset: AssetId,
+}
+
+/// One open store transaction, as the set of mechanical steps a commit needs.
+///
+/// Every method runs inside the transaction, so a guard the sequence builds on
+/// one of these reads is strict and not best-effort. Dropping the handle without
+/// [`commit`](Self::commit) rolls the whole transaction back, which is what lets
+/// the sequence reject a transfer part way through and leave nothing behind.
+///
+/// A method is set-oriented wherever the sequence knows the whole set up front,
+/// so a backend answers in one round trip rather than one per row.
+#[async_trait]
+pub trait LedgerTx: Send {
+    /// The receipt of an already-committed transfer, which makes a replay
+    /// idempotent. `None` means this id is new to the store.
+    async fn transfer_receipt(&mut self, id: &TransferId) -> Result<Option<Receipt>, StoreError>;
+
+    /// The head version of one account, under the pessimistic lock that orders
+    /// two concurrent writers. `None` means no such account.
+    ///
+    /// The lock is what makes every later read in this transaction a decision
+    /// and not a guess, so the sequence takes it before it writes anything.
+    async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError>;
+
+    /// The same lock over a whole set, answered in `ids` order so the caller can
+    /// name the id that is missing.
+    ///
+    /// A backend that overrides this must take the locks in ascending id order,
+    /// which is what keeps two commits over the same accounts from deadlocking.
+    /// The default inherits that from the caller's sorted set.
+    async fn lock_accounts(
+        &mut self,
+        ids: &[AccountId],
+    ) -> Result<Vec<Option<Account>>, StoreError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.lock_account(id).await?);
+        }
+        Ok(out)
+    }
+
+    /// Remove `ids` from the live index and return the rows actually removed.
+    ///
+    /// The returned set is the single-winner claim: an id that is absent from it
+    /// was already spent, or a concurrent commit took it. The sequence compares
+    /// the two sets rather than trusting a prior read.
+    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError>;
+
+    /// Write `postings` into the immutable record and the live index. A posting
+    /// already recorded is left as it is, because the record is append-only.
+    async fn create_postings(&mut self, postings: &[Posting]) -> Result<(), StoreError>;
+
+    /// Sum the live postings of one `(account, asset)` inside the transaction.
+    ///
+    /// Called after the spends and the creates are applied, so it reports the
+    /// balance the commit would leave behind.
+    async fn live_balance(
+        &mut self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<Cent, StoreError>;
+
+    /// The same sum over a set of keys, answered in `keys` order. A key with no
+    /// live posting is zero and never absent, because the caller reads a bound
+    /// against it either way.
+    async fn live_balances(
+        &mut self,
+        keys: &[(AccountId, AssetId)],
+    ) -> Result<Vec<Cent>, StoreError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for (account, asset) in keys {
+            out.push(self.live_balance(account, asset).await?);
+        }
+        Ok(out)
+    }
+
+    /// Store the transfer record and index it under the accounts it involves.
+    async fn record_transfer(
+        &mut self,
+        record: &TransferRecord,
+        involved: &[AccountId],
+    ) -> Result<(), StoreError>;
+
+    /// Append one account version. The caller has already checked the chain, so
+    /// this writes and moves the head with no guard of its own.
+    async fn append_account_version(&mut self, next: &Account) -> Result<(), StoreError>;
+
+    /// Append one ledger event, deduplicated on its key.
+    async fn append_event(&mut self, event: &LedgerEvent) -> Result<(), StoreError>;
+
+    /// Commit the transaction. Anything else, a drop included, rolls it back.
+    async fn commit(self: Box<Self>) -> Result<(), StoreError>;
+}
+
+/// Apply one validated transfer inside `tx`, without committing it.
+///
+/// This is the whole commit policy, and the only copy of it. The caller commits
+/// the transaction when the outcome is [`CommitOutcome::Committed`] and drops it
+/// otherwise, so a rejection applies nothing.
+///
+/// The order matters. The account locks come before any write, the spend is the
+/// claim on the consumed postings, and the balance bounds are read last because
+/// only then does the live set hold what the commit would leave.
+///
+/// # Errors
+///
+/// A [`StoreError`] is an IO or an invariant fault. A domain rejection is an
+/// `Ok(Rejected(..))` value instead, so the caller maps a typed reason rather
+/// than a string.
+pub async fn apply_envelope(
+    tx: &mut dyn LedgerTx,
+    req: &CommitRequest<'_>,
+) -> Result<CommitOutcome, StoreError> {
+    if let Some(receipt) = tx.transfer_receipt(&req.transfer_id).await? {
+        return Ok(CommitOutcome::AlreadyCommitted(receipt));
+    }
+
+    let mut bounded: Vec<(AccountId, bool, bool)> = Vec::new();
+    for (id, locked) in req
+        .involved
+        .iter()
+        .zip(tx.lock_accounts(req.involved).await?)
+    {
+        let account = locked
+            .ok_or_else(|| StoreError::Internal(format!("commit: account {id:?} missing")))?;
+        if account.is_frozen() {
+            return Ok(CommitOutcome::Rejected(CommitRejection::AccountFrozen(*id)));
+        }
+        if account.is_closed() {
+            return Ok(CommitOutcome::Rejected(CommitRejection::AccountClosed(*id)));
+        }
+        if account.forbids_overdraft() || account.forbids_surplus() {
+            bounded.push((*id, account.forbids_overdraft(), account.forbids_surplus()));
+        }
+    }
+
+    // The rows this claim actually took name the accounts and assets whose
+    // balance moved, which is cheaper than a second read for the same answer.
+    let spent = tx.spend_live(req.consume).await?;
+    let mut touched: Vec<(AccountId, AssetId)> = spent
+        .iter()
+        .map(|p| (p.owner, p.asset))
+        .chain(req.create.iter().map(|p| (p.owner, p.asset())))
+        .collect();
+    touched.sort();
+    touched.dedup();
+
+    if spent.len() != req.consume.len() {
+        let taken: HashSet<PostingId> = spent.iter().map(|p| p.id).collect();
+        if let Some(missing) = req.consume.iter().find(|id| !taken.contains(id)) {
+            return Ok(CommitOutcome::Rejected(CommitRejection::DoubleSpend(
+                *missing,
+            )));
+        }
+    }
+
+    tx.create_postings(req.create).await?;
+
+    // An account with neither bound is not read here, which is the whole reason
+    // the loop above kept the two flags instead of the account.
+    let bounded_keys: Vec<(AccountId, AssetId, bool, bool)> = bounded
+        .iter()
+        .flat_map(|(account, forbids_overdraft, forbids_surplus)| {
+            touched
+                .iter()
+                .filter(move |(owner, _)| owner == account)
+                .map(move |(owner, asset)| (*owner, *asset, *forbids_overdraft, *forbids_surplus))
+        })
+        .collect();
+    let keys: Vec<(AccountId, AssetId)> = bounded_keys
+        .iter()
+        .map(|(account, asset, _, _)| (*account, *asset))
+        .collect();
+
+    for ((account, asset, forbids_overdraft, forbids_surplus), projected) in
+        bounded_keys.iter().zip(tx.live_balances(&keys).await?)
+    {
+        if *forbids_overdraft && projected.is_negative() {
+            return Ok(CommitOutcome::Rejected(
+                CommitRejection::OverdraftExceeded {
+                    account: *account,
+                    asset: *asset,
+                    projected,
+                },
+            ));
+        }
+        if *forbids_surplus && projected.is_positive() {
+            return Ok(CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
+                account: *account,
+                asset: *asset,
+                projected,
+            }));
+        }
+    }
+
+    tx.record_transfer(&req.record, req.involved).await?;
+    tx.append_event(&req.event).await?;
+
+    Ok(CommitOutcome::Committed(req.record.receipt.clone()))
+}
+
+/// Apply one account-version transition inside `tx`, without committing it.
+///
+/// The caller commits unless the outcome is
+/// [`TransitionOutcome::Rejected`]. An already-applied transition still commits,
+/// because it appends the event that a lost response may have dropped.
+///
+/// # Errors
+///
+/// A [`StoreError`] is an IO or an invariant fault, and a refused transition is
+/// an `Ok(Rejected(..))` value.
+pub async fn apply_transition(
+    tx: &mut dyn LedgerTx,
+    next: &Account,
+    event: &LedgerEvent,
+) -> Result<TransitionOutcome, StoreError> {
+    let current = tx.lock_account(&next.id).await?.ok_or_else(|| {
+        StoreError::Internal(format!("transition: account {:?} missing", next.id))
+    })?;
+
+    if current.is_closed() {
+        return Ok(TransitionOutcome::Rejected(
+            TransitionRejection::AlreadyClosed(next.id),
+        ));
+    }
+    if current.version >= next.version {
+        tx.append_event(event).await?;
+        return Ok(TransitionOutcome::AlreadyApplied);
+    }
+    let expected = current
+        .version
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Internal("account version overflow".to_string()))?;
+    if next.version != expected {
+        return Ok(TransitionOutcome::Rejected(
+            TransitionRejection::VersionConflict {
+                account: next.id,
+                expected: next.version,
+            },
+        ));
+    }
+
+    tx.append_account_version(next).await?;
+    tx.append_event(event).await?;
+    Ok(TransitionOutcome::Applied)
+}

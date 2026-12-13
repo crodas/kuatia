@@ -9,3 +9,4 @@ pub mod mem_store;
 pub mod query;
 pub mod store;
 pub mod store_tests;
+pub mod tx;

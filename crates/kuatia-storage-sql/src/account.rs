@@ -6,21 +6,40 @@ use kuatia_storage::error::StoreError;
 use kuatia_storage::store::*;
 use kuatia_types::*;
 
+use std::collections::HashMap;
+
 use crate::SqlStore;
+use crate::posting::MAX_IDS_PER_QUERY;
 use crate::row::{row_to_account, serialize_json};
+
+/// The head join every current-version read goes through. The head names the
+/// current version, so this is one indexed lookup into the immutable history and
+/// never a scan of the version chain.
+pub(crate) const HEAD_JOIN: &str = "SELECT a.* FROM accounts a \
+     JOIN account_head h \
+     ON h.id = a.id AND h.subaccount = a.subaccount AND h.version = a.version";
+
+/// Build a portable predicate for a set of account ids, qualified for the head
+/// alias of [`HEAD_JOIN`]: `(h.id = $s AND h.subaccount = $s+1) OR ...` from
+/// `$start` on. Row-value `IN ((a, b), ...)` is not portable across SQLite and
+/// PostgreSQL; an `OR` of equality pairs is. The caller binds each id as
+/// `(id, sub)`, in order.
+pub(crate) fn head_predicate(count: usize, start: u32) -> String {
+    (0..count)
+        .map(|i| {
+            let p = start + (i as u32) * 2;
+            format!("(h.id = ${} AND h.subaccount = ${})", p, p + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
 
 #[async_trait]
 impl AccountStore for SqlStore {
     async fn get_account(&self, id: &AccountId) -> Result<Account, StoreError> {
-        // The head points at the current version, so this is a single indexed
-        // lookup into the immutable history, with no scan of the version
-        // chain.
-        let row = sqlx::query(
-            "SELECT a.* FROM accounts a \
-             JOIN account_head h \
-             ON h.id = a.id AND h.subaccount = a.subaccount AND h.version = a.version \
-             WHERE h.id = $1 AND h.subaccount = $2",
-        )
+        let row = sqlx::query(&format!(
+            "{HEAD_JOIN} WHERE h.id = $1 AND h.subaccount = $2"
+        ))
         .bind(id.id)
         .bind(id.sub)
         .fetch_optional(&self.pool)
@@ -30,41 +49,52 @@ impl AccountStore for SqlStore {
         row_to_account(&row)
     }
 
+    /// One statement per chunk, not one per id, because the commit path loads
+    /// every account a transfer names through here.
     async fn get_accounts(&self, ids: &[AccountId]) -> Result<Vec<Account>, StoreError> {
+        let mut found: HashMap<AccountId, Account> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
+            let sql = format!("{HEAD_JOIN} WHERE {}", head_predicate(chunk.len(), 1));
+            let mut q = sqlx::query(&sql);
+            for id in chunk {
+                q = q.bind(id.id).bind(id.sub);
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            for row in &rows {
+                let account = row_to_account(row)?;
+                found.insert(account.id, account);
+            }
+        }
+
+        // Return in input order, with the same `NotFound` the per-id lookup
+        // raises, named after the id that is missing.
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
-            result.push(self.get_account(id).await?);
+            let account = found
+                .get(id)
+                .ok_or_else(|| StoreError::NotFound(format!("account {id:?}")))?;
+            result.push(account.clone());
         }
         Ok(result)
     }
 
+    /// The `account_head` insert is the whole decision: its `ON CONFLICT DO
+    /// NOTHING` affected count names the winner, portably, where SQLite has no
+    /// `FOR UPDATE` and a probing read would lock nothing on PostgreSQL either,
+    /// the row being absent in the case this races on.
+    ///
+    /// The version row goes in first, so a loser must not leave it behind. The
+    /// early return drops the handle, and that rolls it back.
     async fn create_account(&self, account: Account) -> Result<u64, StoreError> {
-        // Pessimistic locking: inside one transaction, lock the account's head
-        // row with `SELECT ... FOR UPDATE` so a concurrent creator waits. The
-        // head is the single row per account; its `ON CONFLICT (id, subaccount)
-        // DO NOTHING` insert is the portable backstop that decides the winner
-        // (SQLite has no `FOR UPDATE`, and it turns a concurrent double-create
-        // into a clean affected-row count instead of a unique violation).
-        let lock = self.dialect.lock_clause();
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-        let existing = sqlx::query(&format!(
-            "SELECT 1 FROM account_head WHERE id = $1 AND subaccount = $2 LIMIT 1{lock}"
-        ))
-        .bind(account.id.id)
-        .bind(account.id.sub)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if existing.is_some() {
-            return Ok(0);
-        }
-
-        // Append the immutable first version, then point the head at it.
         sqlx::query(
             "INSERT INTO accounts (id, subaccount, version, flags, book, metadata) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id, subaccount, version) DO NOTHING"
         )
@@ -113,15 +143,24 @@ impl AccountStore for SqlStore {
     }
 
     async fn list_accounts(&self) -> Result<Vec<Account>, StoreError> {
-        // One row per account via the head; no read-all-versions + dedup.
-        let rows = sqlx::query(
-            "SELECT a.* FROM accounts a \
-             JOIN account_head h \
-             ON h.id = a.id AND h.subaccount = a.subaccount AND h.version = a.version",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rows = sqlx::query(HEAD_JOIN)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
         rows.iter().map(row_to_account).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::head_predicate;
+
+    #[test]
+    fn head_predicate_pairs_id_and_subaccount() {
+        assert_eq!(head_predicate(1, 1), "(h.id = $1 AND h.subaccount = $2)");
+        assert_eq!(
+            head_predicate(2, 1),
+            "(h.id = $1 AND h.subaccount = $2) OR (h.id = $3 AND h.subaccount = $4)"
+        );
     }
 }

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The store answers a set in one statement wherever the caller knows the set up
+  front. A commit used to run a statement per created posting in each posting
+  table, a lock per account it involved, a balance read per bounded key, and a
+  row per involved account in the participation index, all while it held the
+  account locks. The consumed postings cost a locking read and then a delete,
+  where the delete is already the claim, so `RETURNING` reports the same rows
+  from the same statement. Outside the transaction, `get_accounts` called
+  `get_account` per id and `get_posting_states` read the two posting tables
+  separately. `LedgerTx` grew `lock_accounts` and `live_balances`, and
+  `PostingStore` grew `live_balances`, each provided over its single-key form so
+  a backend that cannot do better keeps working. A key with no live posting
+  reads as zero and never as missing, because a caller asks for it to check a
+  bound against it. A grouped balance is one account and one asset per group, so
+  no read folds value across accounts (ADR-0031), and the sums stay the exact
+  ones (ADR-0024).
+- A create no longer probes for the row it is about to insert.
+  `SELECT ... FOR UPDATE` locks nothing on PostgreSQL when the row is absent,
+  which is the only state a create races on, so the lock was nothing and the
+  `ON CONFLICT DO NOTHING` affected count was already the decision.
+  `create_asset` and `create_book` are one statement and no transaction now.
+  `create_account` keeps its transaction, because the version row and the head
+  row must land together. Every lock over a row that exists is unchanged.
+- `CommitStore` now has one required method, `begin`, which returns a
+  `LedgerTx`: the open transaction as the steps a commit needs. The commit
+  sequence lives in `kuatia_storage::tx::apply_envelope` and
+  `apply_transition`, and `commit_envelope` and `commit_transition` are
+  provided over them. Each backend carried the whole policy before, and the two
+  copies had already drifted: the in-memory store derived the projected balance
+  before it applied the spends and the creates, and the SQL store read it
+  after. Both answers agreed, and a guard written two times is a guard that can
+  disagree with itself. The atomicity does not move: the transaction is still
+  the store's, a commit is still one `BEGIN..COMMIT`, and every guard still
+  reads inside it. A backend that can apply a whole transfer more cheaply may
+  still override either provided method. *(breaking for a hand-written `Store`
+  outside the workspace, which now implements `begin` and the `LedgerTx` steps
+  instead of the two commit methods)* (ADR-0037)
+
 ### Added
 
 - `Ledger::transfer(debit, credit, amount, reference)` commits a

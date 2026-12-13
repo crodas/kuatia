@@ -67,14 +67,14 @@ impl Ledger {
         let account_list = self.store.get_accounts(&required.accounts).await?;
         let accounts: HashMap<AccountId, _> = account_list.into_iter().map(|a| (a.id, a)).collect();
 
-        let mut balances = HashMap::new();
-        for (account_id, asset_id) in constrained_balance_keys(&required.balances, &accounts) {
-            // The authoritative live sum, taken from the store rather than
-            // through `balance_exact`, so validating a transfer needs no
-            // registry lookup: an amount cannot be built without a registered
-            // asset, so one that reaches here already had one.
-            let bal = self.store.live_balance(&account_id, &asset_id).await?;
-            balances.insert((account_id, asset_id), internals::cent(&bal));
+        // The authoritative live sums, taken from the store rather than through
+        // `balance_exact`, because a cache point is a fold of the history and a
+        // bound must be read against the live set itself.
+        let keys: Vec<(AccountId, AssetId)> =
+            constrained_balance_keys(&required.balances, &accounts).collect();
+        let mut balances = HashMap::with_capacity(keys.len());
+        for (key, bal) in keys.iter().zip(self.store.live_balances(&keys).await?) {
+            balances.insert(*key, internals::cent(&bal));
         }
 
         // Load the gating book. A missing named (non-default) book is an error;

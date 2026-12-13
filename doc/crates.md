@@ -230,24 +230,40 @@ graph TB
 - **`PostingStore`**: `get_postings`, `get_posting_states`,
   `get_postings_by_account(account, sub?, asset?, filter)`,
   `query_postings(query)`, `live_balance(account, asset) -> Amount`,
-  `live_posting_count(account, asset) -> u64`. The balance is the single money
-  read a backend can compute itself, because it can do so exactly (ADR-0024);
+  `live_balances(keys) -> Vec<Amount>`,
+  `live_posting_count(account, asset) -> u64`. The balance is the money read a
+  backend can compute itself, because it can do so exactly (ADR-0024). Its set
+  form groups by `(account, asset)`, so it folds nothing across accounts;
   the count counts rows, which is what compaction asks before it reads a live
   set. These are all reads, because only `CommitStore` writes a posting
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
   `query_transfers`
-- **`CommitStore`**: `commit_envelope(request) -> CommitOutcome`,
-  `commit_transition(next, event) -> TransitionOutcome`: the atomic write
-  boundary (ADR-0023)
+- **`CommitStore`**: `begin() -> LedgerTx`: the atomic write boundary
+  (ADR-0023). `commit_envelope(request) -> CommitOutcome` and
+  `commit_transition(next, event) -> TransitionOutcome` are provided over it,
+  so a backend implements `begin` and the steps of `LedgerTx` and inherits the
+  sequence (ADR-0037). A backend that can apply a whole transfer its own way
+  may override either one
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`
 - **`AssetStore`**: `create_asset`, `get_asset`, `get_asset_by_code`,
   `list_assets`
 - **`BookStore`**: `create_book`, `get_book`, `list_books`
 
-A commit is one `commit_envelope` transaction and not a sequence of primitives.
-So crash-safety comes from the transaction rather than from write-ahead
-recovery. It is also the only way the ledger ever writes a posting.
+A commit is a sequence of steps inside **one** transaction, and not a sequence
+of writes that each commit on their own. So crash-safety comes from the
+transaction rather than from write-ahead recovery. It is also the only way the
+ledger ever writes a posting.
+
+`LedgerTx` is that transaction, as the steps the sequence needs: read a
+transfer receipt, lock a set of account heads, spend live postings, create
+postings, sum a set of live balances, record a transfer, append an account
+version, append an event, commit. A step is set-oriented wherever the sequence
+knows the whole set up front, so a backend answers in one round trip and not one
+per row. Nothing on it decides anything, and dropping it rolls the
+transaction back, which is how a refused commit leaves nothing behind.
+`apply_envelope` and `apply_transition` hold the order, once, for every
+backend.
 
 #### Derived posting state
 

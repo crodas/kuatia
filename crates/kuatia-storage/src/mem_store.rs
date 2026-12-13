@@ -3,26 +3,27 @@
 //! Accounts are stored as append-only version logs keyed by `AccountId`.
 
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockWriteGuard};
 
 use kuatia_types::autoid::AutoId;
 use kuatia_types::internals;
 use kuatia_types::internals::Cent;
 use kuatia_types::{
     Account, AccountId, Amount, Asset, AssetId, Book, BookId, Posting, PostingFilter, PostingId,
-    PostingState, TransferId,
+    PostingState, Receipt, TransferId,
 };
 
 use crate::error::StoreError;
 use crate::events::{EventStore, LedgerEvent, event_dedup_key};
 use crate::query::{filter_transfers, paginate};
 use crate::store::{
-    AccountStore, AssetStore, BalanceProjection, BalanceProjectionStore, BookStore, CommitOutcome,
-    CommitRejection, CommitRequest, CommitStore, Page, PostingStore, TransferQuery, TransferRecord,
-    TransferStore, TransitionOutcome, TransitionRejection,
+    AccountStore, AssetStore, BalanceProjection, BalanceProjectionStore, BookStore, CommitStore,
+    Page, PostingStore, TransferQuery, TransferRecord, TransferStore,
 };
+use crate::tx::{LedgerTx, SpentPosting};
 
 /// Postings held as an immutable record table plus a live index. The live index
 /// holds full row copies, so a live-set read never merges back to the immutable
@@ -357,176 +358,180 @@ fn append_event_locked(events: &mut Vec<LedgerEvent>, autoid: &AutoId, event: &L
     });
 }
 
+/// What a transaction has changed, so a drop can put it back.
+///
+/// These tables have no rollback of their own, and a commit is all-or-nothing.
+/// A log of what one transaction touched stays proportional to that
+/// transaction, which a copy of the tables would not.
+#[derive(Default)]
+struct Undo {
+    live_removed: Vec<Posting>,
+    live_inserted: Vec<PostingId>,
+    immutable_inserted: Vec<PostingId>,
+    transfers_inserted: Vec<TransferId>,
+    versions_appended: Vec<AccountId>,
+    events_len: usize,
+}
+
+/// One transaction over [`InMemoryStore`], as the write guards it holds.
+///
+/// Taking every guard for the life of the handle is what makes the transaction
+/// atomic here: no other writer runs while it is open, and no reader sees a
+/// half-applied state. The guards are taken in the order the store fixes,
+/// `accounts → postings → transfers → transfer_accounts → events`, so two
+/// transactions cannot deadlock against each other.
+struct MemTx<'a> {
+    accounts: RwLockWriteGuard<'a, HashMap<AccountId, Vec<Account>>>,
+    postings: RwLockWriteGuard<'a, PostingTables>,
+    transfers: RwLockWriteGuard<'a, HashMap<TransferId, TransferRecord>>,
+    transfer_accounts: RwLockWriteGuard<'a, HashMap<TransferId, Vec<AccountId>>>,
+    events: RwLockWriteGuard<'a, Vec<LedgerEvent>>,
+    autoid: &'a AutoId,
+    undo: Undo,
+    committed: bool,
+}
+
+impl Drop for MemTx<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for id in self.undo.live_inserted.drain(..) {
+            self.postings.live.remove(&id);
+        }
+        for id in self.undo.immutable_inserted.drain(..) {
+            self.postings.immutable.remove(&id);
+        }
+        for posting in self.undo.live_removed.drain(..) {
+            self.postings.live.insert(posting.id, posting);
+        }
+        for tid in self.undo.transfers_inserted.drain(..) {
+            self.transfers.remove(&tid);
+            self.transfer_accounts.remove(&tid);
+        }
+        for id in self.undo.versions_appended.drain(..) {
+            if let Some(versions) = self.accounts.get_mut(&id) {
+                versions.pop();
+            }
+        }
+        self.events.truncate(self.undo.events_len);
+    }
+}
+
 #[async_trait]
-impl CommitStore for InMemoryStore {
-    async fn commit_envelope(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
-        let overflow = || StoreError::Internal("commit: monetary overflow".to_string());
-
-        // Fixed lock order: accounts → postings → transfers → transfer_accounts →
-        // events. The whole apply happens under these guards, so the commit is
-        // atomic and its guards cannot race a concurrent commit or transition.
-        let accounts = self.accounts.read().await;
-        let mut postings = self.postings.write().await;
-        let mut transfers = self.transfers.write().await;
-        let mut transfer_accounts = self.transfer_accounts.write().await;
-        let mut events = self.events.write().await;
-
-        let tid = req.transfer_id;
-
-        // Idempotency: an already-committed transfer returns its receipt.
-        if let Some(existing) = transfers.get(&tid) {
-            return Ok(CommitOutcome::AlreadyCommitted(existing.receipt.clone()));
-        }
-
-        let account_of = |aid: &AccountId| -> Result<&Account, StoreError> {
-            accounts
-                .get(aid)
-                .and_then(|v| v.last())
-                .ok_or_else(|| StoreError::Internal(format!("commit: account {aid:?} missing")))
-        };
-
-        // Freeze/close guard, strict inside the lock.
-        for aid in req.involved {
-            let account = account_of(aid)?;
-            if account.is_frozen() {
-                return Ok(CommitOutcome::Rejected(CommitRejection::AccountFrozen(
-                    *aid,
-                )));
-            }
-            if account.is_closed() {
-                return Ok(CommitOutcome::Rejected(CommitRejection::AccountClosed(
-                    *aid,
-                )));
-            }
-        }
-
-        // Double-spend guard: every consumed id must still be Active. This is the
-        // atomic single-winner claim; it applies nothing on a miss.
-        for id in req.consume {
-            if !postings.live.contains_key(id) {
-                return Ok(CommitOutcome::Rejected(CommitRejection::DoubleSpend(*id)));
-            }
-        }
-
-        // Balance floor and ceiling for accounts that carry one: the projected
-        // live balance per touched (owner, asset) must stay inside it. Computed
-        // from the surviving active rows (post-consume) plus created deltas, in
-        // Rust with checked arithmetic, segregated by subaccount.
-        let consumed_set: HashSet<PostingId> = req.consume.iter().copied().collect();
-        for aid in req.involved {
-            let account = account_of(aid)?;
-            let (forbids_overdraft, forbids_surplus) =
-                (account.forbids_overdraft(), account.forbids_surplus());
-            if !forbids_overdraft && !forbids_surplus {
-                continue;
-            }
-            let mut assets: HashSet<AssetId> = HashSet::new();
-            for p in req.create.iter().filter(|p| p.owner == *aid) {
-                assets.insert(p.asset());
-            }
-            for id in req.consume {
-                if let Some(p) = postings.live.get(id).filter(|p| p.owner == *aid) {
-                    assets.insert(p.asset());
-                }
-            }
-            for asset in assets {
-                let live_sum = Cent::checked_sum(
-                    postings
-                        .live
-                        .values()
-                        .filter(|p| {
-                            p.owner == *aid && p.asset() == asset && !consumed_set.contains(&p.id)
-                        })
-                        .map(|p| internals::cent(&p.amount)),
-                )
-                .map_err(|_| overflow())?;
-                let created_sum = Cent::checked_sum(
-                    req.create
-                        .iter()
-                        .filter(|p| p.owner == *aid && p.asset() == asset)
-                        .map(|p| internals::cent(&p.amount)),
-                )
-                .map_err(|_| overflow())?;
-                let projected = live_sum.checked_add(created_sum).map_err(|_| overflow())?;
-                if forbids_overdraft && projected.is_negative() {
-                    return Ok(CommitOutcome::Rejected(
-                        CommitRejection::OverdraftExceeded {
-                            account: *aid,
-                            asset,
-                            projected,
-                        },
-                    ));
-                }
-                if forbids_surplus && projected.is_positive() {
-                    return Ok(CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
-                        account: *aid,
-                        asset,
-                        projected,
-                    }));
-                }
-            }
-        }
-
-        // Apply: spend consumed (immutable copy stays → Spent), insert+activate
-        // created, store and index the transfer, append the event.
-        for id in req.consume {
-            postings.live.remove(id);
-        }
-        for p in req.create {
-            postings.immutable.entry(p.id).or_insert_with(|| p.clone());
-            postings.live.insert(p.id, p.clone());
-        }
-        transfer_accounts.insert(tid, req.involved.to_vec());
-        let receipt = req.record.receipt.clone();
-        transfers.insert(tid, req.record);
-        append_event_locked(&mut events, &self.autoid, &req.event);
-
-        Ok(CommitOutcome::Committed(receipt))
+impl LedgerTx for MemTx<'_> {
+    async fn transfer_receipt(&mut self, id: &TransferId) -> Result<Option<Receipt>, StoreError> {
+        Ok(self.transfers.get(id).map(|record| record.receipt.clone()))
     }
 
-    async fn commit_transition(
-        &self,
-        next: Account,
-        event: LedgerEvent,
-    ) -> Result<TransitionOutcome, StoreError> {
-        // Lock order accounts → events, a prefix of the commit order, so the two
-        // atomic writers never deadlock.
-        let mut accounts = self.accounts.write().await;
-        let mut events = self.events.write().await;
+    async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError> {
+        // The write guard this handle already holds is the lock.
+        Ok(self.accounts.get(id).and_then(|v| v.last()).cloned())
+    }
 
-        let id = next.id;
-        let versions = accounts
-            .get_mut(&id)
-            .ok_or_else(|| StoreError::Internal(format!("transition: account {id:?} missing")))?;
-        let current = versions.last().ok_or_else(|| {
-            StoreError::Internal(format!("transition: account {id:?} has no version"))
+    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError> {
+        let mut spent = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(posting) = self.postings.live.remove(id) {
+                spent.push(SpentPosting {
+                    id: posting.id,
+                    owner: posting.owner,
+                    asset: posting.asset(),
+                });
+                self.undo.live_removed.push(posting);
+            }
+        }
+        Ok(spent)
+    }
+
+    async fn create_postings(&mut self, postings: &[Posting]) -> Result<(), StoreError> {
+        for p in postings {
+            if let Entry::Vacant(slot) = self.postings.immutable.entry(p.id) {
+                slot.insert(p.clone());
+                self.undo.immutable_inserted.push(p.id);
+            }
+            self.postings.live.insert(p.id, p.clone());
+            self.undo.live_inserted.push(p.id);
+        }
+        Ok(())
+    }
+
+    async fn live_balance(
+        &mut self,
+        account: &AccountId,
+        asset: &AssetId,
+    ) -> Result<Cent, StoreError> {
+        Cent::checked_sum(
+            self.postings
+                .live
+                .values()
+                .filter(|p| p.owner == *account && p.asset() == *asset)
+                .map(|p| internals::cent(&p.amount)),
+        )
+        .map_err(|_| StoreError::Internal("commit: monetary overflow".to_string()))
+    }
+
+    async fn record_transfer(
+        &mut self,
+        record: &TransferRecord,
+        involved: &[AccountId],
+    ) -> Result<(), StoreError> {
+        let tid = record.receipt.transfer_id;
+        self.transfers.insert(tid, record.clone());
+        self.transfer_accounts.insert(tid, involved.to_vec());
+        self.undo.transfers_inserted.push(tid);
+        Ok(())
+    }
+
+    async fn append_account_version(&mut self, next: &Account) -> Result<(), StoreError> {
+        let versions = self.accounts.get_mut(&next.id).ok_or_else(|| {
+            StoreError::Internal(format!("transition: account {:?} missing", next.id))
         })?;
+        versions.push(next.clone());
+        self.undo.versions_appended.push(next.id);
+        Ok(())
+    }
 
-        if current.is_closed() {
-            return Ok(TransitionOutcome::Rejected(
-                TransitionRejection::AlreadyClosed(id),
-            ));
-        }
-        let current_version = current.version;
-        if current_version >= next.version {
-            // Already applied: ensure the (idempotent) event and report it.
-            append_event_locked(&mut events, &self.autoid, &event);
-            return Ok(TransitionOutcome::AlreadyApplied);
-        }
-        let expected = current_version
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Internal("account version overflow".to_string()))?;
-        if next.version != expected {
-            return Ok(TransitionOutcome::Rejected(
-                TransitionRejection::VersionConflict {
-                    account: id,
-                    expected: next.version,
-                },
-            ));
-        }
-        versions.push(next);
-        append_event_locked(&mut events, &self.autoid, &event);
-        Ok(TransitionOutcome::Applied)
+    async fn append_event(&mut self, event: &LedgerEvent) -> Result<(), StoreError> {
+        append_event_locked(&mut self.events, self.autoid, event);
+        Ok(())
+    }
+
+    async fn commit(mut self: Box<Self>) -> Result<(), StoreError> {
+        // The writes already landed under the guards, so a commit is the
+        // decision not to put them back.
+        self.committed = true;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CommitStore for InMemoryStore {
+    async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>, StoreError> {
+        // Fixed guard order: accounts → postings → transfers → transfer_accounts
+        // → events. `commit_transition` once took a prefix of it and the commit
+        // took a read guard on accounts; one handle serves both now, so it takes
+        // the write guard throughout.
+        let accounts = self.accounts.write().await;
+        let postings = self.postings.write().await;
+        let transfers = self.transfers.write().await;
+        let transfer_accounts = self.transfer_accounts.write().await;
+        let events = self.events.write().await;
+        let events_len = events.len();
+
+        Ok(Box::new(MemTx {
+            accounts,
+            postings,
+            transfers,
+            transfer_accounts,
+            events,
+            autoid: &self.autoid,
+            undo: Undo {
+                events_len,
+                ..Undo::default()
+            },
+            committed: false,
+        }))
     }
 }
 

@@ -22,6 +22,7 @@ use kuatia_types::{
 
 use crate::error::StoreError;
 use crate::events::{EventStore, LedgerEvent};
+use crate::tx::{LedgerTx, apply_envelope, apply_transition};
 
 /// Pairs a committed transfer with its receipt.
 #[derive(Debug, Clone)]
@@ -144,8 +145,8 @@ pub trait PostingStore: Send + Sync {
     /// Sum the live postings of one `(account, asset)` pair, which is the
     /// balance of that account in that asset.
     ///
-    /// The one place a backend is allowed to add up money itself, and only
-    /// because it can do so exactly (ADR-0024). The SQL store folds native
+    /// A backend is allowed to add up money here, and only because it can do so
+    /// exactly (ADR-0024). The SQL store folds native
     /// amount columns inside the database, and sends no row per posting to the
     /// caller. An overflow is an error, never a wrap.
     async fn live_balance(
@@ -153,6 +154,23 @@ pub trait PostingStore: Send + Sync {
         account: &AccountId,
         asset: &AssetId,
     ) -> Result<Amount, StoreError>;
+
+    /// The same sum over a set of keys, answered in `keys` order. A key with no
+    /// live posting is zero and never absent, because a caller reads a balance
+    /// against it either way.
+    ///
+    /// A group is one account and one asset, so this folds nothing across
+    /// accounts and stays account scoped (ADR-0031).
+    async fn live_balances(
+        &self,
+        keys: &[(AccountId, AssetId)],
+    ) -> Result<Vec<Amount>, StoreError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for (account, asset) in keys {
+            out.push(self.live_balance(account, asset).await?);
+        }
+        Ok(out)
+    }
 
     /// Count the live postings of one `(account, asset)` pair.
     ///
@@ -399,21 +417,52 @@ pub enum TransitionRejection {
 /// than best-effort (ADR-0023, which supersedes ADR-0003).
 #[async_trait]
 pub trait CommitStore: Send + Sync {
+    /// Open one transaction over the store.
+    ///
+    /// This is the only method of the commit path a backend has to write. The
+    /// two methods below are the sequence, and they are the same sequence for
+    /// every backend, so each one is provided here rather than copied into each
+    /// implementation. A backend with a cheaper way to apply a whole transfer,
+    /// a sharded one for instance, may still override them (ADR-0023 keeps that
+    /// route open).
+    async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>, StoreError>;
+
     /// Commit a validated transfer atomically. It spends `consume`, inserts and
     /// activates `create`, stores the transfer indexed under `involved`, and
     /// appends `event`. All of that is one transaction, which re-checks
     /// double-spend, freeze/close, and the balance floor and ceiling inside
     /// itself.
-    async fn commit_envelope(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError>;
+    ///
+    /// The transaction is committed only when the whole sequence applies. Every
+    /// other outcome drops it, and a drop is a rollback, so a rejection leaves
+    /// nothing behind.
+    async fn commit_envelope(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
+        let mut tx = self.begin().await?;
+        let outcome = apply_envelope(tx.as_mut(), &req).await?;
+        if matches!(outcome, CommitOutcome::Committed(_)) {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
 
     /// Apply one account-version transition atomically. It appends `next` (a
     /// version bump with flags flipped) and its lifecycle `event` in one
     /// transaction. It also guards the version chain and a closed account.
+    ///
+    /// An already-applied transition still commits, because it appends the
+    /// event that a lost response may have dropped.
     async fn commit_transition(
         &self,
         next: Account,
         event: LedgerEvent,
-    ) -> Result<TransitionOutcome, StoreError>;
+    ) -> Result<TransitionOutcome, StoreError> {
+        let mut tx = self.begin().await?;
+        let outcome = apply_transition(tx.as_mut(), &next, &event).await?;
+        if !matches!(outcome, TransitionOutcome::Rejected(_)) {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
 }
 
 // ---------------------------------------------------------------------------

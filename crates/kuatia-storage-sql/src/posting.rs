@@ -22,6 +22,7 @@ use kuatia_types::*;
 use crate::SqlStore;
 use crate::dialect::Dialect;
 use crate::row::{row_to_cent, row_to_posting, transfer_id_to_hex};
+use kuatia_types::internals::Cent;
 
 /// The live-balance aggregate, shared by [`PostingStore::live_balance`] and the
 /// in-transaction overdraft floor in `commit`, so both read the balance the
@@ -31,6 +32,29 @@ pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
     format!(
         "SELECT {} AS total FROM live_postings \
          WHERE owner = $1 AND subaccount = $2 AND asset = $3",
+        dialect.money_sum("value")
+    )
+}
+
+/// The same aggregate over a set of `(account, asset)` keys, one group a key.
+/// It folds nothing across accounts, so a grouped read is still account scoped
+/// (ADR-0031), and the sum is the exact one of [`live_balance_sql`].
+pub(crate) fn live_balances_sql(dialect: Dialect, count: usize) -> String {
+    let keys = (0..count)
+        .map(|i| {
+            let p = 1 + (i as u32) * 3;
+            format!(
+                "(owner = ${} AND subaccount = ${} AND asset = ${})",
+                p,
+                p + 1,
+                p + 2
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!(
+        "SELECT owner, subaccount, asset, {} AS total FROM live_postings \
+         WHERE {keys} GROUP BY owner, subaccount, asset",
         dialect.money_sum("value")
     )
 }
@@ -56,7 +80,7 @@ pub(crate) fn joined(table: &str) -> String {
     format!("{table} LEFT JOIN assets ON assets.id = {table}.asset")
 }
 
-/// Maximum posting ids matched by a single statement. `id_predicate` expands to
+/// Maximum ids matched by a single statement. `id_predicate` expands to
 /// an `OR` of `n` equality pairs. So the constraint that binds is the
 /// expression-tree depth limit of SQLite (`SQLITE_MAX_EXPR_DEPTH`, default
 /// 1000). A chain of `n` `OR`s reaches that at roughly `n` deep. It caps well
@@ -74,13 +98,70 @@ pub(crate) const MAX_IDS_PER_QUERY: usize = 500;
 /// sequence. `ids` must be non-empty and no longer than [`MAX_IDS_PER_QUERY`];
 /// larger sets are split into chunks by the caller.
 pub(crate) fn id_predicate(count: usize, start: u32) -> String {
+    predicate_with("", count, start)
+}
+
+/// [`id_predicate`] with every column qualified by `alias`, for a statement that
+/// names both posting tables and would otherwise read `transfer_id` as
+/// ambiguous.
+pub(crate) fn aliased_id_predicate(alias: &str, count: usize, start: u32) -> String {
+    predicate_with(&format!("{alias}."), count, start)
+}
+
+fn predicate_with(prefix: &str, count: usize, start: u32) -> String {
     (0..count)
         .map(|i| {
             let p = start + (i as u32) * 2;
-            format!("(transfer_id = ${} AND idx = ${})", p, p + 1)
+            format!(
+                "({prefix}transfer_id = ${} AND {prefix}idx = ${})",
+                p,
+                p + 1
+            )
         })
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+/// Maximum rows written by a single multi-row `INSERT`. This is a bind budget
+/// and not a row count: the widest insert binds six parameters a row, so `100`
+/// stays far under the parameter limits (SQLite 32766, PostgreSQL 65535). A
+/// `VALUES` list is flat, so the expression-depth limit that caps
+/// [`MAX_IDS_PER_QUERY`] does not apply here. Callers chunk.
+pub(crate) const MAX_ROWS_PER_INSERT: usize = 100;
+
+/// Build the `VALUES` list of a multi-row insert of `rows` tuples, `width`
+/// placeholders each, from `$start` on: `($1, $2), ($3, $4) ...`. The caller
+/// binds each row's columns in order, to match the placeholder sequence.
+pub(crate) fn values_list(rows: usize, width: u32, start: u32) -> String {
+    (0..rows)
+        .map(|r| {
+            let base = start + (r as u32) * width;
+            let cols = (0..width)
+                .map(|c| format!("${}", base + c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({cols})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The same list for a posting insert, where the last of the six columns is an
+/// amount and must carry the cast [`Dialect::money_bind`] adds. The caller binds
+/// the five plain columns and then the amount through
+/// [`bind_money`](crate::row::bind_money), in that order.
+pub(crate) fn posting_values(rows: usize, start: u32, dialect: Dialect) -> String {
+    (0..rows)
+        .map(|r| {
+            let base = start + (r as u32) * 6;
+            let plain = (0..5)
+                .map(|c| format!("${}", base + c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({plain}, {})", dialect.money_bind(base + 5))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[async_trait]
@@ -203,6 +284,64 @@ impl PostingStore for SqlStore {
         Ok(internals::amount(Arc::new(definition), total))
     }
 
+    /// One grouped aggregate for the sums, then one registry read per distinct
+    /// asset, instead of both per key. The registry cannot be joined for the
+    /// same reason it cannot in [`PostingStore::live_balance`]: the aggregate
+    /// collapses the rows, and a zero balance has no row to take an asset from.
+    async fn live_balances(
+        &self,
+        keys: &[(AccountId, AssetId)],
+    ) -> Result<Vec<Amount>, StoreError> {
+        let mut totals: HashMap<(AccountId, AssetId), Cent> = HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(MAX_IDS_PER_QUERY) {
+            let sql = live_balances_sql(self.dialect, chunk.len());
+            let mut q = sqlx::query(&sql);
+            for (account, asset) in chunk {
+                q = q.bind(account.id).bind(account.sub).bind(asset.0 as i32);
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            for row in &rows {
+                let owner: i64 = row
+                    .try_get("owner")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let subaccount: i64 = row
+                    .try_get("subaccount")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let asset: i32 = row
+                    .try_get("asset")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let total = row_to_cent(self.dialect, row, "total")?;
+                totals.insert(
+                    (
+                        AccountId::with_sub(owner, subaccount),
+                        AssetId::new(asset as u32),
+                    ),
+                    total,
+                );
+            }
+        }
+
+        let mut definitions: HashMap<AssetId, Arc<Asset>> = HashMap::new();
+        for (_, asset) in keys {
+            if !definitions.contains_key(asset) {
+                definitions.insert(*asset, Arc::new(self.get_asset(asset).await?));
+            }
+        }
+
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let definition = definitions
+                .get(&key.1)
+                .ok_or_else(|| StoreError::NotFound(format!("asset {:?}", key.1)))?;
+            let total = totals.get(key).copied().unwrap_or_default();
+            out.push(internals::amount(Arc::clone(definition), total));
+        }
+        Ok(out)
+    }
+
     async fn live_posting_count(
         &self,
         account: &AccountId,
@@ -231,11 +370,11 @@ impl PostingStore for SqlStore {
             return Ok(Vec::new());
         }
 
-        // Two set-based queries per chunk: membership of the live table decides
-        // Live, and `postings` decides Spent vs Missing for ids absent from it.
-        // Reuses the portable `id_predicate` (an OR of equality pairs; row-value
-        // `IN` is not portable across SQLite and PostgreSQL), binding each id as
-        // `(hex, idx)`.
+        // One set-based query per chunk. `postings` holds every id ever written,
+        // so a row absent from it is Missing, and the left-joined live row is
+        // what separates Live from Spent. Reuses the portable `id_predicate` (an
+        // OR of equality pairs; row-value `IN` is not portable across SQLite and
+        // PostgreSQL), binding each id as `(hex, idx)`.
 
         // Key membership by the same `(hex, idx)` values that were bound, so the
         // per-id lookup below matches without decoding transfer ids back.
@@ -256,36 +395,32 @@ impl PostingStore for SqlStore {
             std::collections::HashSet::new();
 
         for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
-            let predicate = id_predicate(chunk.len(), 1);
-
-            let live_sql = format!("SELECT transfer_id, idx FROM live_postings WHERE {predicate}");
-            let mut live_q = sqlx::query(&live_sql);
+            let sql = format!(
+                "SELECT p.transfer_id, p.idx, l.transfer_id AS live_id \
+                 FROM postings p LEFT JOIN live_postings l \
+                 ON l.transfer_id = p.transfer_id AND l.idx = p.idx \
+                 WHERE {}",
+                aliased_id_predicate("p", chunk.len(), 1)
+            );
+            let mut q = sqlx::query(&sql);
             for id in chunk {
-                live_q = live_q
+                q = q
                     .bind(transfer_id_to_hex(&id.transfer))
                     .bind(id.index as i16);
             }
-            let live_rows = live_q
+            let rows = q
                 .fetch_all(&self.pool)
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
-            for row in &live_rows {
-                live.insert(row_key(row)?);
-            }
-
-            let present_sql = format!("SELECT transfer_id, idx FROM postings WHERE {predicate}");
-            let mut present_q = sqlx::query(&present_sql);
-            for id in chunk {
-                present_q = present_q
-                    .bind(transfer_id_to_hex(&id.transfer))
-                    .bind(id.index as i16);
-            }
-            let present_rows = present_q
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
-            for row in &present_rows {
-                present.insert(row_key(row)?);
+            for row in &rows {
+                let key = row_key(row)?;
+                let live_id: Option<String> = row
+                    .try_get("live_id")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                if live_id.is_some() {
+                    live.insert(key.clone());
+                }
+                present.insert(key);
             }
         }
 
@@ -371,5 +506,44 @@ impl PostingStore for SqlStore {
             items,
             total: total as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_list_numbers_each_row_in_order() {
+        assert_eq!(values_list(1, 4, 1), "($1, $2, $3, $4)");
+        assert_eq!(
+            values_list(3, 4, 1),
+            "($1, $2, $3, $4), ($5, $6, $7, $8), ($9, $10, $11, $12)"
+        );
+    }
+
+    #[test]
+    fn aliased_id_predicate_qualifies_both_columns() {
+        assert_eq!(
+            aliased_id_predicate("p", 2, 1),
+            "(p.transfer_id = $1 AND p.idx = $2) OR (p.transfer_id = $3 AND p.idx = $4)"
+        );
+        assert_eq!(
+            id_predicate(2, 1),
+            "(transfer_id = $1 AND idx = $2) OR (transfer_id = $3 AND idx = $4)"
+        );
+    }
+
+    #[test]
+    fn posting_values_casts_only_the_amount() {
+        assert_eq!(
+            posting_values(2, 1, Dialect::Sqlite),
+            "($1, $2, $3, $4, $5, $6), ($7, $8, $9, $10, $11, $12)"
+        );
+        assert_eq!(
+            posting_values(2, 1, Dialect::Postgres),
+            "($1, $2, $3, $4, $5, CAST($6 AS NUMERIC)), \
+             ($7, $8, $9, $10, $11, CAST($12 AS NUMERIC))"
+        );
     }
 }
