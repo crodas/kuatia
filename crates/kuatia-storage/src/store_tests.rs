@@ -1552,6 +1552,371 @@ pub async fn tx_live_balances_see_their_own_writes(store: &(impl Store + 'static
     assert_eq!(balances, vec![Cent::from(90), Cent::from(0)]);
 }
 
+// ---------------------------------------------------------------------------
+// CommitStore (atomic batch) tests
+// ---------------------------------------------------------------------------
+
+/// The owned parts a [`CommitRequest`] borrows from, so a test can hold a whole
+/// batch of requests alive at once.
+///
+/// `involved` covers the owners of the consumed postings as well as the created
+/// ones, because that set is what the freeze, close and balance guards walk.
+struct BatchLeg {
+    transfer_id: TransferId,
+    consume: Vec<PostingId>,
+    create: Vec<Posting>,
+    involved: Vec<AccountId>,
+}
+
+impl BatchLeg {
+    fn new(transfer_id: TransferId, consume: &[Posting], create: Vec<Posting>) -> Self {
+        let mut involved: Vec<AccountId> = create.iter().map(|p| p.owner).collect();
+        involved.extend(consume.iter().map(|p| p.owner));
+        involved.sort();
+        involved.dedup();
+        Self {
+            transfer_id,
+            consume: consume.iter().map(|p| p.id).collect(),
+            create,
+            involved,
+        }
+    }
+
+    fn request(&self) -> CommitRequest<'_> {
+        let envelope = EnvelopeBuilder::new()
+            .consumes(self.consume.clone())
+            .creates(
+                self.create
+                    .iter()
+                    .map(|p| NewPosting {
+                        owner: p.owner,
+                        amount: p.amount.clone(),
+                        payer: None,
+                    })
+                    .collect(),
+            )
+            .build();
+        CommitRequest {
+            transfer_id: self.transfer_id,
+            consume: &self.consume,
+            create: &self.create,
+            record: TransferRecord {
+                envelope,
+                receipt: Receipt {
+                    transfer_id: self.transfer_id,
+                },
+                created_at: 1000,
+            },
+            involved: &self.involved,
+            event: committed_event(self.transfer_id),
+        }
+    }
+}
+
+/// Create the accounts a batch names, since the freeze and close guard refuses
+/// an unknown account, and register the assets its postings name.
+async fn seed_batch_accounts(
+    store: &(impl Store + 'static),
+    accounts: &[(i64, AccountFlags)],
+    assets: &[u32],
+) {
+    for (id, flags) in accounts {
+        store
+            .create_account(make_account(*id, *flags))
+            .await
+            .unwrap();
+    }
+    for asset in assets {
+        store.create_asset(seed_asset(*asset)).await.unwrap();
+    }
+}
+
+/// Every request of a batch applies, in the order given.
+pub async fn commit_batch_applies_every_request(store: &(impl Store + 'static)) {
+    seed_batch_accounts(
+        store,
+        &[
+            (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (99, AccountFlags::empty()),
+        ],
+        &[1],
+    )
+    .await;
+
+    let tid1 = TransferId([0xB1; 32]);
+    let tid2 = TransferId([0xB2; 32]);
+    let legs = [
+        BatchLeg::new(
+            tid1,
+            &[],
+            vec![
+                make_posting(tid1.0, 0, 1, 1, 100),
+                make_posting(tid1.0, 1, 99, 1, -100),
+            ],
+        ),
+        BatchLeg::new(
+            tid2,
+            &[],
+            vec![
+                make_posting(tid2.0, 0, 2, 1, 70),
+                make_posting(tid2.0, 1, 99, 1, -70),
+            ],
+        ),
+    ];
+
+    let outcome = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        BatchOutcome::Committed(vec![
+            Receipt { transfer_id: tid1 },
+            Receipt { transfer_id: tid2 },
+        ])
+    );
+    assert!(store.get_transfer(&tid1).await.unwrap().is_some());
+    assert!(store.get_transfer(&tid2).await.unwrap().is_some());
+}
+
+/// The reason a batch exists: request 2 spends the posting request 1 created,
+/// through an account that forbids overdraft and held nothing before the batch.
+/// Neither transfer can be the other's movement, and no commit lands between
+/// them.
+pub async fn commit_batch_chains_a_funded_account(store: &(impl Store + 'static)) {
+    seed_batch_accounts(
+        store,
+        &[
+            (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (99, AccountFlags::empty()),
+        ],
+        &[1],
+    )
+    .await;
+
+    let tid1 = TransferId([0xC5; 32]);
+    let tid2 = TransferId([0xC6; 32]);
+    let funding = make_posting(tid1.0, 0, 1, 1, 100);
+    let spend = make_posting(tid2.0, 0, 2, 1, 100);
+    let legs = [
+        BatchLeg::new(
+            tid1,
+            &[],
+            vec![funding.clone(), make_posting(tid1.0, 1, 99, 1, -100)],
+        ),
+        BatchLeg::new(tid2, std::slice::from_ref(&funding), vec![spend.clone()]),
+    ];
+
+    let outcome = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, BatchOutcome::Committed(ref r) if r.len() == 2),
+        "batch did not commit: {outcome:?}"
+    );
+
+    // The funding posting was created and spent inside one transaction, so it
+    // is a spent record and the account that passed it through holds nothing.
+    assert_eq!(state_of(store, funding.id).await, PostingState::Spent);
+    assert_eq!(state_of(store, spend.id).await, PostingState::Live);
+    assert!(
+        store
+            .get_postings_by_account(1, None, Some(&AssetId::new(1)), PostingFilter::Live)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A guard that refuses one request discards the whole batch, the requests
+/// before it included.
+pub async fn commit_batch_rejection_applies_nothing(store: &(impl Store + 'static)) {
+    seed_batch_accounts(
+        store,
+        &[
+            (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (99, AccountFlags::empty()),
+        ],
+        &[1],
+    )
+    .await;
+
+    let tid1 = TransferId([0xB5; 32]);
+    let tid2 = TransferId([0xB6; 32]);
+    let created = make_posting(tid1.0, 0, 1, 1, 100);
+    // Never live, so the double-spend guard refuses the second request.
+    let phantom = make_posting([0xEE; 32], 0, 1, 1, 50);
+    let legs = [
+        BatchLeg::new(
+            tid1,
+            &[],
+            vec![created.clone(), make_posting(tid1.0, 1, 99, 1, -100)],
+        ),
+        BatchLeg::new(
+            tid2,
+            std::slice::from_ref(&phantom),
+            vec![make_posting(tid2.0, 0, 2, 1, 50)],
+        ),
+    ];
+
+    let outcome = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        BatchOutcome::Rejected {
+            index: 1,
+            reason: CommitRejection::DoubleSpend(phantom.id),
+        }
+    );
+    assert!(store.get_transfer(&tid1).await.unwrap().is_none());
+    assert!(store.get_transfer(&tid2).await.unwrap().is_none());
+    assert_eq!(state_of(store, created.id).await, PostingState::Missing);
+}
+
+/// Two requests of one batch that consume the same posting: the second is a
+/// double spend inside the batch, and the batch applies nothing.
+pub async fn commit_batch_consuming_one_posting_twice_is_rejected(store: &(impl Store + 'static)) {
+    seed_batch_accounts(
+        store,
+        &[
+            (1, AccountFlags::empty()),
+            (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+        ],
+        &[1],
+    )
+    .await;
+    let funded = make_posting([0xA7; 32], 0, 1, 1, 100);
+    seed_live(store, 7, std::slice::from_ref(&funded)).await;
+
+    let tid1 = TransferId([0xB7; 32]);
+    let tid2 = TransferId([0xB8; 32]);
+    let legs = [
+        BatchLeg::new(
+            tid1,
+            std::slice::from_ref(&funded),
+            vec![make_posting(tid1.0, 0, 2, 1, 100)],
+        ),
+        BatchLeg::new(
+            tid2,
+            std::slice::from_ref(&funded),
+            vec![make_posting(tid2.0, 0, 2, 1, 100)],
+        ),
+    ];
+
+    let outcome = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        BatchOutcome::Rejected {
+            index: 1,
+            reason: CommitRejection::DoubleSpend(funded.id),
+        }
+    );
+    assert!(store.get_transfer(&tid1).await.unwrap().is_none());
+    assert_eq!(state_of(store, funded.id).await, PostingState::Live);
+}
+
+/// A replayed batch reports every request as already committed and moves no
+/// value. This is the retry after a lost response.
+pub async fn commit_batch_replay_moves_no_value(store: &(impl Store + 'static)) {
+    seed_batch_accounts(
+        store,
+        &[
+            (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (99, AccountFlags::empty()),
+        ],
+        &[1],
+    )
+    .await;
+
+    let tid = TransferId([0xB9; 32]);
+    let created = make_posting(tid.0, 0, 1, 1, 100);
+    let legs = [BatchLeg::new(
+        tid,
+        &[],
+        vec![created.clone(), make_posting(tid.0, 1, 99, 1, -100)],
+    )];
+
+    let first = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert!(matches!(first, BatchOutcome::Committed(_)));
+
+    let second = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        BatchOutcome::AlreadyCommitted(vec![Receipt { transfer_id: tid }])
+    );
+    assert_eq!(state_of(store, created.id).await, PostingState::Live);
+    assert_eq!(
+        store
+            .get_postings_by_account(1, None, Some(&AssetId::new(1)), PostingFilter::Live)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A batch where some requests are committed and some are not describes no
+/// single state to reach, so it is refused and applies nothing. An atomic batch
+/// cannot produce that state itself: one transfer was committed on its own.
+pub async fn commit_batch_partial_replay_is_refused(store: &(impl Store + 'static)) {
+    seed_batch_accounts(
+        store,
+        &[
+            (1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
+            (99, AccountFlags::empty()),
+        ],
+        &[1],
+    )
+    .await;
+
+    let tid1 = TransferId([0xBA; 32]);
+    let tid2 = TransferId([0xBB; 32]);
+    let legs = [
+        BatchLeg::new(
+            tid1,
+            &[],
+            vec![
+                make_posting(tid1.0, 0, 1, 1, 100),
+                make_posting(tid1.0, 1, 99, 1, -100),
+            ],
+        ),
+        BatchLeg::new(
+            tid2,
+            &[],
+            vec![
+                make_posting(tid2.0, 0, 2, 1, 40),
+                make_posting(tid2.0, 1, 99, 1, -40),
+            ],
+        ),
+    ];
+
+    let alone = store.commit_envelope(legs[0].request()).await.unwrap();
+    assert!(matches!(alone, CommitOutcome::Committed(_)));
+
+    let outcome = store
+        .commit_batch(legs.iter().map(BatchLeg::request).collect())
+        .await
+        .unwrap();
+    assert_eq!(outcome, BatchOutcome::PartialReplay { already: vec![0] });
+    assert!(store.get_transfer(&tid2).await.unwrap().is_none());
+}
+
 /// An atomic transition appends the version and its event.
 pub async fn commit_transition_applies(store: &(impl Store + 'static)) {
     store
@@ -2049,6 +2414,13 @@ macro_rules! store_tests {
             commit_atomic_rejects_closed,
             commit_atomic_rejects_overdraft,
         commit_atomic_rejects_surplus,
+            // CommitStore (atomic batch)
+            commit_batch_applies_every_request,
+            commit_batch_chains_a_funded_account,
+            commit_batch_rejection_applies_nothing,
+            commit_batch_consuming_one_posting_twice_is_rejected,
+            commit_batch_replay_moves_no_value,
+            commit_batch_partial_replay_is_refused,
             commit_transition_applies,
             commit_transition_idempotent_replay,
             commit_transition_replay_keeps_stored_version,

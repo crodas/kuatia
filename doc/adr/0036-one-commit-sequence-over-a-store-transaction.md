@@ -7,9 +7,6 @@
   `kuatia-storage-sql` (`tx`, `commit`)
 * Associated tickets/PRs: N/A
 
-Number 0036 belongs to an unmerged branch, so this record takes the one after
-it rather than reuse a number.
-
 ## Context and Problem Statement
 
 [ADR-0023](0023-atomic-storage-commit.md) gave the store the atomic commit

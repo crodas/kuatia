@@ -242,7 +242,7 @@ graph TB
   (ADR-0023). `commit_envelope(request) -> CommitOutcome` and
   `commit_transition(next, event) -> TransitionOutcome` are provided over it,
   so a backend implements `begin` and the steps of `LedgerTx` and inherits the
-  sequence (ADR-0037). A backend that can apply a whole transfer its own way
+  sequence (ADR-0036). A backend that can apply a whole transfer its own way
   may override either one
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`

@@ -13,7 +13,7 @@ macro that any backend can use to validate its implementation.
 | `AccountStore` | Account creation and version reads |
 | `PostingStore` | Posting reads and the live balance |
 | `TransferStore` | Committed transfer reads and queries |
-| `CommitStore` | The atomic commit boundary: `begin` returns the transaction, and `commit_envelope` / `commit_transition` are provided over it (ADR-0023, ADR-0037) |
+| `CommitStore` | The atomic commit boundary: `begin` returns the transaction, and `commit_envelope` / `commit_transition` are provided over it (ADR-0023, ADR-0036) |
 | `EventStore` | Append-only ledger event log (idempotent on a per-transfer dedup key) |
 | `BookStore` | Book (transfer policy scope) persistence |
 | `BalanceProjectionStore` | Append-only balance cache points (ADR-0019) |

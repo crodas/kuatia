@@ -9,8 +9,8 @@ use std::fmt;
 
 use kuatia_core::internals::OverflowError;
 use kuatia_core::{
-    AccountId, Amount, AmountError, AssetId, BookId, InsufficientFunds, ParseAccountIdError,
-    PostingId, ResolveError, TransferError, TransferId, ValidationError,
+    AccountId, Amount, AmountError, AssetId, BatchOverlayError, BookId, InsufficientFunds,
+    ParseAccountIdError, PostingId, ResolveError, TransferError, TransferId, ValidationError,
 };
 use kuatia_storage::error::StoreError;
 
@@ -119,6 +119,32 @@ pub enum LedgerError {
         /// Asset whose balance was not loaded.
         asset: AssetId,
     },
+    /// A batch carried no transfer. A batch is an atomic unit of work, and an
+    /// empty one names none.
+    EmptyBatch,
+    /// A batch carried more transfers than one transaction may hold.
+    BatchTooLarge {
+        /// Transfers the caller passed.
+        len: usize,
+        /// The most one batch may carry.
+        max: usize,
+    },
+    /// One transfer of a batch was refused, so the whole batch applied nothing.
+    /// Carries its position and the error it would have produced on its own.
+    BatchRejected {
+        /// Position in the batch of the transfer at fault.
+        index: usize,
+        /// Why that transfer was refused.
+        source: Box<LedgerError>,
+    },
+    /// Some transfers of a batch were already committed and some were not, so
+    /// the batch names no single state to reach. An atomic batch cannot produce
+    /// that state itself, so one of them was committed on its own. Nothing was
+    /// applied.
+    BatchPartialReplay {
+        /// Positions of the transfers that are already committed.
+        already: Vec<usize>,
+    },
     /// A transfer in a multi-transfer workflow failed, and so did the reversal
     /// of an earlier one, so the ledger is left part-applied.
     CompensationFailed {
@@ -184,6 +210,17 @@ impl fmt::Display for LedgerError {
                 f,
                 "loader under-fetched balance for account {account:?} asset {asset:?}"
             ),
+            Self::EmptyBatch => write!(f, "batch carried no transfer"),
+            Self::BatchTooLarge { len, max } => {
+                write!(f, "batch of {len} transfers is over the limit of {max}")
+            }
+            Self::BatchRejected { index, source } => {
+                write!(f, "transfer {index} of the batch was refused: {source}")
+            }
+            Self::BatchPartialReplay { already } => write!(
+                f,
+                "batch is already committed at positions {already:?} and new elsewhere"
+            ),
             Self::CompensationFailed {
                 original,
                 compensation,
@@ -205,6 +242,7 @@ impl Error for LedgerError {
             Self::NonPositiveAmount(_) => None,
             Self::AccountCode(e) => Some(e),
             Self::Overflow => Some(&OverflowError),
+            Self::BatchRejected { source, .. } => Some(source.as_ref()),
             Self::CompensationFailed { original, .. } => Some(original.as_ref()),
             _ => None,
         }
@@ -214,6 +252,19 @@ impl Error for LedgerError {
 impl From<ValidationError> for LedgerError {
     fn from(e: ValidationError) -> Self {
         LedgerError::Validation(e)
+    }
+}
+
+impl From<BatchOverlayError> for LedgerError {
+    fn from(e: BatchOverlayError) -> Self {
+        match e {
+            // The overlay was asked for a posting nobody supplied, which a
+            // caller sees as a consumed posting that does not resolve.
+            BatchOverlayError::ConsumedPostingMissing(id) => {
+                LedgerError::Validation(ValidationError::PostingNotFound(id))
+            }
+            BatchOverlayError::Overflow => LedgerError::Overflow,
+        }
     }
 }
 

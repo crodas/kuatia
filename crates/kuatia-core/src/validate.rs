@@ -277,6 +277,10 @@ pub enum ValidationError {
     /// Two amounts of different assets were combined in a fold of one side of
     /// the conservation check, which means a bucket key lost its asset.
     Amount(AmountError),
+    /// More created postings than a posting index can name. A [`PostingId`]
+    /// carries a `u16` index, so a larger envelope would mint colliding ids and
+    /// overwrite its own postings without a word.
+    TooManyCreatedPostings(usize),
 }
 
 impl fmt::Display for ValidationError {
@@ -356,6 +360,9 @@ impl fmt::Display for ValidationError {
             }
             Self::Overflow => write!(f, "monetary amount overflow"),
             Self::Amount(e) => write!(f, "amount: {e}"),
+            Self::TooManyCreatedPostings(n) => {
+                write!(f, "too many created postings: {n}")
+            }
         }
     }
 }
@@ -390,9 +397,14 @@ impl From<AmountError> for ValidationError {
 pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> {
     let envelope = input.envelope;
 
-    // 1. Non-empty
+    // 1. Non-empty, and no more created postings than a posting index can name
     if envelope.consumes().is_empty() && envelope.creates().is_empty() {
         return Err(ValidationError::EmptyTransfer);
+    }
+    if envelope.creates().len() > u16::MAX as usize {
+        return Err(ValidationError::TooManyCreatedPostings(
+            envelope.creates().len(),
+        ));
     }
 
     // 2. No duplicate consumed PostingIds

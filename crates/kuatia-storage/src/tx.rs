@@ -7,10 +7,10 @@
 //! A guard written two times is a guard that can disagree with itself.
 //!
 //! A backend now opens a transaction and answers small mechanical questions.
-//! [`apply_envelope`] and [`apply_transition`] hold the sequence, once, over
-//! [`LedgerTx`]. The transaction is still the store's, so a commit is still one
-//! `BEGIN..COMMIT` and still all-or-nothing (ADR-0023). What moved is who writes
-//! the order, not where the atomicity lives.
+//! [`apply_envelope`], [`apply_batch`] and [`apply_transition`] hold the
+//! sequence, once, over [`LedgerTx`]. The transaction is still the store's, so a
+//! commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0023). What
+//! moved is who writes the order, not where the atomicity lives.
 
 use std::collections::HashSet;
 
@@ -22,7 +22,7 @@ use kuatia_types::{Account, AccountId, AssetId, Posting, PostingId, Receipt, Tra
 use crate::error::StoreError;
 use crate::events::LedgerEvent;
 use crate::store::{
-    CommitOutcome, CommitRejection, CommitRequest, TransferRecord, TransitionOutcome,
+    BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, TransferRecord, TransitionOutcome,
     TransitionRejection,
 };
 
@@ -238,6 +238,69 @@ pub async fn apply_envelope(
     tx.append_event(&req.event).await?;
 
     Ok(CommitOutcome::Committed(req.record.receipt.clone()))
+}
+
+/// Apply a whole batch of validated transfers inside `tx`, in the order given.
+///
+/// Order is the whole difference from a loop of single commits. Request `k` runs
+/// after request `k-1` has written its rows, so it can consume a posting an
+/// earlier request created and the consumed id still names a committed row. The
+/// movements of one transfer are simultaneous, and the transfers of a batch are
+/// sequential.
+///
+/// Every guard stays per request. A single balance read at the end of the batch
+/// would pass a breach in the middle, and each request is its own journal entry.
+///
+/// # Errors
+///
+/// A [`StoreError`] is an IO or an invariant fault. A refused request is an
+/// `Ok(Rejected { .. })` value that names its position in the batch.
+pub async fn apply_batch(
+    tx: &mut dyn LedgerTx,
+    reqs: &[CommitRequest<'_>],
+) -> Result<BatchOutcome, StoreError> {
+    // The replay is decided before anything applies, so a batch that is partly
+    // committed is refused rather than half-reached.
+    let mut already: Vec<usize> = Vec::new();
+    let mut existing: Vec<Receipt> = Vec::new();
+    for (index, req) in reqs.iter().enumerate() {
+        if let Some(receipt) = tx.transfer_receipt(&req.transfer_id).await? {
+            already.push(index);
+            existing.push(receipt);
+        }
+    }
+    if !already.is_empty() {
+        if already.len() == reqs.len() {
+            return Ok(BatchOutcome::AlreadyCommitted(existing));
+        }
+        return Ok(BatchOutcome::PartialReplay { already });
+    }
+
+    // Every account the batch names is locked here, before the first write, in
+    // the one order every batch agrees on. Two batches that share an account
+    // would otherwise take those locks in the order of their own requests and
+    // deadlock against each other.
+    let mut involved: Vec<AccountId> = reqs
+        .iter()
+        .flat_map(|req| req.involved.iter().copied())
+        .collect();
+    involved.sort();
+    involved.dedup();
+    tx.lock_accounts(&involved).await?;
+
+    let mut receipts = Vec::with_capacity(reqs.len());
+    for (index, req) in reqs.iter().enumerate() {
+        match apply_envelope(tx, req).await? {
+            CommitOutcome::Committed(receipt) | CommitOutcome::AlreadyCommitted(receipt) => {
+                receipts.push(receipt);
+            }
+            CommitOutcome::Rejected(reason) => {
+                return Ok(BatchOutcome::Rejected { index, reason });
+            }
+        }
+    }
+
+    Ok(BatchOutcome::Committed(receipts))
 }
 
 /// Apply one account-version transition inside `tx`, without committing it.

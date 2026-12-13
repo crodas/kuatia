@@ -22,7 +22,7 @@ use kuatia_types::{
 
 use crate::error::StoreError;
 use crate::events::{EventStore, LedgerEvent};
-use crate::tx::{LedgerTx, apply_envelope, apply_transition};
+use crate::tx::{LedgerTx, apply_batch, apply_envelope, apply_transition};
 
 /// Pairs a committed transfer with its receipt.
 #[derive(Debug, Clone)]
@@ -351,6 +351,35 @@ pub enum CommitOutcome {
     Rejected(CommitRejection),
 }
 
+/// Outcome of an atomic [`CommitStore::commit_batch`].
+///
+/// A batch has no id of its own, so a replay is decided per request from the
+/// content address each transfer already carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchOutcome {
+    /// Every request was newly applied in this call, in the order given.
+    Committed(Vec<Receipt>),
+    /// Every request was already present; nothing changed. This is the retry
+    /// after a lost response.
+    AlreadyCommitted(Vec<Receipt>),
+    /// A stateful guard refused the request at `index`; nothing was applied,
+    /// the requests before it included.
+    Rejected {
+        /// Position in the batch of the request at fault.
+        index: usize,
+        /// Why that request was refused.
+        reason: CommitRejection,
+    },
+    /// Some requests were already present and some were not, so the batch
+    /// describes no single state to reach. An atomic batch cannot produce this
+    /// itself: one of these transfers was committed on its own. Nothing was
+    /// applied.
+    PartialReplay {
+        /// Positions of the requests that are already committed.
+        already: Vec<usize>,
+    },
+}
+
 /// Why an atomic commit was refused. Each maps to a typed ledger error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitRejection {
@@ -420,7 +449,7 @@ pub trait CommitStore: Send + Sync {
     /// Open one transaction over the store.
     ///
     /// This is the only method of the commit path a backend has to write. The
-    /// two methods below are the sequence, and they are the same sequence for
+    /// three methods below are the sequence, and they are the same sequence for
     /// every backend, so each one is provided here rather than copied into each
     /// implementation. A backend with a cheaper way to apply a whole transfer,
     /// a sharded one for instance, may still override them (ADR-0023 keeps that
@@ -440,6 +469,28 @@ pub trait CommitStore: Send + Sync {
         let mut tx = self.begin().await?;
         let outcome = apply_envelope(tx.as_mut(), &req).await?;
         if matches!(outcome, CommitOutcome::Committed(_)) {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Commit several validated transfers atomically, applied in the order
+    /// given, in one transaction.
+    ///
+    /// The order is the point. Request `k` sees what requests `0` to `k-1`
+    /// wrote, so it may consume a posting an earlier request created, and the
+    /// consumed posting still names a row the transaction has written by then.
+    /// That is how a caller funds an account and spends from it without two
+    /// commits and without a compensating unwind.
+    ///
+    /// Every guard stays per request, because each request is its own journal
+    /// entry and one balance read at the end would pass a breach in the middle.
+    /// The transaction is committed only when every request applies, so a
+    /// refused request leaves nothing behind, the requests before it included.
+    async fn commit_batch(&self, reqs: Vec<CommitRequest<'_>>) -> Result<BatchOutcome, StoreError> {
+        let mut tx = self.begin().await?;
+        let outcome = apply_batch(tx.as_mut(), &reqs).await?;
+        if matches!(outcome, BatchOutcome::Committed(_)) {
             tx.commit().await?;
         }
         Ok(outcome)

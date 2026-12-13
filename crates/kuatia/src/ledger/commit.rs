@@ -17,17 +17,19 @@ use tracing::instrument;
 use kuatia_core::internals;
 use kuatia_core::internals::Cent;
 use kuatia_core::{
-    Account, AccountId, AccountSnapshotId, AssetId, Book, DEFAULT_BOOK, Envelope, EnvelopeBuilder,
-    NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt, ResolveInput,
-    Transfer, TransferBuilder, TransferError, TransferId, ValidationError, account_snapshot_id,
-    constrained_balance_keys, draft_movements, envelope_id, required_state, resolve_envelope,
-    validate_and_plan,
+    Account, AccountId, AccountSnapshotId, AssetId, BatchOverlay, Book, DEFAULT_BOOK, Envelope,
+    EnvelopeBuilder, NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt,
+    ResolveInput, Transfer, TransferBuilder, TransferError, TransferId, ValidationError,
+    account_snapshot_id, constrained_balance_keys, draft_movements, envelope_id, required_state,
+    resolve_envelope, validate_and_plan,
 };
 use kuatia_types::Amount;
 
 use kuatia_storage::error::StoreError;
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
-use kuatia_storage::store::{CommitOutcome, CommitRejection, CommitRequest, TransferRecord};
+use kuatia_storage::store::{
+    BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, TransferRecord,
+};
 
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
@@ -53,11 +55,31 @@ impl Ledger {
     /// Load every piece of state validation needs.
     #[instrument(skip(self, envelope), name = "ledger.load")]
     async fn load(&self, envelope: &Envelope) -> Result<LoadedState, LedgerError> {
-        let consumed_postings = if envelope.consumes().is_empty() {
-            vec![]
-        } else {
-            self.store.get_postings(envelope.consumes()).await?
-        };
+        self.load_over(envelope, None).await
+    }
+
+    /// Load validation state, with what a batch has already planned folded in.
+    ///
+    /// Two things differ from a single commit. A consumed posting the batch
+    /// created is not in the store, so it comes from the overlay. And a balance
+    /// must carry the batch's own movement, or the spend that an earlier request
+    /// funded reads a stored balance that is too low and is refused.
+    async fn load_over(
+        &self,
+        envelope: &Envelope,
+        overlay: Option<&BatchOverlay>,
+    ) -> Result<LoadedState, LedgerError> {
+        let mut consumed_postings: Vec<Posting> = Vec::new();
+        let mut from_store: Vec<PostingId> = Vec::new();
+        for id in envelope.consumes() {
+            match overlay.and_then(|o| o.created(id)) {
+                Some(posting) => consumed_postings.push(posting.clone()),
+                None => from_store.push(*id),
+            }
+        }
+        if !from_store.is_empty() {
+            consumed_postings.extend(self.store.get_postings(&from_store).await?);
+        }
 
         // The pure core names exactly what validation will read; iterate that
         // key-set so the loader cannot silently under-fetch (a missing balance
@@ -74,7 +96,12 @@ impl Ledger {
             constrained_balance_keys(&required.balances, &accounts).collect();
         let mut balances = HashMap::with_capacity(keys.len());
         for (key, bal) in keys.iter().zip(self.store.live_balances(&keys).await?) {
-            balances.insert(*key, internals::cent(&bal));
+            let stored = internals::cent(&bal);
+            let effective = match overlay {
+                Some(overlay) => overlay.balance(key.0, key.1, stored)?,
+                None => stored,
+            };
+            balances.insert(*key, effective);
         }
 
         // Load the gating book. A missing named (non-default) book is an error;
@@ -139,6 +166,20 @@ impl Ledger {
     /// reading it on every deposit would be the dominant cost of a deposit.
     #[instrument(skip(self, transfer), name = "ledger.resolve")]
     pub async fn resolve(&self, transfer: &Transfer) -> Result<Envelope, LedgerError> {
+        self.resolve_over(transfer, None).await
+    }
+
+    /// Resolve against the committed live set, adjusted by what a batch has
+    /// already planned.
+    ///
+    /// `overlay` is `None` for a single commit. In a batch it is what lets a
+    /// debit select a posting that an earlier request in the same batch created,
+    /// which the store does not hold yet.
+    async fn resolve_over(
+        &self,
+        transfer: &Transfer,
+        overlay: Option<&BatchOverlay>,
+    ) -> Result<Envelope, LedgerError> {
         let draft = draft_movements(transfer)?;
 
         let mut available: HashMap<(AccountId, AssetId), Vec<Posting>> = HashMap::new();
@@ -153,7 +194,7 @@ impl Ledger {
             {
                 continue;
             }
-            let postings = self
+            let stored = self
                 .store
                 .get_postings_by_account(
                     debit.account.id,
@@ -162,6 +203,10 @@ impl Ledger {
                     PostingFilter::Live,
                 )
                 .await?;
+            let postings = match overlay {
+                Some(overlay) => overlay.candidates(debit.account, debit.asset(), &stored),
+                None => stored,
+            };
             available.insert((debit.account, debit.asset()), postings);
         }
 
@@ -305,6 +350,122 @@ impl Ledger {
     }
 
     // -----------------------------------------------------------------------
+    // Commit a batch: sequential semantics, one atomic effect
+    // -----------------------------------------------------------------------
+
+    /// Commit several transfers as one atomic unit, applied in order.
+    ///
+    /// The movements of one transfer are simultaneous, so none of them can
+    /// spend what another creates: a consumed posting always names a posting
+    /// that is already committed. The transfers of a batch are sequential
+    /// instead. Transfer `k` resolves against the state transfers `0` to `k-1`
+    /// produce, and the store applies them in that order inside one
+    /// transaction, so a transfer may spend what an earlier one delivered and
+    /// the rule above still holds. That is how an account is funded and spent
+    /// from with no commit in between and no compensating unwind.
+    ///
+    /// Each transfer keeps its own content address, value date, book and
+    /// reference, and stays reversible on its own.
+    ///
+    /// A resolved batch is not a retry token. Resolution reads the live set, so
+    /// calling this a second time with the same intents resolves against the
+    /// state the first call produced, exactly as a second
+    /// [`commit`](Self::commit) of the same intent does. Idempotency lives in
+    /// the content address: a batch whose transfers all resolve to ids that are
+    /// already committed moves no value and returns the stored receipts.
+    ///
+    /// # Errors
+    ///
+    /// [`LedgerError::BatchRejected`] names the position of the transfer at
+    /// fault and carries the error it would have produced on its own. Nothing is
+    /// applied, the transfers before it included.
+    #[instrument(skip(self, transfers), fields(len = transfers.len()), name = "ledger.commit_all")]
+    pub async fn commit_all(&self, transfers: &[Transfer]) -> Result<Vec<Receipt>, LedgerError> {
+        if transfers.is_empty() {
+            return Err(LedgerError::EmptyBatch);
+        }
+        if transfers.len() > MAX_BATCH_TRANSFERS {
+            return Err(LedgerError::BatchTooLarge {
+                len: transfers.len(),
+                max: MAX_BATCH_TRANSFERS,
+            });
+        }
+
+        let mut overlay = BatchOverlay::new();
+        let mut planned: Vec<PlannedRequest> = Vec::with_capacity(transfers.len());
+
+        for (index, transfer) in transfers.iter().enumerate() {
+            let at = |e: LedgerError| LedgerError::BatchRejected {
+                index,
+                source: Box::new(e),
+            };
+
+            let envelope = self
+                .resolve_over(transfer, Some(&overlay))
+                .await
+                .map_err(at)?;
+            self.require_registered_assets(&envelope)
+                .await
+                .map_err(at)?;
+            let loaded = self
+                .load_over(&envelope, Some(&overlay))
+                .await
+                .map_err(at)?;
+            let plan = self.plan(&envelope, &loaded).map_err(at)?;
+            overlay
+                .absorb(&plan, &loaded.consumed_postings)
+                .map_err(|e| at(e.into()))?;
+
+            // Both the created and the consumed owners, which is also the set
+            // the store re-checks for freeze, close and the balance bounds.
+            let mut involved: Vec<AccountId> =
+                plan.postings_to_create.iter().map(|p| p.owner).collect();
+            involved.extend(loaded.consumed_postings.iter().map(|p| p.owner));
+            involved.sort();
+            involved.dedup();
+
+            let ts = now_millis()?;
+            let record = TransferRecord {
+                envelope,
+                receipt: Receipt {
+                    transfer_id: plan.transfer_id,
+                },
+                created_at: ts,
+            };
+            let event = LedgerEvent {
+                seq: 0,
+                timestamp: ts,
+                kind: LedgerEventKind::TransferCommitted {
+                    transfer_id: plan.transfer_id,
+                },
+            };
+            planned.push(PlannedRequest {
+                plan,
+                involved,
+                record,
+                event,
+            });
+        }
+
+        let outcome = self
+            .store
+            .commit_batch(planned.iter().map(PlannedRequest::request).collect())
+            .await?;
+        match outcome {
+            BatchOutcome::Committed(receipts) | BatchOutcome::AlreadyCommitted(receipts) => {
+                Ok(receipts)
+            }
+            BatchOutcome::Rejected { index, reason } => Err(LedgerError::BatchRejected {
+                index,
+                source: Box::new(map_rejection(reason)),
+            }),
+            BatchOutcome::PartialReplay { already } => {
+                Err(LedgerError::BatchPartialReplay { already })
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Reverse
     // -----------------------------------------------------------------------
 
@@ -372,6 +533,35 @@ impl Ledger {
     ) -> Result<Vec<AccountSnapshotId>, LedgerError> {
         let accounts = self.store.get_accounts(ids).await?;
         Ok(accounts.iter().map(account_snapshot_id).collect())
+    }
+}
+
+/// The most transfers one batch may carry.
+///
+/// A batch is one transaction holding the account-head locks of every request
+/// in it, so its length is how long a concurrent writer can be held behind it.
+/// The cap bounds that wait.
+pub const MAX_BATCH_TRANSFERS: usize = 128;
+
+/// The owned parts of one planned request, so a whole batch of
+/// [`CommitRequest`]s can borrow from them at the same time.
+struct PlannedRequest {
+    plan: Plan,
+    involved: Vec<AccountId>,
+    record: TransferRecord,
+    event: LedgerEvent,
+}
+
+impl PlannedRequest {
+    fn request(&self) -> CommitRequest<'_> {
+        CommitRequest {
+            transfer_id: self.plan.transfer_id,
+            consume: &self.plan.postings_to_deactivate,
+            create: &self.plan.postings_to_create,
+            record: self.record.clone(),
+            involved: &self.involved,
+            event: self.event.clone(),
+        }
     }
 }
 

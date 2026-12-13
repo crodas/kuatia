@@ -44,10 +44,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads inside it. A backend that can apply a whole transfer more cheaply may
   still override either provided method. *(breaking for a hand-written `Store`
   outside the workspace, which now implements `begin` and the `LedgerTx` steps
-  instead of the two commit methods)* (ADR-0037)
+  instead of the two commit methods)* (ADR-0036)
 
 ### Added
 
+- `Ledger::commit_all(&transfers)` commits several transfers as one atomic
+  unit, applied in the order given, through the new
+  `CommitStore::commit_batch`. A leg may spend what an earlier leg delivered,
+  so an account that forbids overdraft can be funded and spent from with no
+  commit in between. The movements of one transfer stay simultaneous and the
+  posting model does not change: by the time a later request runs, the earlier
+  one has written its rows, so a consumed posting still names a committed
+  posting. Each leg keeps its own content address, value date, book and
+  reference, and reverses on its own. `workflow::run_transfers` stays for a
+  sequence longer than `MAX_BATCH_TRANSFERS`, and for the case where the
+  progress of the earlier legs must survive a later failure. `commit_batch` is
+  provided over `CommitStore::begin`, like the single commit, so no backend
+  writes batch code and none can make one non-atomic (ADR-0036, ADR-0037)
+- `BatchOverlay` in `kuatia-core`, the state a batch folds forward between its
+  legs. Resolve and validate run before the commit transaction, so neither sees
+  what the batch itself planned. It carries the consumed posting ids, the
+  created postings and the balance deltas.
 - `Ledger::transfer(debit, credit, amount, reference)` commits a
   single-movement transfer with no builder. The reference is an argument and not
   an option, because a transfer id is the hash of its content and a debit
@@ -170,6 +187,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An envelope with more created postings than a `u16` index can name is refused
+  as `ValidationError::TooManyCreatedPostings`. A `PostingId` carries that
+  index, so a larger envelope minted colliding ids and overwrote its own
+  postings without a word.
 - The quick example in the README named an asset by a hand-minted `AssetId`,
   which the asset registry made unusable: an amount needs the handle the
   registry returns. `crates/kuatia/README.md` and `doc/crates.md` still showed

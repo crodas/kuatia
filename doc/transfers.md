@@ -302,8 +302,8 @@ The `TransferBuilder` gives a fluent API for the construction of a transfer:
 
 ```rust
 let transfer = TransferBuilder::new()
-    .transfer(bank, alice, (1000, usd))
-    .transfer(alice, bob, (200, usd))
+    .transfer(alice, bob, (1000, usd))
+    .transfer(alice, fees, (25, usd))
     .book(sales_book)
     .metadata(metadata)
     .build()?;
@@ -312,6 +312,13 @@ let transfer = TransferBuilder::new()
 One transfer can hold several movements, and all of them run atomically. A
 transfer with several movements is a compound journal entry. See
 [journaling.md](journaling.md).
+
+Both movements above debit `alice`, and resolve selects once for 1025. The
+order of the movements does not matter, because the movements of one transfer
+are simultaneous. That is also the limit of a compound entry: no movement can
+spend what another movement of the same entry creates. A transfer that credited
+`alice` and then debited her for more than she already holds fails with
+`InsufficientFunds`. Reach for [a batch](#a-batch-of-transfers) for that.
 
 ## Commit Path
 
@@ -332,6 +339,65 @@ and ceiling inside itself. So those guards are strict rather than best-effort
 already hold. A hand-built multi-asset envelope, an FX envelope and a reversal
 are all such envelopes, and `reverse()` uses this method. There is one commit
 path.
+
+## A batch of transfers
+
+`ledger.commit_all(&transfers)` commits several transfers as one atomic unit,
+applied in the order given.
+
+```rust
+let receipts = ledger
+    .commit_all(&[
+        TransferBuilder::new()
+            .transfer(bank, alice, (1000, usd))
+            .reference("funding")
+            .build()?,
+        TransferBuilder::new()
+            .transfer(alice, bob, (1000, usd))
+            .reference("payment")
+            .build()?,
+    ])
+    .await?;
+```
+
+The movements of one transfer are simultaneous. The transfers of a batch are
+sequential. A batch adds order to the atomic unit, and that is the whole
+difference between the two.
+
+| | One transfer, many movements | A batch of transfers |
+|---|---|---|
+| Journal entries | one | one per transfer |
+| Legs | simultaneous | sequential |
+| Id, value date, book, reference | one of each | one per transfer |
+| A leg may spend an earlier leg's output | no | yes |
+| Store transactions | one | one |
+| Reversible per leg | no | yes |
+
+Order makes the hop above legal, and the posting model stays as it is. Transfer
+`k` resolves against the state transfers `0` to `k-1` produce, and the store
+applies them in that order inside one transaction. So by the time the payment
+runs, the funding has written its rows, and the posting the payment consumes
+names a posting that is committed.
+
+Reach for one transfer unless an account that forbids overdraft must pay an
+asset it does not already hold. A currency exchange between two parties never
+needs more, fees included, because each side pays in the currency it holds and
+receives the other one. A batch is for the shape that does need more, for a leg
+that needs its own value date or its own reversal, and for the cost: one commit
+is one store transaction.
+
+A rejected leg discards the whole batch, the legs before it included.
+`LedgerError::BatchRejected` names the position of the leg at fault and carries
+the error it would have produced on its own. A leg that breaches the balance
+floor part way through is refused as well, even when a later leg would put the
+account back above it, because every leg is its own journal entry.
+
+`MAX_BATCH_TRANSFERS` caps the length of one batch. `workflow::run_transfers`
+stays for a longer sequence, and for the case where the progress of the earlier
+legs must survive a later failure. It commits one transfer at a time and
+reverses in LIFO order, which is compensation and not atomicity.
+
+See [ADR-0037](adr/0037-an-atomic-batch-of-transfers.md).
 
 ### Compaction
 

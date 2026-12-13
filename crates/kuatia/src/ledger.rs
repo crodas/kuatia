@@ -37,6 +37,7 @@ mod query;
 mod transition;
 
 pub use balance::SubAccountBalance;
+pub use commit::MAX_BATCH_TRANSFERS;
 pub use projection::Projection;
 
 /// Default grace window (milliseconds) for the balance projection watermark. It
