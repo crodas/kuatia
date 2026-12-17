@@ -1,4 +1,4 @@
-//! Balance-projection correctness (ADR-0019). The projection-aware read must
+//! Balance-projection correctness (ADR-0013). The projection-aware read must
 //! always equal the authoritative live-posting sum. The projector must advance
 //! the snapshot, and the answer must stay the same.
 
@@ -8,11 +8,24 @@ use std::sync::Arc;
 
 use kuatia::ledger::{Ledger, ProjectionConfig};
 use kuatia::mem_store::InMemoryStore;
+use kuatia::store::BalanceCachePoint;
 use kuatia_core::*;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
 /// tests register these same ids. So a row built here is equivalent to one read
 /// back from the registry.
+/// A cache point that pins `balance` at `watermark`. These tests assert on the
+/// balance, so the turnover totals are filler and read as zero.
+fn pinned(balance: Amount, watermark: i64) -> BalanceCachePoint {
+    let asset = Arc::clone(balance.asset());
+    BalanceCachePoint {
+        balance,
+        debit_total: Amount::zero(Arc::clone(&asset)),
+        credit_total: Amount::zero(asset),
+        watermark,
+    }
+}
+
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
     Amount: From<(V, Arc<Asset>)>,
@@ -151,7 +164,7 @@ async fn append_cache_point_snapshots_balance_and_preserves_answer() {
         .await
         .unwrap()
         .expect("a cache point exists after append");
-    assert_eq!(cache_point.balance, money(usd(), 650));
+    assert_eq!(cache_point.point.balance, money(usd(), 650));
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 650);
     assert_projection_matches(&ledger, &[1, 2]).await;
 }
@@ -321,7 +334,7 @@ async fn snapshot_plus_nonempty_tail_matches_live_sum() {
     let watermark = unix_millis_now();
     ledger
         .store()
-        .append_balance_projection(&AccountId::new(1), snapshot.clone(), watermark)
+        .append_balance_projection(&AccountId::new(1), pinned(snapshot.clone(), watermark))
         .await
         .unwrap();
 
@@ -472,7 +485,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
                 }
             }
             // Compact one account's live set. It is balance neutral, so the
-            // invariant below must not move (ADR-0032).
+            // invariant below must not move (ADR-0024).
             5 => {
                 let account = accounts[rng.below(accounts.len() as u64) as usize];
                 let target = if rng.below(2) == 0 { account } else { ext };
@@ -603,7 +616,7 @@ async fn balance_as_of_folds_a_bounded_tail_onto_its_cache_point() {
     let watermark = unix_millis_now();
     ledger
         .store()
-        .append_balance_projection(&AccountId::new(1), snapshot.clone(), watermark)
+        .append_balance_projection(&AccountId::new(1), pinned(snapshot.clone(), watermark))
         .await
         .unwrap();
 
@@ -651,7 +664,7 @@ async fn balance_as_of_ignores_a_cache_point_above_it() {
     let full = ledger.balance_exact(1, &usd()).await.unwrap();
     ledger
         .store()
-        .append_balance_projection(&AccountId::new(1), full.clone(), unix_millis_now())
+        .append_balance_projection(&AccountId::new(1), pinned(full.clone(), unix_millis_now()))
         .await
         .unwrap();
 
@@ -746,7 +759,7 @@ async fn balance_as_of_outside_the_committed_history() {
 /// The lazy compaction rides the cache-point trigger: a read spawns the same
 /// background task, and once the live set is past `compaction_threshold` that
 /// task folds it. The balance is the same before and after, which is the whole
-/// safety argument for doing this off a read (ADR-0032).
+/// safety argument for doing this off a read (ADR-0024).
 #[tokio::test]
 async fn a_read_compacts_a_fragmented_live_set() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(

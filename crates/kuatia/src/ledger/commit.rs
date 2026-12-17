@@ -8,7 +8,7 @@
 //!
 //! The store applies them in one transaction, and re-checks the stateful guards
 //! inside it. So there is no half-applied state, and nothing to recover after a
-//! crash (ADR-0023, which supersedes the write-ahead saga of ADR-0003).
+//! crash (ADR-0015, which supersedes the write-ahead saga of the dumb-storage saga recovery).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -498,11 +498,7 @@ impl Ledger {
 
         let new_postings: Vec<NewPosting> = original_consumed
             .iter()
-            .map(|p| NewPosting {
-                owner: p.owner,
-                amount: p.amount.clone(),
-                payer: None,
-            })
+            .map(|p| NewPosting::new(p.owner, p.side, p.amount.clone()))
             .collect();
 
         // The reversal takes the original's value date, so the period the
@@ -591,6 +587,15 @@ fn map_rejection(reason: CommitRejection) -> LedgerError {
             asset,
             projected,
         } => LedgerError::Validation(ValidationError::SurplusExceeded {
+            account,
+            asset,
+            projected,
+        }),
+        CommitRejection::NotCleared {
+            account,
+            asset,
+            projected,
+        } => LedgerError::Validation(ValidationError::NotCleared {
             account,
             asset,
             projected,

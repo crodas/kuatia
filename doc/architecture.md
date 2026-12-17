@@ -2,7 +2,7 @@
 
 ## UTXO (Unspent Transaction Output)-Style Postings
 
-The ledger stores value as **postings**, which are signed amounts of a single
+The ledger stores value as **postings**, which are quantities of a single
 asset. Exactly one account owns each posting. A positive posting is value that
 the account controls. A negative posting is an offset position, and it covers
 issuance, an external flow, or a system balance.
@@ -113,7 +113,7 @@ and ceiling. The pure core validates everything else first.
 Validation and the resolve decision live in the Ledger and in `kuatia-core`. A
 sum of an account's live postings is the one thing a backend can do itself,
 through `PostingStore::live_balance`. The amount columns are native, so the sum
-is exact either way (ADR-0024).
+is exact either way (ADR-0016).
 
 ## Atomic Commit
 
@@ -161,7 +161,7 @@ workflow that spans resources which cannot share a transaction, such as several
 services or a sharded store. Here every step sat behind one transactional store,
 so one ACID transaction was the simpler and stricter primitive. If a backend
 ever shards its data, the saga returns *inside* that backend's `commit_envelope`
-and not in the ledger core. See [ADR-0023](adr/0023-atomic-storage-commit.md),
+and not in the ledger core. See [ADR-0015](adr/0015-atomic-storage-commit.md),
 under "When a saga is the right tool".
 
 `reverse()` builds a reversal envelope and runs the same `commit_envelope` path.
@@ -237,7 +237,7 @@ By default the ledger allows overdraft. Selection exists to prove that an
 account holds what it owes, so an unbounded account proves nothing: resolve
 creates one **negative posting** for its whole debit and consumes none of the
 postings it holds. The ledger then records the transfer, if it conserves value
-per asset, and nothing consumed against nothing created does (ADR-0034). A
+per asset, and nothing consumed against nothing created does (ADR-0026). A
 credit-line limit is an application concern, and the ledger does not enforce
 one.
 
@@ -250,7 +250,7 @@ the only kind of account resolve selects postings for.
 positive posting is what every credit creates, so an account that could hold
 none could never receive value. That asymmetry is why `create_account` refuses
 both flags at once: the pair would leave an account unable to hold a posting of
-either sign (ADR-0035).
+either sign (ADR-0027).
 
 Use `Account::debit_must_not_exceed_credit(id)` and
 `Account::credit_must_not_exceed_debit(id)` to set a flag, and
@@ -262,7 +262,7 @@ An account that forbids overdraft has a balance floor at zero, and the UTXO
 model alone does not back that floor. Two concurrent transfers could each pass a
 snapshot validation and together push the balance negative, which is write-skew.
 
-Under the atomic-commit model (ADR-0023) the transaction re-runs the floor check
+Under the atomic-commit model (ADR-0015) the transaction re-runs the floor check
 and the freeze and close checks **inside itself**. It runs them after the delete
 of the consumed postings and the insert of the created ones, so they see the
 true post-commit state. A projected negative balance on an account that forbids
@@ -276,9 +276,9 @@ So the floor is **strict** and not best-effort.
 Double-spend safety comes from the same transaction. The delete of a consumed
 live row is the atomic single-winner claim, so two commits cannot both spend it.
 This supersedes the best-effort tradeoff that
-[doc/adr/0003-dumb-storage-saga-recovery.md](adr/0003-dumb-storage-saga-recovery.md)
+the dumb-storage saga recovery
 records. See
-[doc/adr/0023-atomic-storage-commit.md](adr/0023-atomic-storage-commit.md).
+[doc/adr/0015-atomic-storage-commit.md](adr/0015-atomic-storage-commit.md).
 
 An account that permits overdraft has no floor to violate.
 
@@ -337,7 +337,7 @@ The ledger deletes a consumed posting from the live index and never from the
 immutable record, so the history stays complete. There is no intermediate
 reserved state. The commit transaction's own delete is the single-winner claim,
 which is the reason nothing needs to hold a posting between a check and a write.
-See [ADR-0025](adr/0025-one-live-set-no-reservations.md).
+See [ADR-0017](adr/0017-one-live-set-no-reservations.md).
 
 ## Compaction
 
@@ -354,9 +354,9 @@ external USD live: {-100, -250, +50, -40, +10}
 
 A compaction moves no money, so no balance read changes its answer. It is an ordinary journal entry through the one commit path, so it is content addressed, the freeze and close guards apply, and `reverse` undoes it. A net of zero creates no posting and leaves the live set empty. `compaction_limit` caps one call, so a long-neglected account converges over several.
 
-Two routes run it. A caller runs the method. The background task that a balance read already spawns for the cache point also folds, when the live set is at `compaction_threshold`. Both are best effort: a concurrent spend of a posting the fold chose makes the double-spend guard reject the entry, nothing is applied, and the next run folds what is left. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
+Two routes run it. A caller runs the method. The background task that a balance read already spawns for the cache point also folds, when the live set is at `compaction_threshold`. Both are best effort: a concurrent spend of a posting the fold chose makes the double-spend guard reject the entry, nothing is applied, and the next run folds what is left. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md).
 
-The fold does not run inside `resolve`. Netting a credit against an account's offsets on every transfer would make two concurrent transfers consume the same rows, so one of them would be rejected on an account that every one of them touches. Minting instead of selecting (ADR-0034) exists for the same reason.
+The fold does not run inside `resolve`. Netting a credit against an account's offsets on every transfer would make two concurrent transfers consume the same rows, so one of them would be rejected on an account that every one of them touches. Minting instead of selecting (ADR-0026) exists for the same reason.
 
 ## Multi-Transfer Composition
 

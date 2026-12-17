@@ -1,13 +1,19 @@
 # Accounting Mapping: Classical Double-Entry ↔ Kuatia
 
 Kuatia gives double-entry-style safety with a UTXO-style model. The ledger holds
-value as signed postings. Every committed transfer must satisfy per-asset
-conservation. The accounting goal is the same as the goal of classical
-bookkeeping. The mechanical model is different:
+value as postings, and each posting names the side it lands on. Every committed
+transfer must satisfy per-asset conservation. The accounting goal is the same as
+the goal of classical bookkeeping. The mechanical model is different:
 
 | Classical double-entry | Kuatia |
 |---|---|
-| `Σ debits = Σ credits` | `sum(consumed) == sum(created)` per asset |
+| `Σ debits = Σ credits` | `sum(consumed) == sum(created)` per asset, over the signed form of each leg |
+
+Debit and credit are native here. A `Posting` carries a
+[`Side`](glossary.md#side) and a magnitude, so a leg states its direction and
+the stored sign is derived from it. What the conservation check compares is
+still the two sides of the *envelope*, which are not the two sides of the book:
+see [the two sides of an envelope](#the-two-sides-of-an-envelope-are-not-the-two-sides-of-the-book).
 
 This page maps classical accounting vocabulary onto Kuatia's types. It also
 separates the terms that are easy to confuse. See [journaling.md](journaling.md)
@@ -30,13 +36,13 @@ accounting journal.
 | **Journal** (book of original entry) | **Transfer log**, `TransferStore` of `TransferRecord`s | Append-only, ordered source of truth for committed transfers. |
 | **Journal entry** (one balanced event) | Committed **`Transfer`** (intent) → **`Envelope`** (resolved) | One atomic accounting event. |
 | **Compound journal entry** | `Transfer` with multiple `Movement`s | One event that touches many accounts or assets. |
-| **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment. A `Movement` is two-sided intent, an amount that moves `from` one account `to` another. It resolves into consumed and created postings, not into a 1:1 debit or credit line. |
-| **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | `validate_and_plan` enforces it, and reports `ConservationViolation` otherwise. |
+| **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment, on one `Side`. A `Movement` is two-sided intent, an amount that moves `from` one account `to` another. It resolves into consumed and created postings, so it is not a 1:1 debit or credit line. |
+| **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | `validate_and_plan` enforces it, and reports `ConservationViolation` otherwise. The violation carries the gross debit and credit beside the two sums, because the two sides of an envelope do not read as a trial balance. |
 | **Ledger** (accounts + running balances) | **Accounts + live postings** | A balance is a projection over the live (unspent) postings. The ledger never stores one. |
 | **Posting a transaction** (the verb) | **resolve + commit** (`Transfer` → `Envelope` → apply) | A collision that confuses: in Kuatia a *posting* is a noun, a value fragment, not the act of a record. |
 | **Accounting book** | *no direct equivalent unless modeled separately* | Kuatia `Book` is **not** this. |
 | **Transfer policy scope** | **`Book`** | Gates which accounts and assets can participate. See [below](#where-book-fits-and-doesnt). |
-| **Chart of accounts** (accounts grouped by class) | *no equivalent* | An account carries no asset, liability, equity, income or expense dimension. See [accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class). |
+| **Chart of accounts** (accounts grouped by class) | *no equivalent* | An account carries no asset, liability, equity, income or expense dimension. It does declare a normal side, through `AccountFlags::CREDIT_NORMAL`, which `balance_in_normal_side` reads. See [accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class). |
 
 > A journal entry is one committed accounting event. Many accounting texts also
 > call this event a transaction. That word is overloaded in a ledger library: a
@@ -122,24 +128,41 @@ The kind is one of
 An event tells you that something happened. The transfer log tells you exactly
 which postings moved.
 
-## The UTXO wrinkle
+## The two sides of an envelope are not the two sides of the book
 
 A classical ledger posts an entry and changes each account's balance total.
-Kuatia is UTXO-style and posting-based. So the mechanism differs, and the event
-grain stays identical. Postings are signed, so debit and credit are not the
-native primitive. Resolution works with consumed postings and created postings:
+Kuatia is UTXO-style, so the mechanism differs while the event grain stays
+identical. Debit and credit are native: each `Posting` carries a `Side`.
 
-- In a simple movement, the resolver consumes `Live` postings from the source
-  account. It creates a change posting if the selected postings exceed the
-  amount.
-- New postings on the destination account represent the destination side.
-- An account's balance is the sum of its `Live` postings. The ledger computes it
-  on demand and never stores it.
+What differs is the conservation check. It compares the two sides of the
+*envelope*, which are the postings consumed and the postings created, and those
+are not the debit and the credit side of the entry:
 
-So an entry line maps to a `Posting` effect. A `Movement`, which is two-sided
-intent, usually derives that effect. The movement resolves into one or more
-postings: a created posting, consumed postings, and possibly change. The balance
-rule does not change: per asset, `sum(consumed) == sum(created)`.
+- A consumed posting is a deleted credit leg. It stood on the credit side when
+  it was created, and spending it takes value out.
+- A change posting is a credit leg with no business counterpart. The resolver
+  creates it when the selected postings exceed the amount owed.
+- A minted offset is a debit leg that an account with no floor creates for its
+  whole net debit, consuming nothing.
+
+So a deposit satisfies conservation as zero against zero: it consumes nothing
+and creates one debit of 500 beside one credit of 500. Both sides of the check
+come to zero, and the 500 that moved appears in neither.
+
+The gross pair comes from the per-account delta instead, which
+`kuatia_core::totals` computes and `ConservationViolation` reports. That reads
+the same deposit as 500 against 500.
+
+| Figure | Where it comes from |
+|---|---|
+| `sum(consumed) == sum(created)` per asset | The conservation check. It proves the entry created no value, and it is not a trial balance. |
+| The gross debit and credit of one entry | `kuatia_core::totals`, from the per-account delta. |
+| The gross debit and credit of one account, over its history | `Ledger::turnover` ([ADR-0032](adr/0032-the-turnover-of-an-account.md)). |
+| A balance stated on the account's own side | `Ledger::balance_in_normal_side` ([ADR-0031](adr/0031-an-account-declares-its-normal-side.md)). |
+
+An entry line still maps to a `Posting` effect, and a `Movement` usually derives
+it. An account's balance is the sum of its `Live` postings, computed on demand
+and never stored.
 
 ## Where `Book` fits (and doesn't)
 

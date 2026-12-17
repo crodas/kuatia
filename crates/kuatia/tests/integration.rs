@@ -229,12 +229,14 @@ async fn idempotent_commit() {
         .creates(vec![
             NewPosting {
                 owner: AccountId::new(1),
+                side: Side::Credit,
                 amount: money(usd(), 100),
                 payer: None,
             },
             NewPosting {
                 owner: AccountId::new(99),
-                amount: money(usd(), -100),
+                side: Side::Debit,
+                amount: money(usd(), 100),
                 payer: None,
             },
         ])
@@ -542,11 +544,13 @@ async fn fx_trade_via_market_account() {
         .creates(vec![
             NewPosting {
                 owner: AccountId::new(50),
+                side: Side::Credit,
                 amount: money(usd(), 100),
                 payer: Some(AccountId::new(1)),
             },
             NewPosting {
                 owner: AccountId::new(1),
+                side: Side::Credit,
                 amount: money(eur(), 92),
                 payer: Some(AccountId::new(50)),
             },
@@ -871,12 +875,14 @@ async fn stale_snapshot_rejected() {
         .creates(vec![
             NewPosting {
                 owner: AccountId::new(1),
+                side: Side::Credit,
                 amount: money(usd(), 100),
                 payer: None,
             },
             NewPosting {
                 owner: AccountId::new(99),
-                amount: money(usd(), -100),
+                side: Side::Debit,
+                amount: money(usd(), 100),
                 payer: None,
             },
         ])
@@ -910,7 +916,7 @@ async fn account_hash_changes_with_version() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn overdraft_creates_negative_posting() {
+async fn overdraft_creates_a_debit_leg() {
     let store = InMemoryStore::new();
     let ledger = Arc::new(Ledger::new(store));
     register_assets(&ledger).await;
@@ -935,16 +941,16 @@ async fn overdraft_creates_negative_posting() {
     assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 100);
 
     // The funding posting is untouched, and the minted one carries the debit.
-    let mut values: Vec<i128> = ledger
+    let mut legs: Vec<(Side, i128)> = ledger
         .store()
         .get_postings_by_account(10, None, Some(&usd()), PostingFilter::Live)
         .await
         .unwrap()
         .iter()
-        .map(|p| p.amount.minor_units())
+        .map(|p| (p.side, p.amount.minor_units()))
         .collect();
-    values.sort();
-    assert_eq!(values, vec![-100, 50]);
+    legs.sort_by_key(|(side, value)| (side.is_credit(), *value));
+    assert_eq!(legs, vec![(Side::Debit, 100), (Side::Credit, 50)]);
 }
 
 #[tokio::test]
@@ -1057,7 +1063,7 @@ async fn identical_transfers_share_transfer_id() {
 }
 
 // ---------------------------------------------------------------------------
-// Subaccounts (ADR-0012)
+// Subaccounts (ADR-0007)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1393,7 +1399,7 @@ async fn minted_asset_ids_are_positive() {
 /// Value inside the ledger is mirrored by the offset postings that brought it
 /// in, so the accounts in play net to zero. The total is summed from
 /// per-account reads, because that is the only balance read there is
-/// (ADR-0031). So an account left out makes the total non-zero, and does not
+/// (ADR-0023). So an account left out makes the total non-zero, and does not
 /// quietly shrink it.
 #[tokio::test]
 async fn conservation_nets_to_zero_across_the_accounts_in_play() {
@@ -1449,7 +1455,7 @@ async fn holdings_lists_every_asset_an_account_holds() {
 }
 
 // ---------------------------------------------------------------------------
-// Compaction (ADR-0032)
+// Compaction (ADR-0024)
 // ---------------------------------------------------------------------------
 
 /// Live postings of one `(account, asset)`, which is what compaction folds.
@@ -1486,7 +1492,7 @@ async fn compaction_collapses_a_boundary_account() {
 
     let after = live(&ledger, 99, usd()).await;
     assert_eq!(after.len(), 1, "the live set folded into one posting");
-    assert_eq!(after[0].amount, before);
+    assert_eq!(after[0].signed(), before);
     assert_eq!(
         ledger.balance_exact(99, &usd()).await.unwrap(),
         before,
@@ -1747,6 +1753,280 @@ async fn a_code_names_a_subaccount_too() {
     assert_eq!(ledger.get_account(sub.to_string()).await.unwrap().id, sub);
 }
 
+/// A clearing account must not keep value. An entry that would leave some
+/// behind is refused, so the account cannot quietly become a store of value.
+#[tokio::test]
+async fn a_clearing_account_refuses_an_entry_that_leaves_value_behind() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    ledger
+        .create_account(Account::balance_must_net_to_zero(AccountId::new(5)))
+        .await
+        .unwrap();
+    for id in [99, 2] {
+        ledger
+            .store()
+            .create_account(make_account(id, AccountFlags::empty()))
+            .await
+            .unwrap();
+    }
+
+    let refused = ledger
+        .transfer(99, 5, money(usd(), 100), "park-value-in-the-clearing")
+        .await;
+    assert!(matches!(
+        refused,
+        Err(LedgerError::Validation(ValidationError::NotCleared {
+            account,
+            projected,
+            ..
+        })) if account == AccountId::new(5) && projected.minor_units() == 100
+    ));
+    assert_eq!(ledger.balance(5, &usd()).await.unwrap().minor_units(), 0);
+}
+
+/// Value passes through a clearing account inside one entry: a credit in and a
+/// debit out net to zero, and both are written by the same transfer.
+#[tokio::test]
+async fn value_passes_through_a_clearing_account_in_one_entry() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    ledger
+        .create_account(Account::balance_must_net_to_zero(AccountId::new(5)))
+        .await
+        .unwrap();
+    for id in [99, 2] {
+        ledger
+            .store()
+            .create_account(make_account(id, AccountFlags::empty()))
+            .await
+            .unwrap();
+    }
+
+    let transfer = TransferBuilder::new()
+        .transfer(99, 5, money(usd(), 100))
+        .transfer(5, 2, money(usd(), 100))
+        .reference("route-through-the-clearing")
+        .build()
+        .unwrap();
+    ledger.commit(transfer).await.unwrap();
+
+    assert_eq!(ledger.balance(5, &usd()).await.unwrap().minor_units(), 0);
+    assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 100);
+    // It passed through, so the turnover records the flow the balance hides.
+    let flow = ledger.turnover(5, &usd()).await.unwrap();
+    assert_eq!(flow.credit.minor_units(), 100);
+    assert_eq!(flow.debit.minor_units(), 100);
+}
+
+/// The clearing rule states the whole rule, so a balance constraint beside it
+/// is refused.
+#[tokio::test]
+async fn the_clearing_rule_is_refused_beside_a_balance_constraint() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    for flags in [
+        AccountFlags::BALANCE_MUST_NET_TO_ZERO | AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
+        AccountFlags::BALANCE_MUST_NET_TO_ZERO | AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT,
+    ] {
+        let refused = ledger.create_account(make_account(6, flags)).await;
+        assert!(matches!(
+            refused,
+            Err(LedgerError::RedundantBalanceConstraint(account)) if account == AccountId::new(6)
+        ));
+    }
+
+    // On its own, and beside the normal-side label, it is accepted.
+    ledger
+        .create_account(make_account(
+            6,
+            AccountFlags::BALANCE_MUST_NET_TO_ZERO | AccountFlags::CREDIT_NORMAL,
+        ))
+        .await
+        .unwrap();
+}
+
+/// A balance says where an account stands, and a turnover says how much passed
+/// through it. An account that took in 1000 and paid out 1000 stands at zero
+/// and is not idle.
+#[tokio::test]
+async fn the_turnover_counts_the_gross_flow_a_balance_hides() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, 1, usd(), 1000, 99).await;
+    pay(&ledger, 1, 2, usd(), 1000).await;
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
+
+    let flow = ledger.turnover(1, &usd()).await.unwrap();
+    assert_eq!(flow.credit.minor_units(), 1000);
+    assert_eq!(flow.debit.minor_units(), 1000);
+}
+
+/// The gross debit of a floored account is the amount it owed and not the sum
+/// of the postings it spent, so the change never shows.
+#[tokio::test]
+async fn a_floored_payer_counts_what_it_owed_and_not_what_it_spent() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, 1, usd(), 100, 99).await;
+    pay(&ledger, 1, 2, usd(), 30).await;
+
+    // One posting of 100 was consumed and 70 came back as change, so the
+    // mechanical figures would be 100 and 70.
+    let flow = ledger.turnover(1, &usd()).await.unwrap();
+    assert_eq!(flow.debit.minor_units(), 30);
+    assert_eq!(flow.credit.minor_units(), 100);
+
+    // The payee sees the same 30 facing it, which is what makes the two totals
+    // agree across the ledger.
+    let payee = ledger.turnover(2, &usd()).await.unwrap();
+    assert_eq!(payee.credit.minor_units(), 30);
+    assert_eq!(payee.debit.minor_units(), 0);
+}
+
+/// A compaction folds a live set and moves no money, so it records no flow.
+/// Counting its legs would read as traffic the account never transacted.
+#[tokio::test]
+async fn a_compaction_records_no_turnover() {
+    let ledger = setup_ledger().await;
+    for amount in [100, 200, 300] {
+        deposit(&ledger, 1, usd(), amount, 99).await;
+    }
+    let before = ledger.turnover(99, &usd()).await.unwrap();
+
+    ledger.compact(99, usd()).await.unwrap().unwrap();
+
+    let after = ledger.turnover(99, &usd()).await.unwrap();
+    assert_eq!(after.debit, before.debit);
+    assert_eq!(after.credit, before.credit);
+    assert_eq!(after.debit.minor_units(), 600);
+}
+
+/// A turnover never falls. A cache point snapshots it, and the tail adds to
+/// that snapshot rather than recomputing from zero.
+#[tokio::test]
+async fn the_turnover_is_monotonic_across_a_cache_point() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, 1, usd(), 400, 99).await;
+    let first = ledger.turnover(1, &usd()).await.unwrap();
+    assert_eq!(first.credit.minor_units(), 400);
+
+    ledger
+        .projection()
+        .append_cache_point(1, usd())
+        .await
+        .unwrap();
+
+    pay(&ledger, 1, 2, usd(), 400).await;
+    let second = ledger.turnover(1, &usd()).await.unwrap();
+    assert_eq!(second.credit.minor_units(), 400);
+    assert_eq!(second.debit.minor_units(), 400);
+    assert!(second.credit.minor_units() >= first.credit.minor_units());
+    assert!(second.debit.minor_units() >= first.debit.minor_units());
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
+}
+
+/// The default is debit normal, so a boundary account that mints its debits
+/// states a positive figure on its own side while the signed balance reads
+/// negative.
+#[tokio::test]
+async fn a_debit_normal_account_states_its_debit_balance_as_a_positive_figure() {
+    let ledger = setup_ledger().await;
+    deposit(&ledger, 1, usd(), 500, 99).await;
+
+    assert_eq!(
+        ledger.balance(99, &usd()).await.unwrap().minor_units(),
+        -500
+    );
+    assert_eq!(
+        ledger
+            .balance_in_normal_side(99, &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        500
+    );
+}
+
+/// A credit-normal account is already net credited, so the two reads agree.
+#[tokio::test]
+async fn a_credit_normal_account_reads_the_same_on_both_surfaces() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    ledger
+        .create_account(Account::credit_normal(AccountId::new(1)))
+        .await
+        .unwrap();
+    for id in [99] {
+        ledger
+            .store()
+            .create_account(make_account(id, AccountFlags::empty()))
+            .await
+            .unwrap();
+    }
+
+    ledger
+        .transfer(99, 1, money(usd(), 500), "fund-a-liability")
+        .await
+        .unwrap();
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 500);
+    assert_eq!(
+        ledger
+            .balance_in_normal_side(1, &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        500
+    );
+    // The same account read as debit normal would report the contra figure, so
+    // the flag is what tells the two apart and nothing else does.
+    assert_eq!(
+        ledger
+            .balance_in_normal_side(99, &usd())
+            .await
+            .unwrap()
+            .minor_units(),
+        500
+    );
+}
+
+/// The flag bounds nothing, so it goes beside either constraint and beside
+/// neither.
+#[tokio::test]
+async fn the_normal_side_conflicts_with_no_balance_constraint() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    for (id, flags) in [
+        (
+            1,
+            AccountFlags::CREDIT_NORMAL | AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
+        ),
+        (
+            2,
+            AccountFlags::CREDIT_NORMAL | AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT,
+        ),
+        (3, AccountFlags::CREDIT_NORMAL),
+    ] {
+        ledger
+            .create_account(make_account(id, flags))
+            .await
+            .unwrap();
+    }
+
+    // Both bounds together are still refused, with or without the flag.
+    let refused = ledger
+        .create_account(make_account(
+            4,
+            AccountFlags::CREDIT_NORMAL
+                | AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT
+                | AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT,
+        ))
+        .await;
+    assert!(matches!(
+        refused,
+        Err(LedgerError::ConflictingBalanceConstraints(account)) if account == AccountId::new(4)
+    ));
+}
+
 #[tokio::test]
 async fn credit_must_not_exceed_debit_rejects_a_credit_that_would_hold_value() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -1885,8 +2165,13 @@ async fn an_unfloored_debit_consumes_nothing_and_creates_a_balanced_pair() {
     let created: i128 = envelope
         .creates()
         .iter()
-        .map(|p| p.amount.minor_units())
+        .map(|p| p.signed().minor_units())
         .sum();
     assert_eq!(created, 0);
     assert_eq!(envelope.creates().len(), 2);
+    // The pair is one debit leg against one credit leg, which is what nets to
+    // zero here.
+    let mut sides: Vec<Side> = envelope.creates().iter().map(|p| p.side).collect();
+    sides.sort_by_key(|s| s.is_credit());
+    assert_eq!(sides, vec![Side::Debit, Side::Credit]);
 }

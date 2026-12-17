@@ -16,7 +16,7 @@ use std::fmt;
 /// An account is a base `id` plus a `subaccount`. `sub = 0` is the main account
 /// (the default when subaccounts are not used); a non-zero `sub` is a
 /// subaccount of the same base id. Each `(id, sub)` is a full account record
-/// with its own flags and lifecycle. See ADR-0012 and ADR-0015.
+/// with its own flags and lifecycle. See ADR-0007 and ADR-0010.
 ///
 /// Both legs are stored as `i64`, and they hash and persist as a full `i64`.
 /// The IBAN-style string form ([`Display`](fmt::Display) /

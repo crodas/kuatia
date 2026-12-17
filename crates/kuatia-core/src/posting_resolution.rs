@@ -24,7 +24,7 @@ use kuatia_types::internals;
 use kuatia_types::internals::{Cent, OverflowError};
 use kuatia_types::{
     Account, AccountId, Amount, AmountError, AssetId, Envelope, EnvelopeBuilder, NewPosting,
-    Posting, PostingId, Transfer,
+    Posting, PostingId, Side, Transfer,
 };
 
 // ---------------------------------------------------------------------------
@@ -136,6 +136,7 @@ pub fn draft_movements(transfer: &Transfer) -> Result<MovementDraft, AmountError
         let payer = if m.from != m.to { Some(m.from) } else { None };
         creates.push(NewPosting {
             owner: m.to,
+            side: Side::Credit,
             amount: m.amount.clone(),
             payer,
         });
@@ -220,11 +221,11 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
             .get(&debit.account)
             .is_some_and(|a| !a.forbids_overdraft());
         if permits_overdraft {
-            creates.push(NewPosting {
-                owner: debit.account,
-                amount: Amount::from((owed.checked_neg()?, asset)),
-                payer: None,
-            });
+            creates.push(NewPosting::new(
+                debit.account,
+                Side::Debit,
+                debit.amount.clone(),
+            ));
             continue;
         }
 
@@ -235,7 +236,7 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
         let total_positive = Cent::checked_sum(
             avail
                 .iter()
-                .filter(|p| internals::cent(&p.amount).is_positive())
+                .filter(|p| p.side.is_credit())
                 .map(|p| internals::cent(&p.amount)),
         )?;
         if total_positive < owed {
@@ -248,10 +249,7 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
         // Enough positive postings: greedily take them largest-first to
         // minimise the number consumed (and therefore the change postings
         // created), summing as we go so we stop once the debit is covered.
-        let mut candidates: Vec<&Posting> = avail
-            .iter()
-            .filter(|p| internals::cent(&p.amount).is_positive())
-            .collect();
+        let mut candidates: Vec<&Posting> = avail.iter().filter(|p| p.side.is_credit()).collect();
         candidates.sort_by_key(|p| std::cmp::Reverse(internals::cent(&p.amount)));
 
         let mut consumed_sum = Cent::ZERO;
@@ -265,11 +263,11 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
 
         let change = consumed_sum.checked_sub(owed)?;
         if change.is_positive() {
-            creates.push(NewPosting {
-                owner: debit.account,
-                amount: Amount::from((change, asset)),
-                payer: None,
-            });
+            creates.push(NewPosting::new(
+                debit.account,
+                Side::Credit,
+                Amount::from((change, asset)),
+            ));
         }
     }
 
@@ -304,14 +302,15 @@ mod tests {
     }
 
     fn posting(owner: AccountId, index: u16, value: i64) -> Posting {
-        Posting::new(
+        Posting::from_signed(
             PostingId {
                 transfer: TransferId([index as u8; 32]),
                 index,
             },
             owner,
-            money(AssetId::new(1), value),
+            &money(AssetId::new(1), value),
         )
+        .expect("a test value fits the backing")
     }
 
     fn pay(from: AccountId, to: AccountId, amount: i64) -> Transfer {
@@ -511,7 +510,8 @@ mod tests {
             .filter(|p| p.owner == acct(1))
             .collect();
         assert_eq!(offset.len(), 1);
-        assert_eq!(offset[0].amount.minor_units(), -100);
+        assert_eq!(offset[0].side, Side::Debit);
+        assert_eq!(offset[0].amount.minor_units(), 100);
     }
 
     #[test]
@@ -528,19 +528,19 @@ mod tests {
         })
         .unwrap();
         assert!(env.consumes().is_empty());
-        assert_eq!(
-            env.creates()
-                .iter()
-                .find(|p| p.owner == acct(1))
-                .unwrap()
-                .amount
-                .minor_units(),
-            -100
-        );
+        let offset = env
+            .creates()
+            .iter()
+            .find(|p| p.owner == acct(1))
+            .expect("the payer takes the minted leg");
+        assert_eq!(offset.side, Side::Debit);
+        assert_eq!(offset.amount.minor_units(), 100);
     }
 
+    /// The two sides of an envelope stay zero against zero for a minted entry,
+    /// and the gross pair reports the 100 that actually moved.
     #[test]
-    fn a_minted_envelope_conserves_value_as_zero_against_zero() {
+    fn a_minted_envelope_nets_to_zero_but_grosses_a_hundred() {
         let transfer = pay(acct(1), acct(2), 100);
         let draft = draft_movements(&transfer).unwrap();
         let available = HashMap::new();
@@ -552,8 +552,14 @@ mod tests {
             accounts: &accounts,
         })
         .unwrap();
-        let created: i128 = env.creates().iter().map(|p| p.amount.minor_units()).sum();
+        let created: i128 = env.creates().iter().map(|p| p.signed().minor_units()).sum();
         assert!(env.consumes().is_empty());
         assert_eq!(created, 0);
+
+        let deltas = crate::totals::account_deltas(&env, &[]).unwrap();
+        let gross = crate::totals::gross_totals(&deltas).unwrap();
+        let totals = &gross[&AssetId::new(1)];
+        assert_eq!(totals.debit.minor_units(), 100);
+        assert_eq!(totals.credit.minor_units(), 100);
     }
 }

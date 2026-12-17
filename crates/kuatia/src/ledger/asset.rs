@@ -1,5 +1,5 @@
 //! The asset registry: registration, and the lookup an amount of an asset goes
-//! through (ADR-0028).
+//! through (ADR-0020).
 
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ impl Ledger {
     ///
     /// The id is minted here, the way the id of an account or a book is. The
     /// code is what a caller names, and the id is what storage carries
-    /// (ADR-0030). Pass an id instead through
+    /// (ADR-0022). Pass an id instead through
     /// [`create_asset`](Self::create_asset) to choose it.
     pub async fn asset(
         &self,

@@ -20,8 +20,8 @@ use crate::error::StoreError;
 use crate::events::{EventStore, LedgerEvent, event_dedup_key};
 use crate::query::{filter_transfers, paginate};
 use crate::store::{
-    AccountStore, AssetStore, BalanceProjection, BalanceProjectionStore, BookStore, CommitStore,
-    Page, PostingStore, TransferQuery, TransferRecord, TransferStore,
+    AccountStore, AssetStore, BalanceCachePoint, BalanceProjection, BalanceProjectionStore,
+    BookStore, CommitStore, Page, PostingStore, TransferQuery, TransferRecord, TransferStore,
 };
 use crate::tx::{LedgerTx, SpentPosting};
 
@@ -49,7 +49,7 @@ pub struct InMemoryStore {
     events: RwLock<Vec<LedgerEvent>>,
     assets: RwLock<HashMap<AssetId, Asset>>,
     books: RwLock<HashMap<BookId, Book>>,
-    /// Append-only balance cache points keyed by `(account, asset)` (ADR-0019).
+    /// Append-only balance cache points keyed by `(account, asset)` (ADR-0013).
     projections: RwLock<HashMap<(AccountId, AssetId), Vec<BalanceProjection>>>,
     autoid: AutoId,
 }
@@ -86,17 +86,15 @@ impl BalanceProjectionStore for InMemoryStore {
     async fn append_balance_projection(
         &self,
         account: &AccountId,
-        balance: Amount,
-        watermark: i64,
+        point: BalanceCachePoint,
     ) -> Result<(), StoreError> {
         let id = self.autoid.next();
-        let key = (*account, balance.asset_id());
+        let key = (*account, point.balance.asset_id());
         let mut projections = self.projections.write().await;
         projections.entry(key).or_default().push(BalanceProjection {
             id,
             account: *account,
-            balance,
-            watermark,
+            point,
         });
         Ok(())
     }
@@ -111,8 +109,8 @@ impl BalanceProjectionStore for InMemoryStore {
         Ok(projections.get(&(*account, *asset)).and_then(|points| {
             points
                 .iter()
-                .filter(|p| p.watermark <= as_of)
-                .max_by_key(|p| (p.watermark, p.id))
+                .filter(|p| p.point.watermark <= as_of)
+                .max_by_key(|p| (p.point.watermark, p.id))
                 .cloned()
         }))
     }
@@ -249,7 +247,7 @@ impl PostingStore for InMemoryStore {
                 PostingFilter::Live,
             )
             .await?;
-        let sum = Cent::checked_sum(live.iter().map(|p| internals::cent(&p.amount)))
+        let sum = Cent::checked_sum(live.iter().map(|p| internals::cent(&p.signed())))
             .map_err(|_| StoreError::Internal("balance overflow".into()))?;
         // The asset comes from the registry rather than from a posting, so a
         // zero balance answers in the same asset as a non-zero one.
@@ -466,7 +464,7 @@ impl LedgerTx for MemTx<'_> {
                 .live
                 .values()
                 .filter(|p| p.owner == *account && p.asset() == *asset)
-                .map(|p| internals::cent(&p.amount)),
+                .map(|p| internals::cent(&p.signed())),
         )
         .map_err(|_| StoreError::Internal("commit: monetary overflow".to_string()))
     }

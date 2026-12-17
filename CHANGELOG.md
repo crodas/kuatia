@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a backend that cannot do better keeps working. A key with no live posting
   reads as zero and never as missing, because a caller asks for it to check a
   bound against it. A grouped balance is one account and one asset per group, so
-  no read folds value across accounts (ADR-0031), and the sums stay the exact
-  ones (ADR-0024).
+  no read folds value across accounts (ADR-0023), and the sums stay the exact
+  ones (ADR-0016).
 - A create no longer probes for the row it is about to insert.
   `SELECT ... FOR UPDATE` locks nothing on PostgreSQL when the row is absent,
   which is the only state a create races on, so the lock was nothing and the
@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads inside it. A backend that can apply a whole transfer more cheaply may
   still override either provided method. *(breaking for a hand-written `Store`
   outside the workspace, which now implements `begin` and the `LedgerTx` steps
-  instead of the two commit methods)* (ADR-0036)
+  instead of the two commit methods)* (ADR-0028)
 
 ### Added
 
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequence longer than `MAX_BATCH_TRANSFERS`, and for the case where the
   progress of the earlier legs must survive a later failure. `commit_batch` is
   provided over `CommitStore::begin`, like the single commit, so no backend
-  writes batch code and none can make one non-atomic (ADR-0036, ADR-0037)
+  writes batch code and none can make one non-atomic (ADR-0028, ADR-0029)
 - `BatchOverlay` in `kuatia-core`, the state a batch folds forward between its
   legs. Resolve and validate run before the commit transaction, so neither sees
   what the batch itself planned. It carries the consumed posting ids, the
@@ -74,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Ledger::commit` for a book, a value date, or a compound entry.
 - `AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`, a balance ceiling at zero, with
   `Account::credit_must_not_exceed_debit(id)` and `Account::forbids_surplus()`.
-  ADR-0018 recorded the missing mirror of the floor, and this closes it. Set it
+  ADR-0012 recorded the missing mirror of the floor, and this closes it. Set it
   on the account at the boundary of the ledger to say that the ledger must never
   owe value to the outside world. It bounds the balance alone and never a
   posting, because a positive posting is what every credit creates. That
@@ -96,7 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the background once the live set passes `compaction_threshold`, on the
   trigger that already appends a cache point. `ProjectionConfig` carries that
   threshold and `compaction_limit`, which caps one call so a long-neglected
-  account converges over several. See ADR-0032.
+  account converges over several. See ADR-0024.
 - `PostingStore::live_posting_count(account, asset)` counts the live rows of one
   pair. It counts rows and not money, so it is a plain `COUNT(*)`.
 - `kuatia` is now the only crate an application names in `Cargo.toml`. It
@@ -277,7 +277,7 @@ one from its transfer under this version gives a different id.
 
   No read aggregates across accounts, so a trial balance, a balance sheet and
   a P&L are the application's to build, off the event stream where they can be
-  cached (ADR-0031). `holdings` and `balances` are bounded by one account,
+  cached (ADR-0023). `holdings` and `balances` are bounded by one account,
   which is what lets the store be sharded on it later.
 - Amounts are what the ledger stores and what it hands back. `Movement`,
   `Posting`, `NewPosting` and `BalanceProjection` each hold one `Amount`
@@ -285,13 +285,13 @@ one from its transfer under this version gives a different id.
   asset's definition, so a stored record decodes with no registry to consult.
   The content address is unchanged: it still hashes the asset's id and the
   value, and a golden vector in `kuatia-core` asserts it. The amount columns
-  are unchanged too, so ADR-0024's exact sums and indexes still work; a posting
+  are unchanged too, so ADR-0016's exact sums and indexes still work; a posting
   read left-joins the registry to rebuild the amount, and fails loudly rather
   than dropping a row if an asset is missing. `Cent` no longer appears in any
   public signature: an `Amount` gives up `Display`, checked arithmetic that
   refuses two assets, and `minor_units() -> i128`, and the other crates reach
   the integer through `kuatia_types::internals`. `AssetId` stays public as the
-  name of an asset. *(breaking throughout)* (ADR-0029)
+  name of an asset. *(breaking throughout)* (ADR-0021)
 - An asset registry, and an `Amount` that carries its asset. `Asset { id, code,
   symbol, decimals }` is a row written once and never updated; `AssetStore`
   adds `create_asset`/`get_asset`/`list_assets` and migration `014_assets`.
@@ -308,7 +308,7 @@ one from its transfer under this version gives a different id.
   the asset's side (`usd.amount("100.00")?`), so one handle serves several
   movements without cloning. `Arc<Asset>` stops at the public API, so
   nothing stored moves and `CANONICAL_VERSION` stays at 6. *(breaking: every
-  balance read, and any caller matching on `InsufficientFunds`)* (ADR-0028)
+  balance read, and any caller matching on `InsufficientFunds`)* (ADR-0020)
 - `Cent: TryFrom<i128>`, the range-checked conversion that previously existed
   only inside the canonical and storage byte decoders.
 - `Ledger::balance_as_of(account, asset, as_of)`, the balance as it stood at a
@@ -319,7 +319,7 @@ one from its transfer under this version gives a different id.
   postings, which carry no timestamp, so the read folds transfers; with no cache
   point below `as_of` it folds the whole history up to it. An as-of read appends
   no cache point. No new storage method and no decision of its own: the storage
-  lookup already took an `as_of` (ADR-0019).
+  lookup already took an `as_of` (ADR-0013).
 - `TransferBuilder::value_date(..)` and the `ValueDate` calendar-day type, for an
   entry booked on a different day than it belongs to: a correction, a late
   settlement, a future-dated order. `TransferQuery` gains `from_value_date` and
@@ -328,7 +328,7 @@ one from its transfer under this version gives a different id.
   content address, so two entries differing only in that day are two transfers,
   and `CANONICAL_VERSION` moves to 6: content addresses computed under an
   earlier version do not reproduce. `created_at` is unchanged and still not
-  caller-supplied. Migration `013_value_date`. (ADR-0027)
+  caller-supplied. Migration `013_value_date`. (ADR-0019)
 - `TransferBuilder::reference(..)`, which writes a caller-supplied reference
   under the reserved `REFERENCE_KEY` metadata key. A transfer's id is the hash
   of its content, so a transfer that consumes nothing (a deposit, an issuance)
@@ -350,7 +350,7 @@ one from its transfer under this version gives a different id.
   is the atomic single-winner claim), freeze and close, and the no-overdraft
   floor. Multi-transfer composition is a plain LIFO runner over `commit` and
   `reverse` instead of a saga interpreter. *(breaking for `Store`
-  implementors, and `Ledger::recover` is gone)* (ADR-0023)
+  implementors, and `Ledger::recover` is gone)* (ADR-0015)
 - Amount columns are native integers the database can add up exactly:
   `NUMERIC(39,0)` on PostgreSQL and a 16-byte order-preserving `BLOB` on
   SQLite, through migrations `011`. An amount used to be stored in a form only
@@ -362,7 +362,7 @@ one from its transfer under this version gives a different id.
   instead of wrapping. Ordering and range predicates work on the column
   directly. No floating point goes near an amount, and everything that is not
   an exact aggregate over one of these columns is still computed in Rust with
-  checked arithmetic. *(on-disk format change)* (ADR-0024)
+  checked arithmetic. *(on-disk format change)* (ADR-0016)
 - `payer` is provenance and no longer part of a transfer's identity, so it left
   the content-address preimage. Two transfers that differ only in who paid are
   now one transfer and the second commit is reported as a replay, which is the
@@ -378,7 +378,7 @@ one from its transfer under this version gives a different id.
   `015_asset_code_unique`), and `AssetStore` gains `get_asset_by_code`. The
   by-id lookup is now `asset_by_id`, and `create_asset` stays for a caller that
   wants to choose the id. *(breaking: `Ledger::asset` has a new meaning)*
-  (ADR-0030)
+  (ADR-0022)
 - Anything that names an asset takes `impl Into<AssetId>`: `BookBuilder::allow_asset`
   and the `Ledger` reads (`asset`, `balance`, `balance_exact`, `balance_as_of`,
   `balances`). An `Asset`, an `Arc<Asset>`, a reference to either, or the id
@@ -406,12 +406,12 @@ one from its transfer under this version gives a different id.
   `amount` is anything convertible into an `Amount`. A failed conversion is
   held until `build`, which now returns `Result<Transfer, AmountError>`. That
   retires `deposit`'s mid-chain `Result`, which was the one verb that broke the
-  fluent chain. *(breaking for every builder call site)* (ADR-0028)
+  fluent chain. *(breaking for every builder call site)* (ADR-0020)
 - `kuatia_money::Amount` is `Scale` and `ParseAmountError` is
   `ParseDecimalError`. The old name described a decimal-place count that parsed
   and formatted and was never stored, and it is the name the asset-carrying
   value wants. An asset's scale is reachable as `asset.scale()`. *(breaking)*
-  (ADR-0028)
+  (ADR-0020)
 - `SubAccountBalance::value` is `amount`, and carries an `Amount`. *(breaking)*
 - The dashboard's hardcoded asset table is gone: it registers its assets in the
   ledger and reads precision back from there. Its `/api/overview` issued
@@ -420,17 +420,17 @@ one from its transfer under this version gives a different id.
   `reverse`, the inflight entry points and `workflow::run_transfers` take
   `&self`, so `Ledger::new(store)` is usable directly; an `Arc<Ledger>` still
   derefs, so sharing stays available to callers who want it. *(breaking only
-  for code naming the receiver type)* (ADR-0026)
+  for code naming the receiver type)* (ADR-0018)
 - `EnvelopeId` is `TransferId` and `EnvelopeRecord` is `TransferRecord`, so the
   public surface speaks of transfers throughout. `Envelope`, `EnvelopeBuilder`
   and `commit_envelope` keep their names as the resolved form. Nothing stored
   changes: no migration, no content address and no dedup key moves.
-  *(breaking)* (ADR-0026)
+  *(breaking)* (ADR-0018)
 - `Ledger::compute_balance` is `balance_exact`, beside `balance`, so a call site
   says whether it took the cached read or the authoritative one. *(breaking)*
-  (ADR-0026)
+  (ADR-0018)
 - `Ledger::with_snapshot_interval` and `with_projection_grace_ms` become one
-  `with_projection_config(ProjectionConfig { .. })`. *(breaking)* (ADR-0026)
+  `with_projection_config(ProjectionConfig { .. })`. *(breaking)* (ADR-0018)
 - `kuatia::saga` is now `kuatia::workflow`, and `run_movements` is
   `run_transfers`, taking the transfers themselves. Its own `Movement`,
   `PayInput` and `DepositInput` described legs it then rebuilt with
@@ -445,24 +445,24 @@ one from its transfer under this version gives a different id.
 ### Removed
 
 - `TransferBuilder::movement_ref` and `pay_ref`. Both pushed the same `Movement`
-  as `movement` and `pay`: ADR-0012 meant them for subaccount endpoints, but
-  every endpoint is a full `AccountId` already. *(breaking)* (ADR-0026)
+  as `movement` and `pay`: ADR-0007 meant them for subaccount endpoints, but
+  every endpoint is a full `AccountId` already. *(breaking)* (ADR-0018)
 - `Ledger::append_cache_point` moves to `ledger.projection().append_cache_point(..)`,
   since it maintains the balance cache rather than reading a balance.
-  *(breaking)* (ADR-0026)
-- The reservation protocol, which the atomic commit of ADR-0023 had left without
+  *(breaking)* (ADR-0018)
+- The reservation protocol, which the atomic commit of ADR-0015 had left without
   a producer. `PostingState::Reserved`, `PostingFilter::{Active, Reserved}`,
   `ReservationId` and `TransitionId` are gone, and `live_postings.reservation` is
   dropped by migration `012_drop_reservation`. A posting is live or spent, with
   nothing in between. *(breaking: `PostingState::Active` is now `Live`, which
   also changes its serde representation, and the dashboard reports a posting's
-  status as "Live" rather than "Active")* (ADR-0025)
+  status as "Live" rather than "Active")* (ADR-0017)
 - Six `Store` write methods: `reserve_postings`, `release_postings`,
   `deactivate_postings`, `insert_postings`, `append_account_version` and
   `store_transfer`. Nothing called them, and because `Ledger::store()` returns
   the trait they were a public route to spend a posting or append a version while
   skipping the guards the commit transaction enforces. `CommitStore` is now the
-  only way either is written. *(breaking for out-of-tree backends)* (ADR-0025)
+  only way either is written. *(breaking for out-of-tree backends)* (ADR-0017)
 
 
 ## [0.3.0] - 2026-07-30
@@ -473,16 +473,16 @@ one from its transfer under this version gives a different id.
   independent balances live under one owner, each individually addressable,
   drained, and closed. Aggregate reads take a base id plus an optional
   subaccount filter; exact operations take the full `AccountId`; balances are
-  never summed across subaccounts. (ADR-0012)
+  never summed across subaccounts. (ADR-0007)
 - Inflight holds: authorize, confirm, and void value through per-destination
   holding subaccounts, so an authorization reserves funds without committing
-  them and a void returns them. (ADR-0014)
+  them and a void returns them. (ADR-0009)
 - IBAN-style account identifiers: `AccountId` has a fixed 20-character
   `Display`/`FromStr` form (a base-36 body plus two mod-97 check digits) for
-  presentation and routing, while storage keeps the two integer legs. (ADR-0015)
+  presentation and routing, while storage keeps the two integer legs. (ADR-0010)
 - Cached balance projection: an append-only balance snapshot, refreshed lazily
   off the read path once enough activity accrues, shortens the everyday balance
-  read; the authoritative live-posting sum stays the source of truth. (ADR-0019)
+  read; the authoritative live-posting sum stays the source of truth. (ADR-0013)
 - `SagaStore::get_saga`, a keyed read for a single write-ahead record, so
   recovery no longer scans every pending record.
 - Continuous integration now runs the storage conformance suite against
@@ -495,15 +495,15 @@ one from its transfer under this version gives a different id.
   affected rows and makes no domain decision. The saga interprets counts and
   owns idempotency and compensation, with a phase-tracked write-ahead record and
   roll-forward crash recovery in place of a monolithic commit transaction.
-  (ADR-0003) *(breaking for `Store` implementors)*
+  (the dumb-storage saga recovery) *(breaking for `Store` implementors)*
 - Account balance constraint collapsed to the single
-  `DEBIT_MUST_NOT_EXCEED_CREDIT` flag; overdraft is allowed by default. (ADR-0018)
+  `DEBIT_MUST_NOT_EXCEED_CREDIT` flag; overdraft is allowed by default. (ADR-0012)
 - The SQL schema separates append-only value tables from disposable
-  active/reserved index tables. (ADR-0016, ADR-0017)
+  active/reserved index tables. (the active and reserved index tables, ADR-0011)
 - Intent resolution is pure and preserves typed errors across the saga.
 - Internal structure: the `Ledger` was split into concern-named submodules; the
   commit-safety invariant is documented and its double-spend guard named
-  (ADR-0021); the write-ahead recovery record was concentrated into one
+  (ADR-0014); the write-ahead recovery record was concentrated into one
   `pending` module; balance computation was consolidated into one module.
 
 ### Removed
@@ -515,7 +515,7 @@ one from its transfer under this version gives a different id.
 - Document that the ledger supports journaling: a committed transfer is a
   journal entry, a transfer with multiple movements is a compound journal
   entry, and the transfer log is the accounting journal. Adds
-  `doc/journaling.md` and ADR-0013, and notes it in the README overview.
+  `doc/journaling.md` and ADR-0008, and notes it in the README overview.
 
 ## [0.2.0] - 2026-07-01
 

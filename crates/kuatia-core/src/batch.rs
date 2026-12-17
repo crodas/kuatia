@@ -213,7 +213,8 @@ mod tests {
     }
 
     fn posting(transfer: u8, index: u16, owner: i64, value: i64) -> Posting {
-        Posting::new(pid(transfer, index), AccountId::new(owner), money(value))
+        Posting::from_signed(pid(transfer, index), AccountId::new(owner), &money(value))
+            .expect("a test value fits the backing")
     }
 
     fn plan(create: Vec<Posting>, deactivate: Vec<PostingId>) -> Plan {

@@ -398,7 +398,7 @@ async fn concurrent_overdraft_conserves_value() {
 /// live set, so the double-spend guard picks one winner and the loser applies
 /// nothing. Either way the balance is untouched: a compaction is balance
 /// neutral, and a lost compaction leaves the postings it meant to fold
-/// (ADR-0032).
+/// (ADR-0024).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_racing_a_spend_conserves_value() {
     for _ in 0..64 {

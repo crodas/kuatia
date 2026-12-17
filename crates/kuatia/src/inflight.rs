@@ -13,7 +13,7 @@
 //! entry. So a reader takes the lifecycle from recorded fields and infers
 //! nothing.
 //!
-//! See `doc/adr/0014-inflight-holds-via-holding-accounts.md`.
+//! See `doc/adr/0009-inflight-holds-via-holding-accounts.md`.
 
 use kuatia_core::{
     Account, AccountFlags, AccountId, Amount, AssetId, BookId, InsufficientFunds, Receipt,
@@ -142,7 +142,7 @@ impl Ledger {
     ///
     /// The expiry is a permission to sweep, and not a schedule. Nothing in the
     /// ledger runs a timer, for the same reason the balance cache does not
-    /// (ADR-0019). A caller decides when to sweep, and an expired hold keeps
+    /// (ADR-0013). A caller decides when to sweep, and an expired hold keeps
     /// its funds parked until something asks.
     pub async fn authorize_until(
         &self,
@@ -564,7 +564,7 @@ fn inflight_subaccount(transfer: &Transfer) -> i64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash[..8]);
     // Keep only the low SUB_BITS so the hold's subaccount id fits the account
-    // code's encodable range (ADR-0015). The result is always positive.
+    // code's encodable range (ADR-0010). The result is always positive.
     let mask = (1u64 << SUB_BITS) - 1;
     (u64::from_be_bytes(first) & mask) as i64
 }

@@ -1,9 +1,9 @@
 //! Pure compaction: fold the live postings of one `(account, asset)` into a
 //! single posting of their net sum.
 //!
-//! An account that permits overdraft takes a negative offset posting every time
-//! value crosses the ledger boundary through it, and selection only ever
-//! consumes positive postings
+//! An account that permits overdraft takes a debit posting every time value
+//! crosses the ledger boundary through it, and selection only ever consumes
+//! credit postings
 //! ([`resolve_envelope`](crate::posting_resolution::resolve_envelope)), so its
 //! live set grows and the two signs never cancel. Compaction consumes that set
 //! and creates the net. The money is unchanged, so no balance read moves.
@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use kuatia_types::{
-    Amount, AmountError, BookId, COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata, NewPosting,
-    Posting, PostingId,
+    Amount, BookId, COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata, NewPosting, Posting,
+    PostingError, PostingId, Side,
 };
 
 /// Fold `live` into one envelope that consumes those postings and creates their
@@ -34,7 +34,7 @@ pub fn plan_compaction(
     live: &[Posting],
     book: BookId,
     limit: usize,
-) -> Result<Option<Envelope>, AmountError> {
+) -> Result<Option<Envelope>, PostingError> {
     let mut ordered: Vec<&Posting> = live.iter().collect();
     ordered.sort_by_key(|p| p.id);
     let fold = &ordered[..ordered.len().min(limit)];
@@ -44,17 +44,15 @@ pub fn plan_compaction(
 
     let owner = fold[0].owner;
     let asset = fold[0].amount.asset();
-    let net = Amount::checked_sum(Arc::clone(asset), fold.iter().map(|p| p.amount.clone()))?;
+    let net = Amount::checked_sum(Arc::clone(asset), fold.iter().map(|p| p.signed()))
+        .map_err(PostingError::Amount)?;
 
     let consumes: Vec<PostingId> = fold.iter().map(|p| p.id).collect();
     let creates = if net.is_zero() {
         Vec::new()
     } else {
-        vec![NewPosting {
-            owner,
-            amount: net,
-            payer: None,
-        }]
+        let (side, magnitude) = Side::split(&net)?;
+        vec![NewPosting::new(owner, side, magnitude)]
     };
 
     Ok(Some(
@@ -98,18 +96,21 @@ mod tests {
     }
 
     fn posting(index: u16, value: i64) -> Posting {
-        Posting::new(
+        Posting::from_signed(
             PostingId {
                 transfer: TransferId([index as u8; 32]),
                 index,
             },
             AccountId::new(7),
-            money(1, value),
+            &money(1, value),
         )
+        .expect("a test value fits the backing")
     }
 
+    /// The signed net of the one created posting, so the expectations below
+    /// stay stated as one number.
     fn net(envelope: &Envelope) -> i128 {
-        envelope.creates()[0].amount.minor_units()
+        envelope.creates()[0].signed().minor_units()
     }
 
     #[test]
@@ -151,11 +152,13 @@ mod tests {
     }
 
     #[test]
-    fn offsets_fold_into_one_negative_posting() {
+    fn debit_legs_fold_into_one_debit_leg() {
         let live = [posting(1, -100), posting(2, -250), posting(3, -40)];
         let env = plan_compaction(&live, BookId::default(), LIMIT)
             .unwrap()
             .unwrap();
+        assert_eq!(env.creates()[0].side, Side::Debit);
+        assert_eq!(env.creates()[0].amount.minor_units(), 390);
         assert_eq!(net(&env), -390);
     }
 

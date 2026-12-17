@@ -31,12 +31,12 @@ pub trait ToBytes {
 
 /// Version byte at the front of every canonical serialization, for forward
 /// compatibility. Bumped to 2 when `Cent` moved to a fixed 16-byte canonical
-/// encoding (ADR-0011). Bumped to 3 when `AccountId` gained a `subaccount` leg
-/// folded into its canonical bytes (ADR-0012). Bumped to 4 when the vestigial
+/// encoding (ADR-0006). Bumped to 3 when `AccountId` gained a `subaccount` leg
+/// folded into its canonical bytes (ADR-0007). Bumped to 4 when the vestigial
 /// `UserData` fields were removed from the `Envelope` and `Account` preimages.
 /// Bumped to 5 when the `policy` field was removed from the `Account` preimage
-/// (ADR-0018): the single balance constraint now lives in `flags`. Bumped to 6
-/// when the `Envelope` preimage gained `value_date` (ADR-0027), so two entries
+/// (ADR-0012): the single balance constraint now lives in `flags`. Bumped to 6
+/// when the `Envelope` preimage gained `value_date` (ADR-0019), so two entries
 /// that differ only in the day they take effect are two transfers.
 pub const CANONICAL_VERSION: u8 = 6;
 
@@ -134,7 +134,7 @@ impl ToBytes for NewPosting {
         let mut buf = Vec::new();
         buf.extend(self.owner.to_bytes());
         buf.extend_from_slice(&self.amount.asset_id().0.to_be_bytes());
-        buf.extend(internals::cent(&self.amount).to_bytes());
+        buf.extend(internals::cent(&self.signed()).to_bytes());
         buf
     }
 }
@@ -145,7 +145,7 @@ impl ToBytes for Posting {
         buf.extend(self.id.to_bytes());
         buf.extend(self.owner.to_bytes());
         buf.extend_from_slice(&self.amount.asset_id().0.to_be_bytes());
-        buf.extend(internals::cent(&self.amount).to_bytes());
+        buf.extend(internals::cent(&self.signed()).to_bytes());
         buf
     }
 }

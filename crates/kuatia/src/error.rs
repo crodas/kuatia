@@ -10,7 +10,8 @@ use std::fmt;
 use kuatia_core::internals::OverflowError;
 use kuatia_core::{
     AccountId, Amount, AmountError, AssetId, BatchOverlayError, BookId, InsufficientFunds,
-    ParseAccountIdError, PostingId, ResolveError, TransferError, TransferId, ValidationError,
+    ParseAccountIdError, PostingError, PostingId, ResolveError, TransferError, TransferId,
+    ValidationError,
 };
 use kuatia_storage::error::StoreError;
 
@@ -51,6 +52,11 @@ pub enum LedgerError {
     /// positive balance, so such an account could hold no posting of either
     /// sign and could take part in no transfer.
     ConflictingBalanceConstraints(AccountId),
+    /// An account named the clearing rule beside a balance constraint. The
+    /// clearing rule permits one balance where a constraint permits a range on
+    /// one side, so the constraint could never reject anything and a reader
+    /// would still take it for a live rule.
+    RedundantBalanceConstraint(AccountId),
     /// An account-version append did not land. The head was not at
     /// `expected - 1` when the append ran, because a concurrent transition
     /// moved it. Carries the version this call aimed at.
@@ -62,8 +68,11 @@ pub enum LedgerError {
     },
     /// An amount could not be built, or two assets were combined.
     Amount(AmountError),
-    /// A transfer named an amount that is zero or negative. The debit side
-    /// carries the sign, so a caller never writes one.
+    /// A posting could not be built from its side and its magnitude.
+    Posting(PostingError),
+    /// A transfer named an amount that is zero or negative. A movement states
+    /// a magnitude and the side it lands on carries the direction, so a caller
+    /// never writes a negative one.
     NonPositiveAmount(Amount),
     /// An account arrived as a code that does not parse. The checksum rejects a
     /// mistyped id here, so it never reaches the store.
@@ -172,11 +181,17 @@ impl fmt::Display for LedgerError {
                 f,
                 "account {id:?} forbids both overdraft and surplus, so it could hold no posting"
             ),
+            Self::RedundantBalanceConstraint(id) => write!(
+                f,
+                "account {id:?} names the clearing rule beside a balance constraint, so one of \
+                 the two could never reject anything"
+            ),
             Self::AccountVersionConflict { account, expected } => write!(
                 f,
                 "account version conflict for {account:?}: could not append version {expected}"
             ),
             Self::Amount(e) => write!(f, "amount: {e}"),
+            Self::Posting(e) => write!(f, "posting: {e}"),
             Self::NonPositiveAmount(a) => write!(f, "amount must be positive, got {a}"),
             Self::AccountCode(e) => write!(f, "account: {e}"),
             Self::AssetNotFound(id) => write!(f, "asset not registered: {id:?}"),
@@ -239,6 +254,7 @@ impl Error for LedgerError {
             Self::Store(e) => Some(e),
             Self::Selection(e) => Some(e),
             Self::Amount(e) => Some(e),
+            Self::Posting(e) => Some(e),
             Self::NonPositiveAmount(_) => None,
             Self::AccountCode(e) => Some(e),
             Self::Overflow => Some(&OverflowError),
@@ -246,6 +262,12 @@ impl Error for LedgerError {
             Self::CompensationFailed { original, .. } => Some(original.as_ref()),
             _ => None,
         }
+    }
+}
+
+impl From<PostingError> for LedgerError {
+    fn from(e: PostingError) -> Self {
+        LedgerError::Posting(e)
     }
 }
 

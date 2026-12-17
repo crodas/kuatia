@@ -1,4 +1,4 @@
-//! The SQL side of the atomic write boundary (ADR-0023): one `BEGIN..COMMIT`,
+//! The SQL side of the atomic write boundary (ADR-0015): one `BEGIN..COMMIT`,
 //! as the steps a commit runs inside it.
 //!
 //! Each step is one statement, or the few that one step needs. The sequence
@@ -179,7 +179,7 @@ impl LedgerTx for SqlTx<'_> {
                         .bind(p.owner.id)
                         .bind(p.owner.sub)
                         .bind(p.asset().0 as i32);
-                    q = bind_money(q, dialect, internals::cent(&p.amount));
+                    q = bind_money(q, dialect, internals::cent(&p.signed()));
                 }
                 q.execute(&mut *self.tx).await.map_err(internal)?;
             }
@@ -190,7 +190,7 @@ impl LedgerTx for SqlTx<'_> {
     /// The database does the addition, in one row rather than one row per
     /// posting, and it is exact either way: PostgreSQL sums arbitrary-precision
     /// `NUMERIC`, and SQLite folds with `i128::checked_add` and raises on
-    /// overflow (ADR-0024).
+    /// overflow (ADR-0016).
     ///
     /// Deliberately unlocked. An aggregate cannot carry `FOR UPDATE` on
     /// PostgreSQL, and it does not need to: the sequence already holds the

@@ -3,7 +3,7 @@
 //! This crate adds IO to the pure decision logic. The
 //! [`Store`](kuatia_storage::store::Store) trait abstracts storage. The
 //! [`Ledger`](crate::ledger::Ledger) struct resolves a transfer and hands it to
-//! the store as one atomic commit (ADR-0023), behind an async API.
+//! the store as one atomic commit (ADR-0015), behind an async API.
 //!
 //! It is the only crate an application names in `Cargo.toml`. The whole chain
 //! is re-exported here, and the SQL backend as [`sql`] behind the `sqlite` or

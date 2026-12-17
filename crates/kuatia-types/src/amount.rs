@@ -1,5 +1,5 @@
 //! [`Amount`]: a [`Cent`] that knows which asset it is denominated in
-//! (ADR-0028).
+//! (ADR-0020).
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -103,6 +103,16 @@ impl Amount {
         })
     }
 
+    /// Negate a magnitude the caller has already proved is not negative.
+    /// Total, so the signed form of a [`Posting`](crate::Posting) needs no
+    /// `Result` where the content-address preimage returns plain bytes.
+    pub(crate) fn negated_magnitude(&self) -> Self {
+        Self {
+            asset: Arc::clone(&self.asset),
+            value: self.value.saturating_neg(),
+        }
+    }
+
     /// Sum amounts that must all be of `asset`. The asset is a parameter rather
     /// than taken from the first item, so an empty sum still has one.
     pub fn checked_sum(
@@ -159,7 +169,7 @@ impl fmt::Display for Amount {
 }
 
 /// The serialized form carries the whole asset, not just its id, so an amount
-/// read back needs no registry to be whole again (ADR-0029). That is what makes
+/// read back needs no registry to be whole again (ADR-0021). That is what makes
 /// a stored posting self-describing and its decode infallible.
 ///
 /// The content address is the exception. It hashes the id of the asset and the

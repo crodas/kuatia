@@ -9,7 +9,7 @@ use crate::ids::AssetId;
 use kuatia_money::Scale;
 
 /// A registered unit of value. Conservation is enforced per asset, so this
-/// names a conservation boundary (ADR-0001) and not merely a label.
+/// names a conservation boundary (the signed-posting model) and not merely a label.
 ///
 /// A row is immutable once created. An edit to the precision would reinterpret
 /// every amount already recorded against it, because what is stored is minor
@@ -47,7 +47,7 @@ impl Asset {
 
     /// The scale the amounts of this asset are written at, which a decimal
     /// string parses and formats against. Crate-internal: an amount parses and
-    /// formats itself, and nothing public hands out a `Scale` (ADR-0029).
+    /// formats itself, and nothing public hands out a `Scale` (ADR-0021).
     pub(crate) fn scale(&self) -> Scale {
         Scale::new(self.decimals)
     }

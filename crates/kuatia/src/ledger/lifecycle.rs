@@ -2,7 +2,7 @@
 //!
 //! Accounts are append-only and versioned: each change appends a new version
 //! and edits nothing in place. The store re-checks the version chain and an
-//! already-closed account inside its own transaction (ADR-0023). The emptiness
+//! already-closed account inside its own transaction (ADR-0015). The emptiness
 //! test that `close` adds runs before that transaction.
 //!
 //! Freeze, unfreeze and close are the same version-bump-plus-event shape, and
@@ -22,17 +22,33 @@ use crate::error::LedgerError;
 impl Ledger {
     /// Create a new account and emit an AccountCreated event.
     ///
+    /// [`AccountFlags::CREDIT_NORMAL`] takes no part in the check below. It
+    /// declares which side the account normally stands on and bounds nothing,
+    /// so it conflicts with either balance constraint and with both at once.
+    ///
     /// # Errors
     ///
+    /// An account states one rule about its balance, so a second one is
+    /// refused rather than created.
+    ///
     /// Both balance constraints at once leave an account that can take part in
-    /// no transfer at all, so it is refused rather than created. The floor
-    /// forbids a negative posting as well as a negative balance, and the
-    /// ceiling forbids a positive balance, so such an account can hold no
-    /// posting of either sign.
+    /// no transfer at all. The floor forbids a negative posting as well as a
+    /// negative balance, and the ceiling forbids a positive balance, so such an
+    /// account can hold no posting of either sign.
+    ///
+    /// [`AccountFlags::BALANCE_MUST_NET_TO_ZERO`] beside either of them is
+    /// refused for a different reason. It is not contradictory, it is
+    /// redundant: each constraint permits a range on one side where the
+    /// clearing rule permits one point, so the looser of the two could never
+    /// reject anything and a reader would still take it for a live rule.
     pub async fn create_account(&self, account: Account) -> Result<(), LedgerError> {
         let id = account.id;
         if account.forbids_overdraft() && account.forbids_surplus() {
             return Err(LedgerError::ConflictingBalanceConstraints(id));
+        }
+        if account.must_net_to_zero() && (account.forbids_overdraft() || account.forbids_surplus())
+        {
+            return Err(LedgerError::RedundantBalanceConstraint(id));
         }
         if self.store.create_account(account).await? == 0 {
             return Err(LedgerError::AccountAlreadyExists(id));

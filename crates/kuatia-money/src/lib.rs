@@ -232,6 +232,15 @@ impl Cent {
         self.0.checked_neg().map(Cent).ok_or(OverflowError)
     }
 
+    /// Negate a value, with the minimum of the backing held at the minimum
+    /// instead of wrapping. A posting magnitude is non-negative by
+    /// construction, so a caller that negates one never reaches the minimum;
+    /// this exists so the signed form of a posting needs no `Result` on the
+    /// hash preimage path, which returns bytes.
+    pub fn saturating_neg(self) -> Self {
+        Cent(self.0.saturating_neg())
+    }
+
     /// Sum an iterator of `Cent` values, with a check for overflow.
     pub fn checked_sum(iter: impl IntoIterator<Item = Self>) -> Result<Self, OverflowError> {
         let mut sum = Cent::ZERO;
@@ -376,7 +385,7 @@ impl<'de> Deserialize<'de> for Cent {
 /// A fixed number of decimal places. It converts between a decimal string a
 /// person would write and the [`Cent`] the ledger stores. Never persisted:
 /// scale is a presentation concern and lives neither on the value nor on the
-/// asset (ADR-0009).
+/// asset (ADR-0004).
 pub struct Scale {
     decimals: u8,
 }

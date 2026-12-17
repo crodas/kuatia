@@ -10,7 +10,7 @@ See [accounting-mapping.md](accounting-mapping.md) for the vocabulary mapping.
 That page separates a journal from a journal entry and from a `Book`, and it
 covers the terms that are easy to confuse. See [transfers.md](transfers.md) for
 the resolve algorithm and the builder API. See
-[ADR-0013](adr/0013-journaling-model.md) for the decision record.
+[ADR-0008](adr/0008-journaling-model.md) for the decision record.
 
 ## What "journaling" means here
 
@@ -30,7 +30,7 @@ Kuatia gives the same guarantees over a UTXO-style, posting-based model:
 | Compound journal entry | `Transfer` with multiple `Movement`s |
 | `Σ debits = Σ credits` | Per-asset conservation `sum(consumed) == sum(created)` |
 
-The mechanism differs, because Kuatia uses signed postings instead of a mutable
+The mechanism differs, because Kuatia uses postings instead of a mutable
 balance. The accounting grain is identical: one committed transfer is one
 journal entry.
 
@@ -124,7 +124,7 @@ Kuatia keeps a second append-only sequence, the event log, which is an
 `EventStore` of `LedgerEvent`. It serves lifecycle notifications and
 projections. It is not the journal. It records that something happened, and the
 transfer log records exactly which postings moved. See
-[ADR-0010](adr/0010-event-stream-vs-transfer-log.md).
+[ADR-0005](adr/0005-event-stream-vs-transfer-log.md).
 
 ## Auditability by replay
 
@@ -154,5 +154,5 @@ journal:
   from classical double-entry to Kuatia.
 - [transfers.md](transfers.md): `Movement`, the resolve algorithm, and the
   `TransferBuilder` API.
-- [ADR-0013](adr/0013-journaling-model.md): the decision to model a transfer as
+- [ADR-0008](adr/0008-journaling-model.md): the decision to model a transfer as
   a compound journal entry, and the transfer log as the journal.

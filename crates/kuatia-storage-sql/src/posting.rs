@@ -3,8 +3,8 @@
 //!
 //! A posting is in `live_postings` while it is spendable. Once consumed, the
 //! row is deleted and the posting stays only in the immutable `postings` table.
-//! So the two tables never disagree about what is spent. See ADR-0022 (merged
-//! hot index) and ADR-0016.
+//! So the two tables never disagree about what is spent. See the merged live-posting table (merged
+//! hot index) and the active and reserved index tables.
 
 use std::collections::HashMap;
 
@@ -27,7 +27,7 @@ use kuatia_types::internals::Cent;
 /// The live-balance aggregate, shared by [`PostingStore::live_balance`] and the
 /// in-transaction overdraft floor in `commit`, so both read the balance the
 /// same way. The sum happens in the database and is exact on both backends
-/// (ADR-0024).
+/// (ADR-0016).
 pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
     format!(
         "SELECT {} AS total FROM live_postings \
@@ -38,7 +38,7 @@ pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
 
 /// The same aggregate over a set of `(account, asset)` keys, one group a key.
 /// It folds nothing across accounts, so a grouped read is still account scoped
-/// (ADR-0031), and the sum is the exact one of [`live_balance_sql`].
+/// (ADR-0023), and the sum is the exact one of [`live_balance_sql`].
 pub(crate) fn live_balances_sql(dialect: Dialect, count: usize) -> String {
     let keys = (0..count)
         .map(|i| {

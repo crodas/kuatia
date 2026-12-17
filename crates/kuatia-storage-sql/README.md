@@ -29,7 +29,7 @@ the exception, stored natively so the database can sum and order them:
 `NUMERIC(39,0)` on PostgreSQL, a 16-byte order-preserving `BLOB` on SQLite. A
 SQLite amount reads back as a decimal string through `kuatia_i128_to_text(value)`
 in any process that called `install_drivers()`; a plain `sqlite3` CLI has no such
-function and sees the blob. See ADR-0024.
+function and sees the blob. See ADR-0016.
 
 ## Usage
 

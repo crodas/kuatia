@@ -4,7 +4,7 @@ An inflight hold lets you reserve funds now and settle later. Authorize a trade,
 then confirm it in full or in parts, or void it. This is the authorization and
 capture pattern, applied to a multi-leg trade.
 
-[adr/0014-inflight-holds-via-holding-accounts.md](adr/0014-inflight-holds-via-holding-accounts.md)
+[adr/0009-inflight-holds-via-holding-accounts.md](adr/0009-inflight-holds-via-holding-accounts.md)
 holds the design and its rationale. This page is the usage guide.
 
 A hold is one instance of a general pattern. This ledger has no pending state,
@@ -123,7 +123,7 @@ receipt of the authorize commit comes from the `receipt()` method.
 
 A hold is a **subaccount** of its destination, written `(destination, sub)`. A
 hash of the submitted trade derives `sub`. See
-[adr/0012-subaccounts.md](adr/0012-subaccounts.md). All the holds of one
+[adr/0007-subaccounts.md](adr/0007-subaccounts.md). All the holds of one
 inflight share that `sub`.
 
 A different trade derives a different `sub`, so one destination can host **many
@@ -162,7 +162,7 @@ is the same call with no deadline.
   sweep therefore reads no transfer body.
 - **Nothing expires on its own.** `expire_due(now)` is a method that a caller
   schedules. The balance projection refuses to own a timer for the same reason
-  ([adr/0019-cached-balance-projection.md](adr/0019-cached-balance-projection.md)).
+  ([adr/0013-cached-balance-projection.md](adr/0013-cached-balance-projection.md)).
   The caller passes the clock in, which also makes the behaviour testable with
   no wait.
 - **Expiry is a void.** It runs the same `void` path, so there is one settlement

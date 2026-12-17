@@ -46,7 +46,7 @@ lands on, so a caller never writes one, and `build` refuses an amount that is
 zero or negative.
 
 An amount serializes with its asset's definition beside the value. So a stored
-movement reads back whole, and nothing has to consult the registry (ADR-0029).
+movement reads back whole, and nothing has to consult the registry (ADR-0021).
 The content address is the exception. It hashes the asset's id and the value
 alone. So a code or a symbol that someone writes differently cannot re-identify
 a transfer.
@@ -59,7 +59,7 @@ owes value and forbids overdraft.
 
 There is one verb. A payment, a deposit and a withdrawal are the same call, and
 what tells them apart is the balance constraint of the account on the debit side
-(ADR-0033).
+(ADR-0025).
 
 It takes one `amount`, which is anything that converts into an
 [`Amount`](glossary.md#amount):
@@ -143,7 +143,7 @@ The external account proves nothing, so resolve creates a -100 posting on it
 and a +100 posting on Alice, and it consumes nothing.
 
 Conservation: created sum = -100 + 100 = 0. Consumed sum = 0. Both sides
-balance (ADR-0034).
+balance (ADR-0026).
 
 This reads no postings at all. The boundary account holds the largest live set
 in the ledger, and nothing in the deposit path touches it.
@@ -174,7 +174,7 @@ For each movement:
 ### Pass 2: Pay each debit
 
 Selection exists to prove that an account holds what it owes, so only an account
-with a floor runs it (ADR-0034).
+with a floor runs it (ADR-0026).
 
 For each `(account, asset)` pair where the net debit is above 0:
 
@@ -262,7 +262,7 @@ Two dates, and they answer different questions:
 | `value_date` | the caller, optional | the day this entry takes effect | `from_value_date` / `to_value_date` |
 
 A caller cannot set `created_at`, and that is deliberate. It is the clock that
-the balance cache folds its tail against (ADR-0019). A backdated one would hide
+the balance cache folds its tail against (ADR-0013). A backdated one would hide
 a transfer behind a cache point that exists, and the cached balance would then
 be silently wrong.
 
@@ -294,7 +294,7 @@ reversal.
 An entry with no value date takes effect on the day of its commit. It falls
 outside an explicit value-date window rather than inside every one.
 
-See [ADR-0027](adr/0027-value-date-separate-from-commit-time.md).
+See [ADR-0019](adr/0019-value-date-separate-from-commit-time.md).
 
 ## Transfer Builder
 
@@ -333,7 +333,7 @@ stores the transfer and appends the event.
 
 The transaction re-checks double-spend, freeze and close, and the balance floor
 and ceiling inside itself. So those guards are strict rather than best-effort
-(ADR-0023).
+(ADR-0015).
 
 `ledger.commit_envelope(envelope)` takes the same path for an envelope that you
 already hold. A hand-built multi-asset envelope, an FX envelope and a reversal
@@ -397,7 +397,7 @@ stays for a longer sequence, and for the case where the progress of the earlier
 legs must survive a later failure. It commits one transfer at a time and
 reverses in LIFO order, which is compensation and not atomicity.
 
-See [ADR-0037](adr/0037-an-atomic-batch-of-transfers.md).
+See [ADR-0029](adr/0029-an-atomic-batch-of-transfers.md).
 
 ### Compaction
 
@@ -453,8 +453,8 @@ stateful guards inside itself. The guards are:
 
 The checks and the writes share the transaction, so a balance bound is
 **strict** and not best-effort. Two transfers cannot both pass and together push
-an account past it (ADR-0023, which supersedes the best-effort floor of
-ADR-0003). A
+an account past it (ADR-0015, which supersedes the best-effort floor of
+the dumb-storage saga recovery). A
 crash leaves no half-applied state, so there is no write-ahead record and no
 recovery. See `crates/kuatia/tests/concurrency.rs` for the asserted guarantees,
 and [architecture.md](architecture.md).

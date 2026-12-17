@@ -46,14 +46,15 @@ fn account(id: i64) -> Account {
 /// commit that consumed and re-created the same posting id would leave it
 /// spendable again, and a second task could then win as well.
 fn funded() -> Posting {
-    Posting::new(
+    Posting::from_signed(
         PostingId {
             transfer: TransferId([0xAA; 32]),
             index: 0,
         },
         AccountId::new(1),
-        money(1, 100),
+        &money(1, 100),
     )
+    .expect("a test value fits the backing")
 }
 
 /// Many tasks commit transfers at once, and all of them consume the same
@@ -75,14 +76,17 @@ async fn concurrent_commits_spend_a_posting_once() {
         let store = Arc::clone(&store);
         handles.push(tokio::spawn(async move {
             let tid = TransferId([t; 32]);
-            let create = vec![Posting::new(
-                PostingId {
-                    transfer: tid,
-                    index: 0,
-                },
-                AccountId::new(2),
-                money(1, 100),
-            )];
+            let create = vec![
+                Posting::from_signed(
+                    PostingId {
+                        transfer: tid,
+                        index: 0,
+                    },
+                    AccountId::new(2),
+                    &money(1, 100),
+                )
+                .expect("a test value fits the backing"),
+            ];
             let involved = [AccountId::new(1), AccountId::new(2)];
             store
                 .commit_envelope(CommitRequest {
@@ -141,14 +145,17 @@ async fn concurrent_commit_and_transition_do_not_deadlock() {
         let store = Arc::clone(&store);
         tokio::spawn(async move {
             let tid = TransferId([21; 32]);
-            let create = vec![Posting::new(
-                PostingId {
-                    transfer: tid,
-                    index: 0,
-                },
-                AccountId::new(2),
-                money(1, 100),
-            )];
+            let create = vec![
+                Posting::from_signed(
+                    PostingId {
+                        transfer: tid,
+                        index: 0,
+                    },
+                    AccountId::new(2),
+                    &money(1, 100),
+                )
+                .expect("a test value fits the backing"),
+            ];
             let involved = [AccountId::new(1), AccountId::new(2)];
             store
                 .commit_envelope(CommitRequest {
@@ -284,35 +291,40 @@ async fn concurrent_batches_spend_a_posting_once() {
                     first,
                     vec![],
                     vec![
-                        Posting::new(
+                        Posting::from_signed(
                             PostingId {
                                 transfer: first,
                                 index: 0,
                             },
                             AccountId::new(2),
-                            money(1, 50),
-                        ),
-                        Posting::new(
+                            &money(1, 50),
+                        )
+                        .expect("a test value fits the backing"),
+                        Posting::from_signed(
                             PostingId {
                                 transfer: first,
                                 index: 1,
                             },
                             AccountId::new(99),
-                            money(1, -50),
-                        ),
+                            &money(1, -50),
+                        )
+                        .expect("a test value fits the backing"),
                     ],
                 ),
                 Leg::new(
                     second,
                     vec![p.id],
-                    vec![Posting::new(
-                        PostingId {
-                            transfer: second,
-                            index: 0,
-                        },
-                        AccountId::new(3),
-                        money(1, 100),
-                    )],
+                    vec![
+                        Posting::from_signed(
+                            PostingId {
+                                transfer: second,
+                                index: 0,
+                            },
+                            AccountId::new(3),
+                            &money(1, 100),
+                        )
+                        .expect("a test value fits the backing"),
+                    ],
                 ),
             ];
 
@@ -380,22 +392,24 @@ async fn concurrent_batches_sharing_an_account_do_not_deadlock() {
                         tid,
                         vec![],
                         vec![
-                            Posting::new(
+                            Posting::from_signed(
                                 PostingId {
                                     transfer: tid,
                                     index: 0,
                                 },
                                 AccountId::new(2),
-                                money(1, 10),
-                            ),
-                            Posting::new(
+                                &money(1, 10),
+                            )
+                            .expect("a test value fits the backing"),
+                            Posting::from_signed(
                                 PostingId {
                                     transfer: tid,
                                     index: 1,
                                 },
                                 AccountId::new(99),
-                                money(1, -10),
-                            ),
+                                &money(1, -10),
+                            )
+                            .expect("a test value fits the backing"),
                         ],
                     )
                 })

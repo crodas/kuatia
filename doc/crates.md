@@ -23,17 +23,17 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `TransferId([u8; 32])` | Content-addressed double-SHA-256 of transfer bytes |
 | `PostingId { transfer, index }` | Identifies a posting by its creating transfer + position |
 | `AccountSnapshotId { account, snapshot_id }` | Account state hash for version pinning |
-| `internals` | The seam the other crates reach the money representation through: `cent`, `amount`, `scale`, and the `kuatia-money` re-exports. Not public API (ADR-0029) |
+| `internals` | The seam the other crates reach the money representation through: `cent`, `amount`, `scale`, and the `kuatia-money` re-exports. Not public API (ADR-0021) |
 | `OverflowError` | Returned when a monetary operation would overflow or underflow |
 | `PostingState` | Derived posting state (from live-index membership, not stored): `Live`, `Spent`, `Missing` |
 | `PostingFilter` | Read filter over derived posting state: `Live`, `All` |
 | `Scale` | Decimal places, for parsing and formatting a decimal string. Not stored and not public; an amount formats itself |
-| `Asset` | Registry row: `{ id, code, symbol, decimals }`. Written once, never updated (ADR-0028) |
+| `Asset` | Registry row: `{ id, code, symbol, decimals }`. Written once, never updated (ADR-0020) |
 | `Amount` | A value with the `Arc<Asset>` it is denominated in, and the only money type on the public surface. Built by conversion, value first: `(500, usd)` is minor units, `("5.00", usd)` the written form, and each also takes `&usd`. Gives up `Display` at the asset's scale, checked arithmetic that refuses two assets, and `minor_units() -> i128` |
 | `Denominate` | `usd.amount("100.00")?` on an `Asset` or an `Arc<Asset>`: the same conversions from the asset's side. A trait, so it must be in scope; the prelude brings it. See [transfers.md](transfers.md#operations) |
 | `AmountError` | `AssetMismatch`, `Overflow`, or `Parse`: why an amount could not be built or combined |
 | `TransferError` | `Amount` or `AccountCode`: which argument of a builder verb could not be converted |
-| `Posting` | Immutable signed amount of one asset owned by one account. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
+| `Posting` | Immutable quantity of one asset on one `Side`, owned by one account. The `amount` is a magnitude and `signed()` applies the side. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
 | `NewPosting` | Posting to be created (no id yet, assigned during validation) |
 | `Transfer` | Atomic unit: consumes postings + creates postings + metadata |
 | `EnvelopeBuilder` | Fluent builder for `Envelope` construction (the resolved form; `TransferBuilder` builds the intent) |
@@ -158,7 +158,7 @@ A crash leaves no half-applied state, so there is no recovery step.
 | `commit(transfer)` | Resolve intent, validate, then one atomic store commit |
 | `commit_envelope(envelope)` | The one commit path: validate → atomic `store.commit_envelope`; for pre-built/FX envelopes |
 | `reverse(transfer_id)` | Builds a compensating envelope and runs `commit_envelope` |
-| `compact(account, asset)` | Folds the live postings of one `(account, asset)` into one posting of their net sum, through the same commit path. `None` when there are fewer than two to fold. Moves no money (ADR-0032) |
+| `compact(account, asset)` | Folds the live postings of one `(account, asset)` into one posting of their net sum, through the same commit path. `None` when there are fewer than two to fold. Moves no money (ADR-0024) |
 
 #### Intent Layer
 
@@ -174,7 +174,7 @@ A crash leaves no half-applied state, so there is no recovery step.
 | `.build()` | `Result<Transfer, TransferError>`: the first argument that failed to convert, or the transfer |
 
 `ledger.transfer(debit, credit, amount, reference)` commits a single-movement
-transfer with no builder. The reference is mandatory there (ADR-0033).
+transfer with no builder. The reference is mandatory there (ADR-0025).
 
 #### Account Lifecycle
 
@@ -189,13 +189,13 @@ transfer with no builder. The reference is mandatory there (ADR-0033).
 
 | Method | Description |
 |--------|-------------|
-| `asset(code, symbol, decimals)` | The asset with this code, registered on first sight. Returns the handle; a code registered at another precision is refused (ADR-0030) |
+| `asset(code, symbol, decimals)` | The asset with this code, registered on first sight. Returns the handle; a code registered at another precision is refused (ADR-0022) |
 | `asset_by_id(id)` | The registered asset with this id, cached for the life of the process |
 | `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark. Returns an `Amount`, hydrated from the registry. `asset` is anything that names one: the handle, the row, or the id |
 | `balance_as_of(account, asset, as_of)` | The balance at a past commit instant (unix ms), bounded above by `as_of`; commit time, never the value date |
 | `balance_exact(account, asset)` | The authoritative sum of the live (unspent) postings, uncached. What the commit path reads |
 | `holdings(account)` | One entry per asset the account holds, through the cached read |
-| `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0012) |
+| `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0007) |
 | `list_accounts()` | All current account snapshots |
 | `get_account(id)` | Latest account snapshot |
 | `query_transfers(query)` | Paginated, filtered transfer history (by date range, book) |
@@ -232,17 +232,17 @@ graph TB
   `query_postings(query)`, `live_balance(account, asset) -> Amount`,
   `live_balances(keys) -> Vec<Amount>`,
   `live_posting_count(account, asset) -> u64`. The balance is the money read a
-  backend can compute itself, because it can do so exactly (ADR-0024). Its set
+  backend can compute itself, because it can do so exactly (ADR-0016). Its set
   form groups by `(account, asset)`, so it folds nothing across accounts;
   the count counts rows, which is what compaction asks before it reads a live
   set. These are all reads, because only `CommitStore` writes a posting
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
   `query_transfers`
 - **`CommitStore`**: `begin() -> LedgerTx`: the atomic write boundary
-  (ADR-0023). `commit_envelope(request) -> CommitOutcome` and
+  (ADR-0015). `commit_envelope(request) -> CommitOutcome` and
   `commit_transition(next, event) -> TransitionOutcome` are provided over it,
   so a backend implements `begin` and the steps of `LedgerTx` and inherits the
-  sequence (ADR-0036). A backend that can apply a whole transfer its own way
+  sequence (ADR-0028). A backend that can apply a whole transfer its own way
   may override either one
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`
@@ -285,17 +285,17 @@ stateDiagram-v2
 The delete of the consumed live row inside the commit transaction is the atomic
 single-winner claim. So two commits cannot both spend a posting. The commit
 whose delete affects no row is refused with `CommitRejection::DoubleSpend`. See
-[ADR-0025](adr/0025-one-live-set-no-reservations.md).
+[ADR-0017](adr/0017-one-live-set-no-reservations.md).
 
 Balance computation lives in the Ledger and not in the Store. `balance_exact`
 asks the store for one exact aggregate, which is `PostingStore::live_balance`
-(ADR-0024). `balance` folds a tail on top of a cache point.
+(ADR-0016). `balance` folds a tail on top of a cache point.
 
 Cache maintenance sits apart, on `ledger.projection()`, and `ProjectionConfig`
 tunes it. Neither one affects what a balance says. They affect only the speed of
-the read (ADR-0019). `ProjectionConfig` also carries the compaction threshold
+the read (ADR-0013). `ProjectionConfig` also carries the compaction threshold
 and limit, because the background task a read spawns for the cache point is
-what folds a fragmented live set (ADR-0032).
+what folds a fragmented live set (ADR-0024).
 
 ### Error Hierarchy
 

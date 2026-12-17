@@ -1,10 +1,12 @@
 #![allow(missing_docs)]
 #![cfg(feature = "sqlite")]
 
+use std::sync::Arc;
+
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{
-    AccountStore, CommitOutcome, CommitRequest, CommitStore, PostingStore, TransferQuery,
-    TransferRecord, TransferStore,
+    AccountStore, AssetStore, BalanceCachePoint, BalanceProjectionStore, CommitOutcome,
+    CommitRequest, CommitStore, PostingStore, TransferQuery, TransferRecord, TransferStore,
 };
 use kuatia_storage::store_tests::{seed_live, spend_live};
 use kuatia_storage_sql::SqlStore;
@@ -39,114 +41,151 @@ async fn new_store() -> SqlStore {
     store
 }
 
-kuatia_storage::store_tests!(new_store);
-
-/// The point of the schema: no identifier or payload column holds opaque
-/// binary. A content-addressed id is stored as lower-case hex text, and a
-/// structured payload as readable JSON text. So an audit can read a row in a
-/// plain SQL client.
+/// A database written before the side tag upgrades and reads back correctly.
 ///
-/// Amounts are the one exception. They are stored natively, so the database can
-/// sum and order them (ADR-0024). `kuatia_i128_to_text` is how a client that
-/// registered the money functions reads one back.
+/// This is the claim the migration rests on: an amount column always held the
+/// signed value, so no row needs converting. A posting stored as -250 comes
+/// back as a debit leg of 250 and one stored as 400 as a credit leg of 400,
+/// and the balance over them is unchanged.
 #[tokio::test]
-async fn columns_store_hex_ids_and_json_text() {
+async fn a_pre_tag_database_reads_its_negative_rows_as_debit_legs() {
     let pool = new_pool().await;
     let store = SqlStore::new(pool.clone());
     store.migrate().await.unwrap();
-
-    let account = Account {
-        id: AccountId::new(1),
-        version: 1,
-        flags: AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
-        book: BookId(0),
-        metadata: std::collections::BTreeMap::new(),
-    };
-    store.create_account(account).await.unwrap();
-
-    let tid = TransferId([0xab; 32]);
-    let posting = Posting::new(
-        PostingId {
-            transfer: tid,
-            index: 0,
-        },
-        AccountId::new(1),
-        money(AssetId::new(1), 100),
-    );
-    seed_live(&store, 0xab, &[posting]).await;
-
-    // The 32-byte transfer id is stored as its 64-char lower-case hex form.
-    let row = sqlx::query("SELECT transfer_id FROM postings")
-        .fetch_one(&pool)
+    store
+        .create_asset(Asset::new(AssetId::new(1), "USD", "$", 2))
         .await
         .unwrap();
-    let transfer_id: String = row.try_get("transfer_id").unwrap();
-    assert_eq!(transfer_id, "ab".repeat(32));
 
-    // The account payload is readable JSON text, not a blob.
-    let row = sqlx::query("SELECT metadata FROM accounts")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let metadata: String = row.try_get("metadata").unwrap();
-    assert!(
-        serde_json::from_str::<serde_json::Value>(&metadata).is_ok(),
-        "metadata should be JSON text, got: {metadata}"
-    );
-
-    // The amount is a 16-byte blob, and still legible through the helper.
-    let row =
-        sqlx::query("SELECT typeof(value) AS t, kuatia_i128_to_text(value) AS v FROM postings")
-            .fetch_one(&pool)
+    // Rows exactly as a pre-tag ledger wrote them: a signed value, no side.
+    for (idx, value) in [(0i16, 400i128), (1, -250)] {
+        for table in ["postings", "live_postings"] {
+            sqlx::query(&format!(
+                "INSERT INTO {table} (transfer_id, idx, owner, subaccount, asset, value) \
+                 VALUES ('{}', ?, 7, 0, 1, ?)",
+                "aa".repeat(32)
+            ))
+            .bind(idx)
+            .bind(encode_storage_i128(value).to_vec())
+            .execute(&pool)
             .await
             .unwrap();
-    assert_eq!(row.try_get::<String, _>("t").unwrap(), "blob");
-    assert_eq!(row.try_get::<String, _>("v").unwrap(), "100");
+        }
+    }
+
+    let mut live = store
+        .get_postings_by_account(7, Some(0), Some(&AssetId::new(1)), PostingFilter::Live)
+        .await
+        .unwrap();
+    live.sort_by_key(|p| p.id.index);
+
+    assert_eq!(live[0].side, Side::Credit);
+    assert_eq!(live[0].amount.minor_units(), 400);
+    assert_eq!(live[1].side, Side::Debit);
+    assert_eq!(live[1].amount.minor_units(), 250);
+    // The side is applied again on the way out, so the stored value is intact.
+    assert_eq!(live[1].signed().minor_units(), -250);
+
+    // And the balance over them did not move.
+    assert_eq!(
+        store
+            .live_balance(&AccountId::new(7), &AssetId::new(1))
+            .await
+            .unwrap()
+            .minor_units(),
+        150
+    );
 }
 
-/// The 002 migration adds the subaccount column. A subaccount account and
-/// posting round-trip through the schema, and stay distinct from the main
-/// account.
+/// Migration 017 adds the turnover pair and empties the cache points.
+///
+/// A posting needs no conversion of its own: an amount column already holds the
+/// signed value, so a row stored negative comes back as a debit leg with its
+/// magnitude. Only the projection changes shape, and its rows go because the
+/// pair is `NOT NULL` and a zero would assert a turnover of zero at a watermark
+/// where the real figure is unknown.
 #[tokio::test]
-async fn subaccount_columns_round_trip() {
-    let store = new_store().await;
+async fn migration_017_adds_the_turnover_and_drops_the_cache_points() {
+    let pool = new_pool().await;
 
-    let sub = AccountId::with_sub(1, 7);
+    // The schema as it stood at 016: a projection with no turnover pair, and a
+    // posting stored negative.
+    for sql in [
+        "CREATE TABLE balance_projection (id BIGINT NOT NULL, account BIGINT NOT NULL, \
+         subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, balance BLOB NOT NULL, \
+         watermark BIGINT NOT NULL, PRIMARY KEY (id))",
+        "CREATE TABLE _migrations (name TEXT PRIMARY KEY)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+        "013_value_date",
+        "016_transfer_accounts_time",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO balance_projection (id, account, subaccount, asset, balance, watermark) \
+         VALUES (1, 7, 0, 1, ?, 500)",
+    )
+    .bind(encode_storage_i128(-250).to_vec())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    // The cache point is gone, so no row claims a turnover it never had.
+    let left: i64 = sqlx::query("SELECT COUNT(*) AS n FROM balance_projection")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(left, 0, "017 empties the projection");
+
+    // And a fresh point round-trips all three amounts.
     store
-        .create_account(Account::debit_must_not_exceed_credit(sub))
+        .create_asset(Asset::new(AssetId::new(1), "USD", "$", 2))
         .await
         .unwrap();
-    // The main account (1, 0) is a separate record.
+    let usd = Arc::new(Asset::new(AssetId::new(1), "USD", "$", 2));
     store
-        .create_account(Account::debit_must_not_exceed_credit(AccountId::new(1)))
+        .append_balance_projection(
+            &AccountId::new(7),
+            BalanceCachePoint {
+                balance: Amount::from((-250, Arc::clone(&usd))),
+                debit_total: Amount::from((900, Arc::clone(&usd))),
+                credit_total: Amount::from((650, Arc::clone(&usd))),
+                watermark: 700,
+            },
+        )
         .await
         .unwrap();
-
-    let got = store.get_account(&sub).await.unwrap();
-    assert_eq!(got.id, sub);
-
-    let posting = Posting::new(
-        PostingId {
-            transfer: TransferId([0xcd; 32]),
-            index: 0,
-        },
-        sub,
-        money(AssetId::new(1), 500),
-    );
-    seed_live(&store, 0xcd, &[posting]).await;
-
-    // Filtering by the subaccount returns it; the main account holds nothing.
-    let by_sub = store
-        .get_postings_by_account(1, Some(7), None, PostingFilter::All)
+    let got = store
+        .get_closest_balance_projection(&AccountId::new(7), &AssetId::new(1), i64::MAX)
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(by_sub.len(), 1);
-    assert_eq!(by_sub[0].owner, sub);
-    let by_main = store
-        .get_postings_by_account(1, Some(0), None, PostingFilter::All)
-        .await
-        .unwrap();
-    assert!(by_main.is_empty());
+    assert_eq!(got.point.balance.minor_units(), -250);
+    assert_eq!(got.point.debit_total.minor_units(), 900);
+    assert_eq!(got.point.credit_total.minor_units(), 650);
 }
 
 /// A database created under 001, with no subaccount column, upgrades in place.
@@ -286,6 +325,7 @@ async fn migration_004_backfills_index_tables() {
         "012_drop_reservation",
         "013_value_date",
         "016_transfer_accounts_time",
+        "017_turnover",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -382,6 +422,7 @@ async fn migration_005_backfills_account_head() {
         "012_drop_reservation",
         "013_value_date",
         "016_transfer_accounts_time",
+        "017_turnover",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -458,6 +499,7 @@ async fn migration_008_merges_live_postings() {
         "012_drop_reservation",
         "013_value_date",
         "016_transfer_accounts_time",
+        "017_turnover",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -504,6 +546,415 @@ async fn migration_008_merges_live_postings() {
     );
 }
 
+/// The 013 migration adds the value-date column, and a row that is already
+/// there gets NULL. An entry booked before the column existed was valued on the
+/// day it was booked.
+#[tokio::test]
+async fn migration_013_adds_value_date_as_null_for_existing_rows() {
+    let pool = new_pool().await;
+
+    // Post-012 shape: transfers without a value date.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ('aa', '{}', '{}', 5, 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+        "016_transfer_accounts_time",
+        "017_turnover",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    SqlStore::new(pool.clone()).migrate().await.unwrap();
+
+    let row = sqlx::query("SELECT value_date FROM transfers WHERE id = 'aa'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        row.try_get::<Option<i64>, _>("value_date")
+            .unwrap()
+            .is_none(),
+        "an entry booked before the column existed carries no value date"
+    );
+}
+
+/// The 016 migration gives every existing participation row the commit time of
+/// its transfer. Without the backfill those rows would sit at zero, and a tail
+/// read bounded by a watermark would miss them.
+#[tokio::test]
+async fn migration_016_backfills_the_participation_time() {
+    let pool = new_pool().await;
+
+    // Post-015 shape: participation rows with no time of their own.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0, value_date BIGINT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE transfer_accounts (transfer_id TEXT NOT NULL, account_id BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (transfer_id, account_id, subaccount))")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (id, created_at) in [("aa", 70), ("bb", 90)] {
+        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ($1, '{}', '{}', $2, 0)")
+            .bind(id)
+            .bind(created_at as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_accounts (transfer_id, account_id, subaccount) VALUES ($1, 1, 0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+        "013_value_date",
+        "014_assets",
+        "015_asset_code_unique",
+        "017_turnover",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    SqlStore::new(pool.clone()).migrate().await.unwrap();
+
+    let rows =
+        sqlx::query("SELECT transfer_id, created_at FROM transfer_accounts ORDER BY transfer_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let times: Vec<i64> = rows
+        .iter()
+        .map(|r| r.try_get("created_at").unwrap())
+        .collect();
+    assert_eq!(times, vec![70, 90]);
+}
+
+/// The 012 migration drops the reservation column and leaves every live row
+/// live. That covers a row that still carried a token. It was never consumed,
+/// so it must stay spendable and it must still count toward the balance.
+#[tokio::test]
+async fn migration_012_drops_reservation_and_keeps_rows_live() {
+    let pool = new_pool().await;
+
+    // Post-011 shape: native blob amounts, reservation column still present.
+    for ddl in [
+        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, reservation BIGINT, PRIMARY KEY (transfer_id, idx))",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.unwrap();
+    }
+    for (tid, value, reservation) in [("aa", 100i128, None), ("bb", 250i128, Some(77i64))] {
+        sqlx::query("INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, 0, 1, 0, 1, $2, $3)")
+            .bind(tid)
+            .bind(encoded(value))
+            .bind(reservation)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Record every migration except 012 as applied so migrate() runs only 012.
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "013_value_date",
+        "016_transfer_accounts_time",
+        "017_turnover",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    assert!(
+        sqlx::query("SELECT reservation FROM live_postings")
+            .fetch_all(&pool)
+            .await
+            .is_err(),
+        "the reservation column is gone"
+    );
+
+    // Both rows are still live, and the previously reserved one still sums in.
+    let row = sqlx::query("SELECT COUNT(*) AS n, kuatia_i128_sum(value) AS s FROM live_postings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<i64, _>("n").unwrap(), 2);
+    assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 350);
+}
+
+/// The 011 migration rewrites the text amounts already stored into the native
+/// blob encoding. It keeps their values, a negative one too, and the rest of
+/// the row.
+#[tokio::test]
+async fn migration_011_converts_text_amounts() {
+    let pool = new_pool().await;
+
+    // Post-010 shape: money columns are still TEXT.
+    for ddl in [
+        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value TEXT NOT NULL, reservation BIGINT, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE balance_projection (id BIGINT NOT NULL, account BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, balance TEXT NOT NULL, watermark BIGINT NOT NULL, PRIMARY KEY (id))",
+        "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ('aa', 0, 1, 0, 1, '100')",
+        "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ('bb', 0, 1, 0, 1, '-250')",
+        "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ('aa', 0, 1, 0, 1, '100', 77)",
+        "INSERT INTO balance_projection (id, account, subaccount, asset, balance, watermark) VALUES (1, 1, 0, 1, '-150', 5)",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.unwrap();
+    }
+
+    // Record every migration except 011 as applied so migrate() runs only 011.
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "012_drop_reservation",
+        "013_value_date",
+        "016_transfer_accounts_time",
+        "017_turnover",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let rows = sqlx::query(
+        "SELECT transfer_id, typeof(value) AS t, kuatia_i128_to_text(value) AS v FROM postings ORDER BY transfer_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let got: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.try_get("transfer_id").unwrap(),
+                r.try_get("t").unwrap(),
+                r.try_get("v").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("aa".to_string(), "blob".to_string(), "100".to_string()),
+            ("bb".to_string(), "blob".to_string(), "-250".to_string()),
+        ]
+    );
+
+    // The rest of the row survives, and the summing path reads the new column.
+    let row = sqlx::query("SELECT reservation, kuatia_i128_sum(value) AS s FROM live_postings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row.try_get::<i64, _>("reservation").unwrap(), 77);
+    assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 100);
+
+    let row =
+        sqlx::query("SELECT kuatia_i128_to_text(balance) AS b, watermark FROM balance_projection")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row.try_get::<String, _>("b").unwrap(), "-150");
+    assert_eq!(row.try_get::<i64, _>("watermark").unwrap(), 5);
+}
+
+kuatia_storage::store_tests!(new_store);
+
+/// The point of the schema: no identifier or payload column holds opaque
+/// binary. A content-addressed id is stored as lower-case hex text, and a
+/// structured payload as readable JSON text. So an audit can read a row in a
+/// plain SQL client.
+///
+/// Amounts are the one exception. They are stored natively, so the database can
+/// sum and order them (ADR-0016). `kuatia_i128_to_text` is how a client that
+/// registered the money functions reads one back.
+#[tokio::test]
+async fn columns_store_hex_ids_and_json_text() {
+    let pool = new_pool().await;
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let account = Account {
+        id: AccountId::new(1),
+        version: 1,
+        flags: AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
+        book: BookId(0),
+        metadata: std::collections::BTreeMap::new(),
+    };
+    store.create_account(account).await.unwrap();
+
+    let tid = TransferId([0xab; 32]);
+    let posting = Posting::from_signed(
+        PostingId {
+            transfer: tid,
+            index: 0,
+        },
+        AccountId::new(1),
+        &money(AssetId::new(1), 100),
+    )
+    .expect("a test value fits the backing");
+    seed_live(&store, 0xab, &[posting]).await;
+
+    // The 32-byte transfer id is stored as its 64-char lower-case hex form.
+    let row = sqlx::query("SELECT transfer_id FROM postings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let transfer_id: String = row.try_get("transfer_id").unwrap();
+    assert_eq!(transfer_id, "ab".repeat(32));
+
+    // The account payload is readable JSON text, not a blob.
+    let row = sqlx::query("SELECT metadata FROM accounts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let metadata: String = row.try_get("metadata").unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&metadata).is_ok(),
+        "metadata should be JSON text, got: {metadata}"
+    );
+
+    // The amount is a 16-byte blob, and still legible through the helper.
+    let row =
+        sqlx::query("SELECT typeof(value) AS t, kuatia_i128_to_text(value) AS v FROM postings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row.try_get::<String, _>("t").unwrap(), "blob");
+    assert_eq!(row.try_get::<String, _>("v").unwrap(), "100");
+}
+
+/// The 002 migration adds the subaccount column. A subaccount account and
+/// posting round-trip through the schema, and stay distinct from the main
+/// account.
+#[tokio::test]
+async fn subaccount_columns_round_trip() {
+    let store = new_store().await;
+
+    let sub = AccountId::with_sub(1, 7);
+    store
+        .create_account(Account::debit_must_not_exceed_credit(sub))
+        .await
+        .unwrap();
+    // The main account (1, 0) is a separate record.
+    store
+        .create_account(Account::debit_must_not_exceed_credit(AccountId::new(1)))
+        .await
+        .unwrap();
+
+    let got = store.get_account(&sub).await.unwrap();
+    assert_eq!(got.id, sub);
+
+    let posting = Posting::from_signed(
+        PostingId {
+            transfer: TransferId([0xcd; 32]),
+            index: 0,
+        },
+        sub,
+        &money(AssetId::new(1), 500),
+    )
+    .expect("a test value fits the backing");
+    seed_live(&store, 0xcd, &[posting]).await;
+
+    // Filtering by the subaccount returns it; the main account holds nothing.
+    let by_sub = store
+        .get_postings_by_account(1, Some(7), None, PostingFilter::All)
+        .await
+        .unwrap();
+    assert_eq!(by_sub.len(), 1);
+    assert_eq!(by_sub[0].owner, sub);
+    let by_main = store
+        .get_postings_by_account(1, Some(0), None, PostingFilter::All)
+        .await
+        .unwrap();
+    assert!(by_main.is_empty());
+}
+
 /// migrate() is idempotent, so a second run on the same database is a no-op.
 #[tokio::test]
 async fn migrate_is_idempotent() {
@@ -532,14 +983,15 @@ async fn id_batches_chunk_across_reads_and_commit() {
     let tid = TransferId([0xcd; 32]);
     let postings: Vec<Posting> = (0..N)
         .map(|i| {
-            Posting::new(
+            Posting::from_signed(
                 PostingId {
                     transfer: tid,
                     index: i,
                 },
                 AccountId::new(1),
-                money(AssetId::new(1), 1),
+                &money(AssetId::new(1), 1),
             )
+            .expect("a test value fits the backing")
         })
         .collect();
     let ids: Vec<PostingId> = postings.iter().map(|p| p.id).collect();
@@ -664,7 +1116,7 @@ async fn i128_sum_rejects_non_amount() {
 
 /// The storage encoding is order-preserving, so the byte-wise BLOB comparison
 /// of SQLite orders amounts numerically. The text columns could not do that
-/// (ADR-0011), and it is the reason the encoding flips the sign bit.
+/// (ADR-0006), and it is the reason the encoding flips the sign bit.
 #[tokio::test]
 async fn blob_order_matches_numeric_order() {
     let pool = new_pool().await;
@@ -704,14 +1156,15 @@ async fn value_beyond_i64_round_trips() {
 
     let store = new_store().await;
     let value = Cent::from_str("170141183460469231731687303715884105727").unwrap();
-    let posting = Posting::new(
+    let posting = Posting::from_signed(
         PostingId {
             transfer: TransferId([0x5c; 32]),
             index: 0,
         },
         AccountId::new(1),
-        money(AssetId::new(1), value),
-    );
+        &money(AssetId::new(1), value),
+    )
+    .expect("a test value fits the backing");
     seed_live(&store, 0x5c, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
@@ -724,137 +1177,6 @@ async fn value_beyond_i64_round_trips() {
             .minor_units(),
         value.minor_units()
     );
-}
-
-/// The 013 migration adds the value-date column, and a row that is already
-/// there gets NULL. An entry booked before the column existed was valued on the
-/// day it was booked.
-#[tokio::test]
-async fn migration_013_adds_value_date_as_null_for_existing_rows() {
-    let pool = new_pool().await;
-
-    // Post-012 shape: transfers without a value date.
-    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ('aa', '{}', '{}', 5, 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    for m in [
-        "001_init",
-        "002_subaccounts",
-        "003_drop_user_data",
-        "004_index_tables",
-        "005_account_head",
-        "006_drop_policy",
-        "007_balance_projection",
-        "008_live_postings",
-        "009_saga_kind",
-        "010_drop_sagas",
-        "011_native_amounts",
-        "012_drop_reservation",
-        "016_transfer_accounts_time",
-    ] {
-        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
-            .bind(m)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    SqlStore::new(pool.clone()).migrate().await.unwrap();
-
-    let row = sqlx::query("SELECT value_date FROM transfers WHERE id = 'aa'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(
-        row.try_get::<Option<i64>, _>("value_date")
-            .unwrap()
-            .is_none(),
-        "an entry booked before the column existed carries no value date"
-    );
-}
-
-/// The 016 migration gives every existing participation row the commit time of
-/// its transfer. Without the backfill those rows would sit at zero, and a tail
-/// read bounded by a watermark would miss them.
-#[tokio::test]
-async fn migration_016_backfills_the_participation_time() {
-    let pool = new_pool().await;
-
-    // Post-015 shape: participation rows with no time of their own.
-    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0, value_date BIGINT)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("CREATE TABLE transfer_accounts (transfer_id TEXT NOT NULL, account_id BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (transfer_id, account_id, subaccount))")
-        .execute(&pool)
-        .await
-        .unwrap();
-    for (id, created_at) in [("aa", 70), ("bb", 90)] {
-        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ($1, '{}', '{}', $2, 0)")
-            .bind(id)
-            .bind(created_at as i64)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO transfer_accounts (transfer_id, account_id, subaccount) VALUES ($1, 1, 0)",
-        )
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-
-    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    for m in [
-        "001_init",
-        "002_subaccounts",
-        "003_drop_user_data",
-        "004_index_tables",
-        "005_account_head",
-        "006_drop_policy",
-        "007_balance_projection",
-        "008_live_postings",
-        "009_saga_kind",
-        "010_drop_sagas",
-        "011_native_amounts",
-        "012_drop_reservation",
-        "013_value_date",
-        "014_assets",
-        "015_asset_code_unique",
-    ] {
-        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
-            .bind(m)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    SqlStore::new(pool.clone()).migrate().await.unwrap();
-
-    let rows =
-        sqlx::query("SELECT transfer_id, created_at FROM transfer_accounts ORDER BY transfer_id")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    let times: Vec<i64> = rows
-        .iter()
-        .map(|r| r.try_get("created_at").unwrap())
-        .collect();
-    assert_eq!(times, vec![70, 90]);
 }
 
 /// The tail read of the balance cache seeks the participation index rather than
@@ -902,6 +1224,7 @@ async fn value_date_window_filters_in_sql() {
         let value_date = day.map(|d| ValueDate::new(2026, 11, d).unwrap());
         let mut builder = EnvelopeBuilder::new().creates(vec![NewPosting {
             owner: AccountId::new(1),
+            side: Side::Credit,
             amount: money(AssetId::new(1), 10),
             payer: None,
         }]);
@@ -909,14 +1232,17 @@ async fn value_date_window_filters_in_sql() {
             builder = builder.value_date(date);
         }
         let envelope = builder.build();
-        let create = vec![Posting::new(
-            PostingId {
-                transfer: tid,
-                index: 0,
-            },
-            AccountId::new(1),
-            money(AssetId::new(1), 10),
-        )];
+        let create = vec![
+            Posting::from_signed(
+                PostingId {
+                    transfer: tid,
+                    index: 0,
+                },
+                AccountId::new(1),
+                &money(AssetId::new(1), 10),
+            )
+            .expect("a test value fits the backing"),
+        ];
         let involved = [AccountId::new(1)];
         let outcome = store
             .commit_envelope(CommitRequest {
@@ -962,166 +1288,4 @@ async fn value_date_window_filters_in_sql() {
         .await
         .unwrap();
     assert_eq!(row.try_get::<i64, _>("n").unwrap(), 1);
-}
-
-/// The 012 migration drops the reservation column and leaves every live row
-/// live. That covers a row that still carried a token. It was never consumed,
-/// so it must stay spendable and it must still count toward the balance.
-#[tokio::test]
-async fn migration_012_drops_reservation_and_keeps_rows_live() {
-    let pool = new_pool().await;
-
-    // Post-011 shape: native blob amounts, reservation column still present.
-    for ddl in [
-        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
-        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, reservation BIGINT, PRIMARY KEY (transfer_id, idx))",
-    ] {
-        sqlx::query(ddl).execute(&pool).await.unwrap();
-    }
-    for (tid, value, reservation) in [("aa", 100i128, None), ("bb", 250i128, Some(77i64))] {
-        sqlx::query("INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ($1, 0, 1, 0, 1, $2, $3)")
-            .bind(tid)
-            .bind(encoded(value))
-            .bind(reservation)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    // Record every migration except 012 as applied so migrate() runs only 012.
-    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    for m in [
-        "001_init",
-        "002_subaccounts",
-        "003_drop_user_data",
-        "004_index_tables",
-        "005_account_head",
-        "006_drop_policy",
-        "007_balance_projection",
-        "008_live_postings",
-        "009_saga_kind",
-        "010_drop_sagas",
-        "011_native_amounts",
-        "013_value_date",
-        "016_transfer_accounts_time",
-    ] {
-        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
-            .bind(m)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    let store = SqlStore::new(pool.clone());
-    store.migrate().await.unwrap();
-
-    assert!(
-        sqlx::query("SELECT reservation FROM live_postings")
-            .fetch_all(&pool)
-            .await
-            .is_err(),
-        "the reservation column is gone"
-    );
-
-    // Both rows are still live, and the previously reserved one still sums in.
-    let row = sqlx::query("SELECT COUNT(*) AS n, kuatia_i128_sum(value) AS s FROM live_postings")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(row.try_get::<i64, _>("n").unwrap(), 2);
-    assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 350);
-}
-
-/// The 011 migration rewrites the text amounts already stored into the native
-/// blob encoding. It keeps their values, a negative one too, and the rest of
-/// the row.
-#[tokio::test]
-async fn migration_011_converts_text_amounts() {
-    let pool = new_pool().await;
-
-    // Post-010 shape: money columns are still TEXT.
-    for ddl in [
-        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (transfer_id, idx))",
-        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value TEXT NOT NULL, reservation BIGINT, PRIMARY KEY (transfer_id, idx))",
-        "CREATE TABLE balance_projection (id BIGINT NOT NULL, account BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, balance TEXT NOT NULL, watermark BIGINT NOT NULL, PRIMARY KEY (id))",
-        "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ('aa', 0, 1, 0, 1, '100')",
-        "INSERT INTO postings (transfer_id, idx, owner, subaccount, asset, value) VALUES ('bb', 0, 1, 0, 1, '-250')",
-        "INSERT INTO live_postings (transfer_id, idx, owner, subaccount, asset, value, reservation) VALUES ('aa', 0, 1, 0, 1, '100', 77)",
-        "INSERT INTO balance_projection (id, account, subaccount, asset, balance, watermark) VALUES (1, 1, 0, 1, '-150', 5)",
-    ] {
-        sqlx::query(ddl).execute(&pool).await.unwrap();
-    }
-
-    // Record every migration except 011 as applied so migrate() runs only 011.
-    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    for m in [
-        "001_init",
-        "002_subaccounts",
-        "003_drop_user_data",
-        "004_index_tables",
-        "005_account_head",
-        "006_drop_policy",
-        "007_balance_projection",
-        "008_live_postings",
-        "009_saga_kind",
-        "010_drop_sagas",
-        "012_drop_reservation",
-        "013_value_date",
-        "016_transfer_accounts_time",
-    ] {
-        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
-            .bind(m)
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    let store = SqlStore::new(pool.clone());
-    store.migrate().await.unwrap();
-
-    let rows = sqlx::query(
-        "SELECT transfer_id, typeof(value) AS t, kuatia_i128_to_text(value) AS v FROM postings ORDER BY transfer_id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let got: Vec<(String, String, String)> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.try_get("transfer_id").unwrap(),
-                r.try_get("t").unwrap(),
-                r.try_get("v").unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            ("aa".to_string(), "blob".to_string(), "100".to_string()),
-            ("bb".to_string(), "blob".to_string(), "-250".to_string()),
-        ]
-    );
-
-    // The rest of the row survives, and the summing path reads the new column.
-    let row = sqlx::query("SELECT reservation, kuatia_i128_sum(value) AS s FROM live_postings")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(row.try_get::<i64, _>("reservation").unwrap(), 77);
-    assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 100);
-
-    let row =
-        sqlx::query("SELECT kuatia_i128_to_text(balance) AS b, watermark FROM balance_projection")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(row.try_get::<String, _>("b").unwrap(), "-150");
-    assert_eq!(row.try_get::<i64, _>("watermark").unwrap(), 5);
 }

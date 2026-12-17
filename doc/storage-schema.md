@@ -16,7 +16,7 @@ Ground rules that keep the catalog terse:
   rather than the database. A posting's identity is `transfer_id + idx`.
   `account_head` names the current `accounts` version. The link between an
   account and a transfer is an explicit index table. See
-  [ADR-0003](adr/0003-dumb-storage-saga-recovery.md).
+  the dumb-storage saga recovery.
 - **Every payload and hash column is `TEXT`.** A content-addressed id and an
   opaque saga byte string are lower-case hex. A JSON payload is its `TEXT`
   serialization. The store never does arithmetic on any of them.
@@ -27,25 +27,23 @@ Ground rules that keep the catalog terse:
   plain `SUM()`. SQLite uses the registered `kuatia_i128_sum` aggregate, which
   raises on overflow rather than a wrap. Rust still computes everything else.
   `AMOUNT` in the diagram below stands for this pair of types. See
-  [ADR-0024](adr/0024-native-money-columns.md).
+  [ADR-0016](adr/0016-native-money-columns.md).
 - **Every id is a Rust-minted `BIGINT`.** There is no `AUTOINCREMENT` and no
   `SERIAL`. A snowflake id comes from `AutoId`. See
-  [ADR-0015](adr/0015-fixed-width-account-code.md).
+  [ADR-0010](adr/0010-fixed-width-account-code.md).
 - The DDL is identical on SQLite and PostgreSQL, through `sqlx::Any`, except for
   the money columns, whose native types differ. That divergence lives in the
   `Dialect` seam and in the per-backend halves of `011_native_amounts`.
 
 The design rationale lives in five records:
 
-- [ADR-0016 (immutable postings + index
-  tables)](adr/0016-immutable-postings-index-tables.md)
-- [ADR-0017 (append-only hot
-  indexes)](adr/0017-correctness-first-append-only-hot-indexes.md)
-- [ADR-0022 (merged live-postings hot
-  index)](adr/0022-merged-live-postings-hot-index.md)
-- [ADR-0019 (cached balance projection)](adr/0019-cached-balance-projection.md)
-- [ADR-0008 (conformance-tested
-  storage)](adr/0008-conformance-tested-storage.md)
+- the active and reserved index tables
+- [ADR-0011 (append-only hot
+  indexes)](adr/0011-correctness-first-append-only-hot-indexes.md)
+- the merged live-posting table
+- [ADR-0013 (cached balance projection)](adr/0013-cached-balance-projection.md)
+- [ADR-0003 (conformance-tested
+  storage)](adr/0003-conformance-tested-storage.md)
 
 ## Entity relationships
 
@@ -140,9 +138,8 @@ start with an underscore.)
 ## Accounts
 
 Append-only, versioned accounts with a head pointer. Owned by `account.rs`
-(`AccountStore`). See [ADR-0012 (subaccounts)](adr/0012-subaccounts.md) and
-[ADR-0020 (account transition
-recovery)](adr/0020-account-transition-recovery.md).
+(`AccountStore`). See [ADR-0007 (subaccounts)](adr/0007-subaccounts.md) and
+the write-ahead account transition.
 
 ### `accounts`
 
@@ -176,26 +173,24 @@ by a delete and an insert, never by an `UPDATE`.
 
 ## Postings
 
-A posting is a signed amount of one asset owned by one (sub)account, identified
+A posting is a quantity of one asset on one side, owned by one (sub)account, identified
 by `(transfer_id, idx)`. The immutable `postings` record is the source of truth
 for history. One `live_postings` hot table holds a full row copy of the unspent
 set, so a read of what is spendable never merges back to history.
 
 The ledger *derives* a posting's state from `live_postings` membership. A row
 present there is `Live`. A row in `postings` alone is `Spent`. A row in neither
-is `Missing`. Owned by `posting.rs` (`PostingStore`). See [ADR-0016 (immutable
-postings + index tables)](adr/0016-immutable-postings-index-tables.md),
-[ADR-0017 (full-row hot
-copies)](adr/0017-correctness-first-append-only-hot-indexes.md), [ADR-0022
-(merged hot index)](adr/0022-merged-live-postings-hot-index.md), [ADR-0025 (one
-live set)](adr/0025-one-live-set-no-reservations.md).
+is `Missing`. Owned by `posting.rs` (`PostingStore`). See the active and reserved index tables,
+[ADR-0011 (full-row hot
+copies)](adr/0011-correctness-first-append-only-hot-indexes.md), the merged live-posting table, [ADR-0017 (one
+live set)](adr/0017-one-live-set-no-reservations.md).
 
 **Why one hot table with full-row copies?** The index held only ids in two
-tables at the start ([ADR-0016](adr/0016-immutable-postings-index-tables.md)).
-[ADR-0017](adr/0017-correctness-first-append-only-hot-indexes.md) moved to
-full-row copies. [ADR-0022](adr/0022-merged-live-postings-hot-index.md) merged
+tables at the start (the active and reserved index tables).
+[ADR-0011](adr/0011-correctness-first-append-only-hot-indexes.md) moved to
+full-row copies. the merged live-posting table merged
 the active and reserved tables into one `live_postings`.
-[ADR-0025](adr/0025-one-live-set-no-reservations.md) then dropped the
+[ADR-0017](adr/0017-one-live-set-no-reservations.md) then dropped the
 `reservation` column that had told them apart.
 
 The hot read asks what an account can spend in one asset, and
@@ -261,9 +256,9 @@ Committed envelope records and the account index that finds them. Owned by
 | `id` | `TEXT` | PK | Content-addressed envelope id (hex). |
 | `transfer` | `TEXT` | | The `Envelope` as JSON. |
 | `receipt` | `TEXT` | | The `Receipt` as JSON. |
-| `created_at` | `BIGINT` | | Unix millis when the ledger committed this entry (default `0`). Never caller-supplied: the balance cache folds its tail against it (ADR-0019). |
+| `created_at` | `BIGINT` | | Unix millis when the ledger committed this entry (default `0`). Never caller-supplied: the balance cache folds its tail against it (ADR-0013). |
 | `book` | `BIGINT` | | Owning book id (default `0`). |
-| `value_date` | `BIGINT` | | Days since 1970-01-01 for the day this entry takes effect; `NULL` means the day it was committed. A filterable projection of `Envelope.value_date`, written at commit and never read back (ADR-0027). |
+| `value_date` | `BIGINT` | | Days since 1970-01-01 for the day this entry takes effect; `NULL` means the day it was committed. A filterable projection of `Envelope.value_date`, written at commit and never read back (ADR-0019). |
 
 - **Primary key**: `id`.
 - **Indexes**: `idx_transfers_created_at (created_at)`,
@@ -286,15 +281,15 @@ does no computation.
 ## Ledger plumbing
 
 Migration `010_drop_sagas` dropped the `sagas` write-ahead table. A commit and
-an account transition are each one atomic store transaction now (ADR-0023, which
-supersedes ADR-0003). So no half-applied state exists for a write-ahead record
+an account transition are each one atomic store transaction now (ADR-0015, which
+supersedes the dumb-storage saga recovery). So no half-applied state exists for a write-ahead record
 to recover.
 
 ### `events`
 
 The append-only ledger event log, idempotent on the dedup key. Owned by
-`event.rs` (`EventStore`). See [ADR-0010 (event stream vs transfer
-log)](adr/0010-event-stream-vs-transfer-log.md).
+`event.rs` (`EventStore`). See [ADR-0005 (event stream vs transfer
+log)](adr/0005-event-stream-vs-transfer-log.md).
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -309,7 +304,7 @@ log)](adr/0010-event-stream-vs-transfer-log.md).
 ### `books`
 
 Book definitions (asset/account/flag policy) as JSON. Owned by `book.rs`
-(`BookStore`). See [ADR-0013 (journaling model)](adr/0013-journaling-model.md).
+(`BookStore`). See [ADR-0008 (journaling model)](adr/0008-journaling-model.md).
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -324,18 +319,18 @@ Book definitions (asset/account/flag policy) as JSON. Owned by `book.rs`
 The asset registry: what each `AssetId` means and the decimal places its amounts
 are written at. Owned by `asset.rs` (`AssetStore`). A row is inserted once and
 never updated, which is what lets the ledger cache one for the life of the
-process. See [ADR-0028 (an amount carries its
-asset)](adr/0028-amount-carries-its-asset.md).
+process. See [ADR-0020 (an amount carries its
+asset)](adr/0020-amount-carries-its-asset.md).
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
-| `id` | `INTEGER` | PK | Asset id, a `u32` the ledger mints (ADR-0030). |
+| `id` | `INTEGER` | PK | Asset id, a `u32` the ledger mints (ADR-0022). |
 | `code` | `TEXT` | | Short code (`USD`), duplicated out of `data` to stay readable in a query. |
 | `data` | `TEXT` | | The `Asset` as JSON. |
 
 - **Primary key**: `id`.
 - **Index**: `idx_assets_code (code)`, unique. A code is how a caller names an
-  asset (ADR-0030), so two rows must not share one. Without the index, a
+  asset (ADR-0022), so two rows must not share one. Without the index, a
   get-or-create keyed on the code could register a second EUR under another id
   and split every balance in it.
 
@@ -344,7 +339,7 @@ posting carries an amount and an amount carries its asset. The join is
 deliberately a left join and there is no foreign key. An inner join would
 quietly drop a posting whose asset is absent. A left join fails the decode
 instead and says so. The invariant lives at the commit, which resolves every
-asset a transfer moves value in (ADR-0029).
+asset a transfer moves value in (ADR-0021).
 
 ### `balance_projection`
 
@@ -353,7 +348,7 @@ Append-only balance cache points: each row snapshots one
 inserted; a read picks the highest-id row at or before a watermark. A derived,
 rebuildable accelerator, never authoritative. Owned by `projection.rs`
 (`BalanceProjectionStore`). See
-[ADR-0019](adr/0019-cached-balance-projection.md).
+[ADR-0013](adr/0013-cached-balance-projection.md).
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -409,4 +404,4 @@ CLI does not have them**, and it sees a blob. To read one by hand there, take
 128-bit big-endian two's-complement integer.
 
 This is the one place where the schema is no longer legible without a tool. That
-is the price of an amount column that the database can sum and order (ADR-0024).
+is the price of an amount column that the database can sum and order (ADR-0016).

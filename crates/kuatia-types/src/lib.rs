@@ -1,7 +1,8 @@
 //! Domain types for the ledger.
 //!
 //! These types model the UTXO-style ledger, where value is held as
-//! **postings**. A posting is a signed amount that exactly one account owns.
+//! **postings**. A posting is an amount on one side of the book that exactly
+//! one account owns.
 //! The balance of an account is the sum of its active postings. So the ledger
 //! needs no mutable balance field, and a replay of the transfer log audits it.
 
@@ -39,6 +40,6 @@ pub use asset::Asset;
 pub use book::{Book, BookBuilder, BookPolicy};
 pub use envelope::{COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata};
 pub use ids::{AccountId, AccountSnapshotId, AssetId, BookId, DEFAULT_BOOK, PostingId, TransferId};
-pub use posting::{NewPosting, Posting, PostingFilter, PostingState};
+pub use posting::{NewPosting, Posting, PostingError, PostingFilter, PostingState, Side};
 pub use transfer::{Movement, REFERENCE_KEY, Receipt, Transfer, TransferBuilder, TransferError};
 pub use value_date::{InvalidDate, ValueDate};

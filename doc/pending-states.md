@@ -108,7 +108,7 @@ Classical accounting calls the general shape a control account with a subsidiary
 ledger. A payments system calls it a sub-ledger, or virtual accounts under a
 master account. Subaccounts exist to make the shape cheap. An account is a base
 id plus a subaccount. So a caller can address a per-agreement or per-cycle
-account, and needs no unrelated top-level account (ADR-0012).
+account, and needs no unrelated top-level account (ADR-0007).
 
 ## Inflight holds are the implemented instance
 

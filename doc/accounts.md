@@ -56,7 +56,7 @@ with a default, and `set_id_seed` configures it.
 A parse validates the checksum, so the ledger rejects a mistyped identifier.
 This is obfuscation and not security, because the seed decodes it. The form is
 for display and for routes only, and storage keeps the two `i64` legs. The fixed
-width is what caps the subaccount at `SUB_BITS`. See ADR-0015.
+width is what caps the subaccount at `SUB_BITS`. See ADR-0010.
 
 The ledger always reports a balance per subaccount and never sums balances
 across subaccounts:
@@ -72,7 +72,7 @@ optional subaccount filter, as `get_postings_by_account` and
 `get_transfers_for_account` do. An exact entity operation names one
 account. Book membership has the base account as its scope, so a book that lists
 a base account admits every subaccount of that account. See
-[adr/0012-subaccounts.md](adr/0012-subaccounts.md).
+[adr/0007-subaccounts.md](adr/0007-subaccounts.md).
 
 ## Balance constraint
 
@@ -87,7 +87,7 @@ An account carries one balance rule, and its flags hold that rule:
 
 By default an account is unbounded. It proves nothing when it is debited, so
 resolve creates a negative posting for the whole debit and consumes none of the
-positive postings the account holds (ADR-0034). A negative posting is an offset
+positive postings the account holds (ADR-0026). A negative posting is an offset
 position, and the ledger records the transfer if it conserves value per asset.
 
 `DEBIT_MUST_NOT_EXCEED_CREDIT` forbids that. The account's debits must never
@@ -119,7 +119,7 @@ The convenience constructors `Account::debit_must_not_exceed_credit(id)` and
 `Account::forbids_overdraft()` and `Account::forbids_surplus()` report it. There
 is no bounded "credit line" floor and no bounded ceiling. The application above
 the ledger enforces a limit if it needs one. See
-[ADR-0035](adr/0035-a-balance-ceiling.md).
+[ADR-0027](adr/0027-a-balance-ceiling.md).
 
 The commit transaction re-checks a bound over the live rows that survive the
 spend, so the check is strict and not best-effort. An account with neither flag
@@ -127,7 +127,7 @@ is not read there at all. Double-spend safety comes
 from the same transaction. The delete of a consumed live row is the atomic
 single-winner claim, so nothing can consume a posting twice. See
 [accounting-mapping.md](accounting-mapping.md) and the ADR at
-[adr/0023-atomic-storage-commit.md](adr/0023-atomic-storage-commit.md).
+[adr/0015-atomic-storage-commit.md](adr/0015-atomic-storage-commit.md).
 
 ## Lifecycle
 
@@ -185,7 +185,7 @@ account that shares a base id.
 
 Subaccounts are how one account holds many concurrent inflights. An inflight
 hold is a subaccount of its destination, keyed by a value that the trade
-derives. See [adr/0012-subaccounts.md](adr/0012-subaccounts.md).
+derives. See [adr/0007-subaccounts.md](adr/0007-subaccounts.md).
 
 The ledger reports a balance **segregated per subaccount** and never sums
 balances across subaccounts:
@@ -215,12 +215,12 @@ the postings under it.
 A read returns an [`Amount`](glossary.md#amount). The asset travels with the
 value, so a caller that holds two balances of different assets cannot add them.
 The money type underneath is not public. A caller gets the amount's own
-`Display`, its checked arithmetic, or `minor_units()` (ADR-0029). The asset must
+`Display`, its checked arithmetic, or `minor_units()` (ADR-0021). The asset must
 be registered, because an unregistered one has no precision to report at.
 
 `balance_as_of(account, asset, as_of)` answers the same question at a past
 instant. It folds only the transfers that committed up to `as_of` onto the
-newest cache point at or before it (ADR-0019). `as_of` is a commit instant in
+newest cache point at or before it (ADR-0013). `as_of` is a commit instant in
 unix milliseconds and not a value date.
 
 The commit clock watermarks the cache points that a read folds against. So an
@@ -257,7 +257,7 @@ An ordinary `Account::new(id)` is unbounded in both directions. This covers:
 
 Such an account collects postings that nothing consumes. Resolve never selects
 for it, so its own debits add a negative posting rather than spending a positive
-one, and its live set grows with every transfer that touches it. `ledger.compact(account, asset)` folds that set into one posting of its net sum, and a balance read compacts on its own once the set is past `compaction_threshold`. The fold moves no money. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md) and the compaction section of [architecture.md](architecture.md#compaction).
+one, and its live set grows with every transfer that touches it. `ledger.compact(account, asset)` folds that set into one posting of its net sum, and a balance read compacts on its own once the set is past `compaction_threshold`. The fold moves no money. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md) and the compaction section of [architecture.md](architecture.md#compaction).
 
 ## Accounts carry no accounting class
 

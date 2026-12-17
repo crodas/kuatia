@@ -8,7 +8,7 @@
 
 ### Posting
 
-A signed amount of one asset. One account owns it. It is the fundamental unit of
+A quantity of one asset on one [side](#side) of the book. One account owns it. It is the fundamental unit of
 value in the ledger. A posting is immutable after creation. A consumed posting
 leaves the live index, but the record keeps it forever.
 
@@ -18,7 +18,7 @@ leaves the live index, but the record keeps it forever.
   flag. It represents issuance, an external flow, a boundary or system balance,
   or an overdraft. An account that forbids overdraft must not hold one. Resolve
   mints one for the whole debit of an account that permits one, rather than
-  selecting its positive postings (ADR-0034).
+  selecting its positive postings (ADR-0026).
 
 State: `Live` (unspent) → `Spent` (consumed by a committed transfer). The ledger
 derives the state from live-index membership and does not store it. **Balance**
@@ -42,7 +42,7 @@ subaccount of the same base id.
 
 Each `(id, sub)` is a full account record with its own flags and lifecycle. The
 ledger reports balances per subaccount and never sums them across subaccounts.
-See the Subaccount entry and [adr/0012-subaccounts.md](adr/0012-subaccounts.md).
+See the Subaccount entry and [adr/0007-subaccounts.md](adr/0007-subaccounts.md).
 
 ### Subaccount
 
@@ -65,7 +65,7 @@ then two mod-97 check digits. There is no country code.
 For `{ id: 5, sub: 7 }` the code is `FK9RA6QALU15JZ7DZM81`, grouped as
 `FK9R A6QA LU15 JZ7D ZM81` in five groups of four. A parse validates the
 checksum and rejects a mistyped id. The code is for display and for routes, and
-the dashboard URLs use it. Storage keeps the two `i64` legs. See ADR-0015.
+the dashboard URLs use it. Storage keeps the two `i64` legs. See ADR-0010.
 
 ### Asset
 
@@ -75,7 +75,7 @@ equal the sum of created postings *per asset*.
 
 A caller names one by its code. `ledger.asset("EUR", "\u{20ac}", 2)` registers
 the asset on first sight and returns the handle. The ledger refuses a code that
-is already registered at another precision (ADR-0030).
+is already registered at another precision (ADR-0022).
 
 `AssetId(u32)` identifies one asset, and the ledger mints it. An `Asset` or an
 `Arc<Asset>` converts into its id, so a function that takes an asset accepts
@@ -85,7 +85,7 @@ either form.
 that row once and never updates it. `decimals` gives the scale for a written
 amount of the asset. An unregistered asset has no amount. The ledger rejects a
 [transfer](transfers.md) in one, and a balance read of one fails, because
-nothing can say what the number means (ADR-0028).
+nothing can say what the number means (ADR-0020).
 
 ### Amount
 
@@ -112,7 +112,7 @@ reach the same conversion:
 An operation returns the amount itself. `Display` renders it at its asset's
 scale. `checked_add` and the other checked methods refuse two assets.
 `minor_units()` gives the plain integer to a caller that formats its own layout.
-The money type underneath is not public (ADR-0029).
+The money type underneath is not public (ADR-0021).
 
 ### Movement
 
@@ -122,7 +122,7 @@ resolves movements into concrete postings.
 
 A caller states one as `(from, to, amount)`, and the stored `Movement` holds
 exactly that. A [`Posting`](#posting) holds the same pair. The asset and the
-value stay together everywhere above the database columns (ADR-0029).
+value stay together everywhere above the database columns (ADR-0021).
 
 ### Transfer
 
@@ -143,7 +143,7 @@ then re-checks the stateful guards inside itself: double-spend, freeze and
 close, and the balance floor and ceiling. It applies the effects all-or-nothing. A crash
 leaves no half-applied state, so there is no write-ahead log and no recovery.
 
-See ADR-0023, which supersedes ADR-0003. The other posting and account write
+See ADR-0015, which supersedes the dumb-storage saga recovery. The other posting and account write
 methods stay simple. Each one applies one update and returns the number of
 affected rows. No method interprets that number.
 
@@ -183,7 +183,7 @@ nothing destroys value. Value only moves.
 
 ### Compaction
 
-One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because resolve never selects for an account that permits overdraft, so such an account mints a posting on every debit and gathers postings nothing would ever take. See [ADR-0032](adr/0032-compaction-of-an-accounts-live-postings.md).
+One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because resolve never selects for an account that permits overdraft, so such an account mints a posting on every debit and gathers postings nothing would ever take. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md).
 
 ### AutoId
 

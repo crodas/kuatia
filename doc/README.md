@@ -4,11 +4,11 @@
 
 An append-only, auditable, multi-asset UTXO-style ledger library in Rust.
 
-Kuatia models value as **postings**: signed amounts of one asset, where exactly
+Kuatia models value as **postings**: quantities of one asset on one side of the book, where exactly
 one account owns each posting. A transfer atomically consumes the postings that
 exist and creates new ones. Per-asset conservation holds over every transfer:
 `sum(consumed) == sum(created)`. Double-entry bookkeeping gives the same safety
-guarantee as `Σ debits = Σ credits`, and Kuatia states it over signed postings.
+guarantee as `Σ debits = Σ credits`, and Kuatia states it over the signed form of each posting leg.
 There is no mutable balance field, so an account's balance is always the sum of
 its live postings.
 

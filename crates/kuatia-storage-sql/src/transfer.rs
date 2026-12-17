@@ -91,7 +91,7 @@ impl TransferStore for SqlStore {
         // Push every predicate into SQL so the database returns only the
         // requested page, not the whole table (or the account's whole history).
         // This is what bounds the `balance()` tail scan by the watermark
-        // (ADR-0019): `fold_tail` passes `from_ts = Some(watermark + 1)`, and
+        // (ADR-0013): `fold_tail` passes `from_ts = Some(watermark + 1)`, and
         // that lower bound now reaches the DB instead of being applied in Rust
         // after loading everything. Every bound is an `i64`, so they collect into
         // one ordered bind list. The account join is only added when an account

@@ -8,10 +8,12 @@ bitflags::bitflags! {
     /// Lifecycle and balance-constraint flags for an [`Account`].
     ///
     /// Bits 0 to 7 are the system range. Bits 0 to 2 are the lifecycle
-    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), and bits 3 and 4 are the two balance
+    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), bits 3 and 4 are the two balance
     /// constraints (`DEBIT_MUST_NOT_EXCEED_CREDIT`,
-    /// `CREDIT_MUST_NOT_EXCEED_DEBIT`). Bits 5 to 7
-    /// (`RESERVED_5..RESERVED_7`) are held for a future system flag.
+    /// `CREDIT_MUST_NOT_EXCEED_DEBIT`), bit 5 declares the normal side
+    /// (`CREDIT_NORMAL`) and bit 6 is the clearing rule
+    /// (`BALANCE_MUST_NET_TO_ZERO`). Bit 7 (`RESERVED_7`) is held for a future
+    /// system flag.
     ///
     /// Bits 8 to 31 are the user range (`USER_0..USER_23`). Combine them with
     /// [`BookPolicy::allowed_flags`](crate::BookPolicy::allowed_flags) to scope
@@ -53,10 +55,38 @@ bitflags::bitflags! {
         /// posting. A positive posting is what every credit creates, so an
         /// account that could hold none could never receive value at all.
         const CREDIT_MUST_NOT_EXCEED_DEBIT = 1 << 4;
-        /// Reserved for a future system flag; not for user assignment.
-        const RESERVED_5 = 1 << 5;
-        /// Reserved for a future system flag; not for user assignment.
-        const RESERVED_6 = 1 << 6;
+        /// The normal side of this account is credit, so a liability, equity,
+        /// income or a boundary account states its balance as a positive figure
+        /// through [`Ledger::balance_in_normal_side`]. Debit-normal is the
+        /// default, which is the flag unset.
+        ///
+        /// This enforces nothing. A credit-normal account still takes debit
+        /// legs, and the two balance constraints are what bound a balance. It
+        /// conflicts with neither of them, and it is the one flag a report
+        /// reads rather than a guard.
+        ///
+        /// [`Ledger::balance_in_normal_side`]: ../../kuatia/ledger/struct.Ledger.html#method.balance_in_normal_side
+        const CREDIT_NORMAL = 1 << 5;
+        /// The balance of the account must net to zero, so every credit it
+        /// takes must be matched by a debit and every debit by a credit. It is
+        /// the floor and the ceiling at once, which leaves exactly one
+        /// permitted balance.
+        ///
+        /// Set it on a clearing or suspense account, where value passes through
+        /// and must not settle. An entry that leaves value behind is refused,
+        /// so the account cannot quietly become a store of value.
+        ///
+        /// It bounds the balance and never a posting, so the account takes legs
+        /// of either side freely inside one transfer. That is what lets value
+        /// pass through it at all: a credit in and a debit out net to zero, and
+        /// both are written by the same entry.
+        ///
+        /// It states the whole rule on its own, so it conflicts with either
+        /// balance constraint. Each of those permits a range on one side where
+        /// this permits one point, so the pair would state two rules about one
+        /// balance and leave one of them dead. `Ledger::create_account` refuses
+        /// the combination.
+        const BALANCE_MUST_NET_TO_ZERO = 1 << 6;
         /// Reserved for a future system flag; not for user assignment.
         const RESERVED_7 = 1 << 7;
         /// User-defined flag 0.
@@ -169,6 +199,38 @@ impl Account {
         account
     }
 
+    /// A version-1 account whose normal side is credit. Equivalent to
+    /// `Account::new(id)` with [`AccountFlags::CREDIT_NORMAL`] set. It bounds
+    /// nothing: combine it with a balance constraint when the account needs
+    /// one.
+    pub fn credit_normal(id: impl Into<AccountId>) -> Self {
+        let mut account = Self::new(id);
+        account.flags |= AccountFlags::CREDIT_NORMAL;
+        account
+    }
+
+    /// Whether the normal side of this account is credit, which means it
+    /// carries the [`AccountFlags::CREDIT_NORMAL`] flag. When `false`, the
+    /// default, the normal side is debit.
+    pub fn is_credit_normal(&self) -> bool {
+        self.flags.contains(AccountFlags::CREDIT_NORMAL)
+    }
+
+    /// A version-1 account whose balance must net to zero, which is the floor
+    /// and the ceiling at once. Equivalent to `Account::new(id)` with
+    /// [`AccountFlags::BALANCE_MUST_NET_TO_ZERO`] set.
+    pub fn balance_must_net_to_zero(id: impl Into<AccountId>) -> Self {
+        let mut account = Self::new(id);
+        account.flags |= AccountFlags::BALANCE_MUST_NET_TO_ZERO;
+        account
+    }
+
+    /// Whether the balance of this account must net to zero, which means it
+    /// carries the [`AccountFlags::BALANCE_MUST_NET_TO_ZERO`] flag.
+    pub fn must_net_to_zero(&self) -> bool {
+        self.flags.contains(AccountFlags::BALANCE_MUST_NET_TO_ZERO)
+    }
+
     /// Whether this account forbids overdraft, which means it carries the
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] flag. When `false`, the
     /// default, the account can overdraw without bound.
@@ -225,6 +287,8 @@ mod tests {
     fn account_flags_bit_positions() {
         assert_eq!(AccountFlags::FROZEN.bits(), 1 << 0);
         assert_eq!(AccountFlags::INFLIGHT.bits(), 1 << 2);
+        assert_eq!(AccountFlags::CREDIT_NORMAL.bits(), 1 << 5);
+        assert_eq!(AccountFlags::BALANCE_MUST_NET_TO_ZERO.bits(), 1 << 6);
         assert_eq!(AccountFlags::RESERVED_7.bits(), 1 << 7);
         assert_eq!(AccountFlags::USER_0.bits(), 1 << 8);
         assert_eq!(AccountFlags::USER_8.bits(), 1 << 16);

@@ -76,18 +76,19 @@ kuatia_storage::store_tests!(new_store);
 /// Amounts are stored as native `NUMERIC` and not text, and they round-trip
 /// through the store. The type assertion is the point. Under `sqlx::Any` an
 /// uncast `NUMERIC` fails the whole row, so this also proves that every money
-/// `SELECT` goes through `Dialect::money_read` (ADR-0024).
+/// `SELECT` goes through `Dialect::money_read` (ADR-0016).
 #[tokio::test]
 async fn amount_columns_are_numeric() {
     let (store, pool) = new_store_with_pool().await;
-    let posting = Posting::new(
+    let posting = Posting::from_signed(
         PostingId {
             transfer: TransferId([0x3f; 32]),
             index: 0,
         },
         AccountId::new(1),
-        money(AssetId::new(1), -4321),
-    );
+        &money(AssetId::new(1), -4321),
+    )
+    .expect("a test value fits the backing");
     seed_live(&store, 0x3f, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();

@@ -1,4 +1,4 @@
-//! The balance projection's maintenance surface (ADR-0019).
+//! The balance projection's maintenance surface (ADR-0013).
 //!
 //! Kept apart from the balance reads in [`balance`](super::balance), because
 //! nothing here answers what an account holds. These operations manage the

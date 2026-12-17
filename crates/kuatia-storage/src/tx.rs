@@ -9,7 +9,7 @@
 //! A backend now opens a transaction and answers small mechanical questions.
 //! [`apply_envelope`], [`apply_batch`] and [`apply_transition`] hold the
 //! sequence, once, over [`LedgerTx`]. The transaction is still the store's, so a
-//! commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0023). What
+//! commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0015). What
 //! moved is who writes the order, not where the atomicity lives.
 
 use std::collections::HashSet;
@@ -156,7 +156,7 @@ pub async fn apply_envelope(
         return Ok(CommitOutcome::AlreadyCommitted(receipt));
     }
 
-    let mut bounded: Vec<(AccountId, bool, bool)> = Vec::new();
+    let mut bounded: Vec<Bounded> = Vec::new();
     for (id, locked) in req
         .involved
         .iter()
@@ -170,8 +170,14 @@ pub async fn apply_envelope(
         if account.is_closed() {
             return Ok(CommitOutcome::Rejected(CommitRejection::AccountClosed(*id)));
         }
-        if account.forbids_overdraft() || account.forbids_surplus() {
-            bounded.push((*id, account.forbids_overdraft(), account.forbids_surplus()));
+        let bounds = Bounded {
+            account: *id,
+            forbids_overdraft: account.forbids_overdraft(),
+            forbids_surplus: account.forbids_surplus(),
+            must_net_to_zero: account.must_net_to_zero(),
+        };
+        if bounds.any() {
+            bounded.push(bounds);
         }
     }
 
@@ -197,40 +203,25 @@ pub async fn apply_envelope(
 
     tx.create_postings(req.create).await?;
 
-    // An account with neither bound is not read here, which is the whole reason
-    // the loop above kept the two flags instead of the account.
-    let bounded_keys: Vec<(AccountId, AssetId, bool, bool)> = bounded
+    // An account with no bound is not read here, which is the whole reason the
+    // loop above kept the flags instead of the account.
+    let bounded_keys: Vec<(Bounded, AssetId)> = bounded
         .iter()
-        .flat_map(|(account, forbids_overdraft, forbids_surplus)| {
+        .flat_map(|bounds| {
             touched
                 .iter()
-                .filter(move |(owner, _)| owner == account)
-                .map(move |(owner, asset)| (*owner, *asset, *forbids_overdraft, *forbids_surplus))
+                .filter(move |(owner, _)| *owner == bounds.account)
+                .map(move |(_, asset)| (*bounds, *asset))
         })
         .collect();
     let keys: Vec<(AccountId, AssetId)> = bounded_keys
         .iter()
-        .map(|(account, asset, _, _)| (*account, *asset))
+        .map(|(bounds, asset)| (bounds.account, *asset))
         .collect();
 
-    for ((account, asset, forbids_overdraft, forbids_surplus), projected) in
-        bounded_keys.iter().zip(tx.live_balances(&keys).await?)
-    {
-        if *forbids_overdraft && projected.is_negative() {
-            return Ok(CommitOutcome::Rejected(
-                CommitRejection::OverdraftExceeded {
-                    account: *account,
-                    asset: *asset,
-                    projected,
-                },
-            ));
-        }
-        if *forbids_surplus && projected.is_positive() {
-            return Ok(CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
-                account: *account,
-                asset: *asset,
-                projected,
-            }));
+    for ((bounds, asset), projected) in bounded_keys.iter().zip(tx.live_balances(&keys).await?) {
+        if let Some(rejection) = bounds.breached(*asset, projected) {
+            return Ok(CommitOutcome::Rejected(rejection));
         }
     }
 
@@ -238,6 +229,51 @@ pub async fn apply_envelope(
     tx.append_event(&req.event).await?;
 
     Ok(CommitOutcome::Committed(req.record.receipt.clone()))
+}
+
+/// The balance bounds of one involved account, kept instead of the account so
+/// an account with no bound is never read in the aggregate below.
+#[derive(Debug, Clone, Copy)]
+struct Bounded {
+    account: AccountId,
+    forbids_overdraft: bool,
+    forbids_surplus: bool,
+    must_net_to_zero: bool,
+}
+
+impl Bounded {
+    /// Whether this account bounds its balance at all.
+    fn any(&self) -> bool {
+        self.forbids_overdraft || self.forbids_surplus || self.must_net_to_zero
+    }
+
+    /// The rejection `projected` earns under these bounds, or `None` when it
+    /// sits inside every one of them.
+    fn breached(&self, asset: AssetId, projected: Cent) -> Option<CommitRejection> {
+        let account = self.account;
+        if self.forbids_overdraft && projected.is_negative() {
+            return Some(CommitRejection::OverdraftExceeded {
+                account,
+                asset,
+                projected,
+            });
+        }
+        if self.forbids_surplus && projected.is_positive() {
+            return Some(CommitRejection::SurplusExceeded {
+                account,
+                asset,
+                projected,
+            });
+        }
+        if self.must_net_to_zero && !projected.is_zero() {
+            return Some(CommitRejection::NotCleared {
+                account,
+                asset,
+                projected,
+            });
+        }
+        None
+    }
 }
 
 /// Apply a whole batch of validated transfers inside `tx`, in the order given.

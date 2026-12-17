@@ -4,9 +4,13 @@
 //! Identifier and payload columns are text, so a row stays legible in any SQL
 //! client. Content-addressed ids are hex `TEXT`, and a JSON payload is its
 //! `TEXT` serialization. Amounts are the exception. They are stored natively,
-//! so the database can sum and order them (ADR-0024). Their wire form then
+//! so the database can sum and order them (ADR-0016). Their wire form then
 //! depends on the backend, so every amount crosses this module through
 //! [`bind_money`] and [`row_to_cent`], and not through `Display`/`FromStr`.
+//!
+//! An amount column keeps the signed value, so a posting write applies its
+//! [`Side`](kuatia_types::Side) on the way out and a read splits the sign back
+//! into one on the way in.
 
 use std::sync::Arc;
 
@@ -172,14 +176,15 @@ pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, 
     let subaccount: i64 = row
         .try_get("subaccount")
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let amount = internals::amount(row_to_asset(row)?, row_to_cent(dialect, row, "value")?);
+    let signed = internals::amount(row_to_asset(row)?, row_to_cent(dialect, row, "value")?);
 
-    Ok(Posting {
-        id: PostingId {
+    Posting::from_signed(
+        PostingId {
             transfer: transfer_id_from_hex(&transfer_id)?,
             index: idx as u16,
         },
-        owner: AccountId::with_sub(owner, subaccount),
-        amount,
-    })
+        AccountId::with_sub(owner, subaccount),
+        &signed,
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))
 }

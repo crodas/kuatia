@@ -8,6 +8,7 @@ pub mod batch;
 pub mod compaction;
 pub mod hash;
 pub mod posting_resolution;
+pub mod totals;
 pub mod validate;
 
 pub use kuatia_types::*;
@@ -22,6 +23,7 @@ pub use posting_resolution::{
     Debit, InsufficientFunds, MovementDraft, ResolveError, ResolveInput, draft_movements,
     resolve_envelope,
 };
+pub use totals::{Totals, account_deltas, gross_totals};
 pub use validate::{
     Plan, PlanInput, RequiredState, ValidationError, constrained_balance_keys, required_state,
     validate_and_plan,

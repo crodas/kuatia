@@ -2,16 +2,16 @@
 //!
 //! The [`Store`] trait composes focused sub-traits. Every posting and
 //! account-version write goes through [`CommitStore`]. It applies a whole
-//! transfer or a whole transition in one transaction (ADR-0023), so no caller
+//! transfer or a whole transition in one transaction (ADR-0015), so no caller
 //! can leave half of one applied.
 //! - [`AccountStore`]: account creation and version reads
 //! - [`PostingStore`]: posting reads and the live balance
 //! - [`TransferStore`]: committed transfer reads
-//! - [`CommitStore`]: the atomic commit boundary (ADR-0023)
+//! - [`CommitStore`]: the atomic commit boundary (ADR-0015)
 //! - [`EventStore`]: the ledger event log
 //! - [`AssetStore`]: the asset registry
 //! - [`BookStore`]: book persistence
-//! - [`BalanceProjectionStore`]: the cached balance projection (ADR-0019)
+//! - [`BalanceProjectionStore`]: the cached balance projection (ADR-0013)
 
 use async_trait::async_trait;
 use kuatia_types::internals::Cent;
@@ -146,7 +146,7 @@ pub trait PostingStore: Send + Sync {
     /// balance of that account in that asset.
     ///
     /// A backend is allowed to add up money here, and only because it can do so
-    /// exactly (ADR-0024). The SQL store folds native
+    /// exactly (ADR-0016). The SQL store folds native
     /// amount columns inside the database, and sends no row per posting to the
     /// caller. An overflow is an error, never a wrap.
     async fn live_balance(
@@ -160,7 +160,7 @@ pub trait PostingStore: Send + Sync {
     /// against it either way.
     ///
     /// A group is one account and one asset, so this folds nothing across
-    /// accounts and stays account scoped (ADR-0031).
+    /// accounts and stays account scoped (ADR-0023).
     async fn live_balances(
         &self,
         keys: &[(AccountId, AssetId)],
@@ -174,7 +174,7 @@ pub trait PostingStore: Send + Sync {
 
     /// Count the live postings of one `(account, asset)` pair.
     ///
-    /// It counts rows and not money, so it is a plain `COUNT(*)` (ADR-0024).
+    /// It counts rows and not money, so it is a plain `COUNT(*)` (ADR-0016).
     /// Compaction asks this before it reads a live set it might not need.
     async fn live_posting_count(
         &self,
@@ -257,7 +257,7 @@ pub trait BookStore: Send + Sync {
     async fn list_books(&self) -> Result<Vec<Book>, StoreError>;
 }
 
-/// One append-only cache point (ADR-0019). It holds a balance snapshot for one
+/// One append-only cache point (ADR-0013). It holds a balance snapshot for one
 /// `(account, asset)`, the commit-time watermark it covers, and a monotonic
 /// `id`. A cache point is never updated, and a read selects the highest `id`. A
 /// disposable, rebuildable accelerator, and never the source of truth.
@@ -267,16 +267,34 @@ pub struct BalanceProjection {
     pub id: i64,
     /// Account (base id plus subaccount) this cache point is for.
     pub account: AccountId,
-    /// The cached balance, with the asset it is in. It is the sum of the delta
-    /// of every committed transfer for this `(account, asset)`, with a commit
-    /// time at or before `watermark`.
+    /// What this cache point caches.
+    pub point: BalanceCachePoint,
+}
+
+/// The value a cache point holds, before a store mints its id.
+///
+/// The three amounts are all in the asset of the cache point. They are grouped
+/// because an append takes all three and one asset: three bare [`Amount`]
+/// parameters of the same type would let a caller swap two without a word from
+/// the compiler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceCachePoint {
+    /// The cached balance. It is the sum of the delta of every committed
+    /// transfer for this `(account, asset)`, with a commit time at or before
+    /// `watermark`.
     pub balance: Amount,
+    /// Gross debit over the same window, as a magnitude. Monotonic: a later
+    /// cache point never reports less, because nothing decrements a turnover.
+    pub debit_total: Amount,
+    /// Gross credit over the same window, as a magnitude, and monotonic for the
+    /// same reason.
+    pub credit_total: Amount,
     /// Commit-time cutoff (unix millis) the snapshot covers. A read folds in
     /// committed transfers with a commit time strictly greater than this.
     pub watermark: i64,
 }
 
-/// Append-only balance cache points (ADR-0019). A disposable, rebuildable read
+/// Append-only balance cache points (ADR-0013). A disposable, rebuildable read
 /// accelerator. The append-only postings stay the source of truth, and the
 /// validate-time balance check never reads this. A cache point is only ever
 /// appended and never updated. A read takes the one closest to the target time,
@@ -289,8 +307,7 @@ pub trait BalanceProjectionStore: Send + Sync {
     async fn append_balance_projection(
         &self,
         account: &AccountId,
-        balance: Amount,
-        watermark: i64,
+        point: BalanceCachePoint,
     ) -> Result<(), StoreError>;
 
     /// Fetch the cache point for `(account, asset)` closest to `as_of`. That is
@@ -410,6 +427,15 @@ pub enum CommitRejection {
         /// The positive balance that would result.
         projected: Cent,
     },
+    /// The projected balance of a clearing account would not be zero.
+    NotCleared {
+        /// The account that would hold a balance.
+        account: AccountId,
+        /// The asset involved.
+        asset: AssetId,
+        /// The balance that would be left behind.
+        projected: Cent,
+    },
 }
 
 /// Outcome of an atomic [`CommitStore::commit_transition`].
@@ -443,7 +469,7 @@ pub enum TransitionRejection {
 /// This is what replaces the multi-primitive reserve → finalize saga and its
 /// write-ahead recovery. Each method is all-or-nothing, so a crash leaves no
 /// half-applied state to reconcile. The stateful guards are also strict rather
-/// than best-effort (ADR-0023, which supersedes ADR-0003).
+/// than best-effort (ADR-0015, which supersedes the dumb-storage saga recovery).
 #[async_trait]
 pub trait CommitStore: Send + Sync {
     /// Open one transaction over the store.
@@ -452,7 +478,7 @@ pub trait CommitStore: Send + Sync {
     /// three methods below are the sequence, and they are the same sequence for
     /// every backend, so each one is provided here rather than copied into each
     /// implementation. A backend with a cheaper way to apply a whole transfer,
-    /// a sharded one for instance, may still override them (ADR-0023 keeps that
+    /// a sharded one for instance, may still override them (ADR-0015 keeps that
     /// route open).
     async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>, StoreError>;
 

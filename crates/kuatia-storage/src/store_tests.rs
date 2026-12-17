@@ -45,6 +45,19 @@ where
     ))
 }
 
+/// Split a signed test value into the side it lands on and its magnitude, the
+/// way a stored row comes back. The fixtures here state a signed number,
+/// because that is what an amount column keeps.
+fn leg(asset: u32, value: Cent) -> (Side, Amount) {
+    if value.is_negative() {
+        let magnitude = value
+            .checked_neg()
+            .expect("a test value is not the backing minimum");
+        return (Side::Debit, money(asset, magnitude));
+    }
+    (Side::Credit, money(asset, value))
+}
+
 fn make_posting(
     transfer_hash: [u8; 32],
     index: u16,
@@ -52,14 +65,16 @@ fn make_posting(
     asset: u32,
     value: i64,
 ) -> Posting {
-    Posting::new(
-        PostingId {
+    let (side, amount) = leg(asset, Cent::from(value));
+    Posting {
+        id: PostingId {
             transfer: TransferId(transfer_hash),
             index,
         },
-        AccountId::new(owner),
-        money(asset, value),
-    )
+        owner: AccountId::new(owner),
+        side,
+        amount,
+    }
 }
 
 fn make_posting_sub(
@@ -70,29 +85,23 @@ fn make_posting_sub(
     asset: u32,
     value: i64,
 ) -> Posting {
-    Posting::new(
-        PostingId {
+    let (side, amount) = leg(asset, Cent::from(value));
+    Posting {
+        id: PostingId {
             transfer: TransferId(transfer_hash),
             index,
         },
-        AccountId::with_sub(owner, sub),
-        money(asset, value),
-    )
+        owner: AccountId::with_sub(owner, sub),
+        side,
+        amount,
+    }
 }
 
 fn make_envelope_with_book(book: BookId) -> (Envelope, TransferId) {
     let t = EnvelopeBuilder::new()
         .creates(vec![
-            NewPosting {
-                owner: AccountId::new(1),
-                amount: money(1, Cent::from(100)),
-                payer: None,
-            },
-            NewPosting {
-                owner: AccountId::new(99),
-                amount: money(1, Cent::from(-100)),
-                payer: None,
-            },
+            NewPosting::new(AccountId::new(1), Side::Credit, money(1, Cent::from(100))),
+            NewPosting::new(AccountId::new(99), Side::Debit, money(1, Cent::from(100))),
         ])
         .book(book)
         .build();
@@ -106,16 +115,8 @@ fn make_envelope_with_book(book: BookId) -> (Envelope, TransferId) {
 fn make_envelope() -> (Envelope, TransferId) {
     let t = EnvelopeBuilder::new()
         .creates(vec![
-            NewPosting {
-                owner: AccountId::new(1),
-                amount: money(1, Cent::from(100)),
-                payer: None,
-            },
-            NewPosting {
-                owner: AccountId::new(99),
-                amount: money(1, Cent::from(-100)),
-                payer: None,
-            },
+            NewPosting::new(AccountId::new(1), Side::Credit, money(1, Cent::from(100))),
+            NewPosting::new(AccountId::new(99), Side::Debit, money(1, Cent::from(100))),
         ])
         .build();
     // Use a fixed TransferId: a store test needs no content address.
@@ -177,11 +178,7 @@ async fn commit_as(
         .creates(
             create
                 .iter()
-                .map(|p| NewPosting {
-                    owner: p.owner,
-                    amount: money(p.asset().0, internals::cent(&p.amount)),
-                    payer: None,
-                })
+                .map(|p| NewPosting::new(p.owner, p.side, p.amount.clone()))
                 .collect(),
         )
         .book(book)
@@ -248,15 +245,14 @@ async fn commit_record(
         .creates()
         .iter()
         .enumerate()
-        .map(|(i, np)| {
-            Posting::new(
-                PostingId {
-                    transfer: tid,
-                    index: i as u16,
-                },
-                np.owner,
-                np.amount.clone(),
-            )
+        .map(|(i, np)| Posting {
+            id: PostingId {
+                transfer: tid,
+                index: i as u16,
+            },
+            owner: np.owner,
+            side: np.side,
+            amount: np.amount.clone(),
         })
         .collect();
     commit_as(store, tid, &[], &create, created_at, envelope.book()).await;
@@ -609,7 +605,7 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
 
 /// An envelope that consumes a whole live set and creates one posting folds
 /// that set, and one that creates nothing empties it. A compaction of an
-/// account whose postings net to zero is the second shape (ADR-0032), and the
+/// account whose postings net to zero is the second shape (ADR-0024), and the
 /// store has to apply it like any other commit: the consumed rows leave the
 /// live index and stay in the immutable one.
 pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'static)) {
@@ -719,7 +715,7 @@ pub async fn live_posting_count_counts_one_account_and_asset(store: &(impl Store
 
 /// `live_balance` agrees with a sum of the same live postings in Rust, and
 /// keeps assets and subaccounts apart. This is the differential check on the
-/// backends that push the sum into the database (ADR-0024). The oracle is the
+/// backends that push the sum into the database (ADR-0016). The oracle is the
 /// `get_postings_by_account` plus `Cent::checked_sum` path the ledger used
 /// before.
 pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
@@ -769,7 +765,8 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
             )
             .await
             .unwrap();
-        let expected = Cent::checked_sum(live.iter().map(|p| internals::cent(&p.amount))).unwrap();
+        let expected =
+            Cent::checked_sum(live.iter().map(|p| internals::cent(&p.signed()))).unwrap();
         assert_eq!(
             store.live_balance(&account, &asset).await.unwrap(),
             money(asset.0, expected),
@@ -836,11 +833,11 @@ pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
     let create = vec![make_posting(tid.0, 0, 8, 1, 100)];
     let envelope = EnvelopeBuilder::new()
         .consumes(vec![consumed])
-        .creates(vec![NewPosting {
-            owner: AccountId::new(8),
-            amount: money(1, Cent::from(100)),
-            payer: None,
-        }])
+        .creates(vec![NewPosting::new(
+            AccountId::new(8),
+            Side::Credit,
+            money(1, Cent::from(100)),
+        )])
         .build();
     let involved = [AccountId::new(8), AccountId::new(7)];
     for id in involved {
@@ -1375,6 +1372,85 @@ pub async fn commit_atomic_rejects_surplus(store: &(impl Store + 'static)) {
     assert_eq!(state_of(store, create.id).await, PostingState::Missing);
 }
 
+/// The clearing rule is re-checked inside the commit transaction, like the
+/// floor and the ceiling. A snapshot-time validation cannot be the only guard:
+/// a concurrent entry could leave value behind between the read and the apply.
+pub async fn commit_atomic_rejects_an_uncleared_balance(store: &(impl Store + 'static)) {
+    store
+        .create_account(make_account(1, AccountFlags::BALANCE_MUST_NET_TO_ZERO))
+        .await
+        .unwrap();
+    let tid = TransferId([0x2F; 32]);
+    let create = make_posting(tid.0, 0, 1, 1, 30);
+    let outcome = store
+        .commit_envelope(CommitRequest {
+            transfer_id: tid,
+            consume: &[],
+            create: std::slice::from_ref(&create),
+            record: TransferRecord {
+                envelope: EnvelopeBuilder::new().build(),
+                receipt: Receipt { transfer_id: tid },
+                created_at: 1000,
+            },
+            involved: &[AccountId::new(1)],
+            event: committed_event(tid),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        CommitOutcome::Rejected(CommitRejection::NotCleared {
+            account,
+            projected,
+            ..
+        }) if account == AccountId::new(1) && projected == Cent::from(30)
+    ));
+    assert!(store.get_transfer(&tid).await.unwrap().is_none());
+    assert_eq!(state_of(store, create.id).await, PostingState::Missing);
+}
+
+/// Value passes through a clearing account inside one entry. A credit in and a
+/// debit out net to zero, so the same transfer that fills it empties it and the
+/// guard stays quiet.
+pub async fn commit_atomic_lets_value_pass_through_a_clearing_account(
+    store: &(impl Store + 'static),
+) {
+    store
+        .create_account(make_account(1, AccountFlags::BALANCE_MUST_NET_TO_ZERO))
+        .await
+        .unwrap();
+    // A balance answers in an asset, so the read below needs the registry row.
+    store.create_asset(seed_asset(1)).await.unwrap();
+    let tid = TransferId([0x3F; 32]);
+    let create = [
+        make_posting(tid.0, 0, 1, 1, 30),
+        make_posting(tid.0, 1, 1, 1, -30),
+    ];
+    let outcome = store
+        .commit_envelope(CommitRequest {
+            transfer_id: tid,
+            consume: &[],
+            create: &create,
+            record: TransferRecord {
+                envelope: EnvelopeBuilder::new().build(),
+                receipt: Receipt { transfer_id: tid },
+                created_at: 1000,
+            },
+            involved: &[AccountId::new(1)],
+            event: committed_event(tid),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    assert_eq!(
+        store
+            .live_balance(&AccountId::new(1), &AssetId::new(1))
+            .await
+            .unwrap(),
+        money(1, 0)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // LedgerTx (the transaction a commit runs in) tests
 // ---------------------------------------------------------------------------
@@ -1588,11 +1664,7 @@ impl BatchLeg {
             .creates(
                 self.create
                     .iter()
-                    .map(|p| NewPosting {
-                        owner: p.owner,
-                        amount: p.amount.clone(),
-                        payer: None,
-                    })
+                    .map(|p| NewPosting::new(p.owner, p.side, p.amount.clone()))
                     .collect(),
             )
             .build();
@@ -2157,7 +2229,7 @@ fn make_asset(id: u32, code: &str, decimals: u8) -> Asset {
 }
 
 /// An asset for a test that only needs one to exist. The code comes from the id
-/// because a code is unique (ADR-0030). A fixed one would collide the moment a
+/// because a code is unique (ADR-0022). A fixed one would collide the moment a
 /// test seeds two assets.
 fn seed_asset(id: u32) -> Asset {
     make_asset(id, &format!("T{id}"), 2)
@@ -2283,12 +2355,28 @@ pub async fn balance_projection_absent_is_none(store: &(impl Store + 'static)) {
     assert!(got.is_none());
 }
 
-/// An appended cache point round-trips: value and watermark come back intact
-/// and carry a store-minted id.
+/// A cache point for `(account, asset)` with the three amounts and a watermark.
+fn cache_point(
+    asset: u32,
+    balance: i64,
+    debit: i64,
+    credit: i64,
+    watermark: i64,
+) -> BalanceCachePoint {
+    BalanceCachePoint {
+        balance: money(asset, balance),
+        debit_total: money(asset, debit),
+        credit_total: money(asset, credit),
+        watermark,
+    }
+}
+
+/// An appended cache point round-trips: the balance, both turnover totals and
+/// the watermark come back intact and carry a store-minted id.
 pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'static)) {
     store.create_asset(seed_asset(1)).await.unwrap();
     store
-        .append_balance_projection(&AccountId::new(1), money(1, 1234), 500)
+        .append_balance_projection(&AccountId::new(1), cache_point(1, 1234, 400, 1634, 500))
         .await
         .unwrap();
     let got = store
@@ -2297,9 +2385,29 @@ pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'st
         .unwrap()
         .unwrap();
     assert_eq!(got.account, AccountId::new(1));
-    assert_eq!(got.balance.asset_id(), AssetId::new(1));
-    assert_eq!(got.balance, money(1, 1234));
-    assert_eq!(got.watermark, 500);
+    assert_eq!(got.point.balance.asset_id(), AssetId::new(1));
+    assert_eq!(got.point.balance, money(1, 1234));
+    assert_eq!(got.point.watermark, 500);
+}
+
+/// The turnover pair is stored beside the balance and read back with it. The
+/// two totals are gross, so neither is the balance and the balance is their
+/// difference only when nothing was spent twice over.
+pub async fn balance_projection_carries_the_turnover(store: &(impl Store + 'static)) {
+    store.create_asset(seed_asset(1)).await.unwrap();
+    store
+        .append_balance_projection(&AccountId::new(2), cache_point(1, -250, 900, 650, 700))
+        .await
+        .unwrap();
+    let got = store
+        .get_closest_balance_projection(&AccountId::new(2), &AssetId::new(1), i64::MAX)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.point.debit_total, money(1, 900));
+    assert_eq!(got.point.credit_total, money(1, 650));
+    assert_eq!(got.point.debit_total.asset_id(), AssetId::new(1));
+    assert_eq!(got.point.credit_total.asset_id(), AssetId::new(1));
 }
 
 /// Append-only cache points. `get_closest` returns the freshest one at or
@@ -2310,7 +2418,7 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
     let asset = AssetId::new(1);
     store.create_asset(seed_asset(1)).await.unwrap();
     store
-        .append_balance_projection(&acc, money(1, 100), 200)
+        .append_balance_projection(&acc, cache_point(1, 100, 0, 100, 200))
         .await
         .unwrap();
     let first = store
@@ -2320,7 +2428,7 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         .unwrap();
 
     store
-        .append_balance_projection(&acc, money(1, 300), 400)
+        .append_balance_projection(&acc, cache_point(1, 300, 0, 300, 400))
         .await
         .unwrap();
 
@@ -2334,8 +2442,8 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         latest.id > first.id,
         "cache-point id must increase on append"
     );
-    assert_eq!(latest.balance, money(1, 300));
-    assert_eq!(latest.watermark, 400);
+    assert_eq!(latest.point.balance, money(1, 300));
+    assert_eq!(latest.point.watermark, 400);
 
     // As of a time between them, the watermark-400 point is excluded (it would
     // cover transfers after as_of), so the watermark-200 point is returned.
@@ -2344,8 +2452,8 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(earlier.balance, money(1, 100));
-    assert_eq!(earlier.watermark, 200);
+    assert_eq!(earlier.point.balance, money(1, 100));
+    assert_eq!(earlier.point.watermark, 200);
 
     // As of before any cache point, none is returned.
     let none = store
@@ -2414,6 +2522,8 @@ macro_rules! store_tests {
             commit_atomic_rejects_closed,
             commit_atomic_rejects_overdraft,
         commit_atomic_rejects_surplus,
+            commit_atomic_rejects_an_uncleared_balance,
+            commit_atomic_lets_value_pass_through_a_clearing_account,
             // CommitStore (atomic batch)
             commit_batch_applies_every_request,
             commit_batch_chains_a_funded_account,
@@ -2451,6 +2561,7 @@ macro_rules! store_tests {
             // BalanceProjectionStore
             balance_projection_absent_is_none,
             balance_projection_append_and_get_closest,
+            balance_projection_carries_the_turnover,
             balance_projection_closest_at_or_before_as_of,
         );
     };

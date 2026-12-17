@@ -130,6 +130,13 @@ impl SqlStore {
                 "016_transfer_accounts_time",
                 Migration::Shared(include_str!("migrations/016_transfer_accounts_time.sql")),
             ),
+            (
+                "017_turnover",
+                Migration::PerDialect {
+                    postgres: include_str!("migrations/017_turnover.postgres.sql"),
+                    sqlite: include_str!("migrations/017_turnover.sqlite.sql"),
+                },
+            ),
         ];
 
         for (name, migration) in migrations {

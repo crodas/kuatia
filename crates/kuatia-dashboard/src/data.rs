@@ -19,7 +19,7 @@ use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
 use kuatia_core::{
     Account, AccountId, Amount, Asset, AssetId, DEFAULT_BOOK, Envelope, NewPosting, Posting,
-    PostingId, PostingState, REFERENCE_KEY, is_compaction,
+    PostingId, PostingState, REFERENCE_KEY, Side, is_compaction,
 };
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{TransferQuery, TransferRecord};
@@ -90,17 +90,17 @@ pub enum EntryLineKind {
     Spend,
     /// A created posting with a payer: the destination side of a movement.
     Receive,
-    /// A created posting with no payer and a positive value, returned to the
-    /// account that was debited. The record cannot tell this apart from the
+    /// A created credit leg with no payer, returned to the account that was
+    /// debited. The record cannot tell this apart from the
     /// output of a movement whose `from` and `to` are the same account.
     Change,
-    /// A created posting with no payer and a negative value. An account that
-    /// permits overdraft takes on this position to fund a shortfall, and it is
-    /// also the whole debit side of a deposit.
+    /// A created debit leg with no payer. An account that permits overdraft
+    /// takes this leg to fund a shortfall, and it is also the whole debit side
+    /// of a deposit.
     Offset,
     /// The one created posting of a compaction, which is the net of the live
-    /// postings the same entry consumed. Of either sign, so it reads as neither
-    /// change nor an offset position.
+    /// postings the same entry consumed. It lands on either side, so it reads
+    /// as neither change nor an offset position.
     Netted,
 }
 
@@ -112,9 +112,8 @@ pub struct EntryLineDto {
     pub posting: String,
     pub owner: AccountId,
     pub label: Option<&'static str>,
-    /// Signed, exactly as the posting holds it. The HTML prints the magnitude
-    /// because `side` already carries the direction, and a client that reads
-    /// this field gets the value of the record itself.
+    /// The magnitude, exactly as the posting holds it. `side` above carries the
+    /// direction, so a client reads a quantity here and never a sign.
     pub amount: Amount,
     pub payer: Option<AccountId>,
     pub payer_label: Option<&'static str>,
@@ -308,47 +307,41 @@ fn metadata_pairs(envelope: &Envelope, reference_shown: bool) -> Vec<MetadataPai
 
 /// Classify a created posting from the shape the resolver gave it. A payer is
 /// set only for a movement output between two accounts. Change and offset
-/// differ by sign alone, and a compaction's net posting can take either sign,
-/// so only the entry it belongs to can tell it apart from those two.
+/// differ by side alone, and a compaction's net posting can land on either
+/// side, so only the entry it belongs to can tell it apart from those two.
 fn created_kind(posting: &NewPosting, compaction: bool) -> EntryLineKind {
     match posting.payer {
         _ if compaction => EntryLineKind::Netted,
         Some(_) => EntryLineKind::Receive,
-        None if posting.amount.is_negative() => EntryLineKind::Offset,
+        None if posting.side.is_debit() => EntryLineKind::Offset,
         None => EntryLineKind::Change,
     }
 }
 
-/// The column a line belongs in. A consume of a positive posting and a create
-/// of a negative one both take value out of an account, so both are debits.
+/// The column a line belongs in. Consuming a credit leg takes value out of an
+/// account, and so does creating a debit leg, so both are debits of the entry.
+/// A line's own [`Side`] therefore flips when the entry consumes it.
 ///
 /// The two column totals are equal only as a consequence of per-asset
-/// conservation. Take `P` and `N` as the positive and negative sums of each
-/// side. Then `debits - credits` is
-/// `(P_consumed - N_consumed) - (P_created - N_created)`, which
-/// `sum(consumed) == sum(created)` makes zero.
-fn entry_side(consumed: bool, amount: &Amount) -> EntrySide {
-    match (consumed, amount.is_negative()) {
-        (true, false) | (false, true) => EntrySide::Debit,
-        (true, true) | (false, false) => EntrySide::Credit,
+/// conservation, which compares the signed sums of the two sides of the
+/// envelope.
+fn entry_side(consumed: bool, side: Side) -> EntrySide {
+    match (consumed, side) {
+        (true, Side::Credit) | (false, Side::Debit) => EntrySide::Debit,
+        (true, Side::Debit) | (false, Side::Credit) => EntrySide::Credit,
     }
 }
 
-/// Sum the magnitudes of one column. The column carries the direction, so a
-/// negative line adds its absolute value.
+/// Sum one column. Every line carries a magnitude, because the column already
+/// names the direction.
 fn magnitude_sum<'a>(
     asset: &Arc<Asset>,
     lines: impl Iterator<Item = &'a EntryLineDto>,
 ) -> Result<Amount, ApiError> {
     let mut total = Amount::zero(Arc::clone(asset));
     for line in lines {
-        let magnitude = if line.amount.is_negative() {
-            line.amount.checked_neg().map_err(ApiError::from_display)?
-        } else {
-            line.amount.clone()
-        };
         total = total
-            .checked_add(&magnitude)
+            .checked_add(&line.amount)
             .map_err(ApiError::from_display)?;
     }
     Ok(total)
@@ -376,7 +369,7 @@ fn entry_dto(
             ))
         })?;
         lines.push(EntryLineDto {
-            side: entry_side(true, &posting.amount),
+            side: entry_side(true, posting.side),
             kind: EntryLineKind::Spend,
             posting: posting_id(id),
             owner: posting.owner,
@@ -395,7 +388,7 @@ fn entry_dto(
             index: index as u16,
         };
         lines.push(EntryLineDto {
-            side: entry_side(false, &posting.amount),
+            side: entry_side(false, posting.side),
             kind: created_kind(posting, is_compaction(envelope)),
             posting: posting_id(&id),
             owner: posting.owner,
@@ -687,7 +680,7 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use kuatia_core::{
-        BookId, COMPACTION_KEY, EnvelopeBuilder, Metadata, Receipt, TransferId, ValueDate,
+        BookId, COMPACTION_KEY, EnvelopeBuilder, Metadata, Receipt, Side, TransferId, ValueDate,
     };
 
     fn pyg() -> Arc<Asset> {
@@ -703,22 +696,26 @@ mod tests {
     }
 
     fn created(owner: i64, value: i64, asset: &Arc<Asset>, payer: Option<i64>) -> NewPosting {
+        let (side, magnitude) =
+            Side::split(&amount(value, asset)).expect("a test value fits the backing");
         NewPosting {
             owner: AccountId::new(owner),
-            amount: amount(value, asset),
+            side,
+            amount: magnitude,
             payer: payer.map(AccountId::new),
         }
     }
 
     fn consumed(owner: i64, value: i64, asset: &Arc<Asset>, index: u16) -> Posting {
-        Posting::new(
+        Posting::from_signed(
             PostingId {
                 transfer: TransferId([index as u8; 32]),
                 index,
             },
             AccountId::new(owner),
-            amount(value, asset),
+            &amount(value, asset),
         )
+        .expect("a test value fits the backing")
     }
 
     fn record(consumes: Vec<PostingId>, creates: Vec<NewPosting>) -> TransferRecord {

@@ -484,11 +484,10 @@ mod tests {
     }
 
     fn np(owner: AccountId, asset: u32, value: i64) -> NewPosting {
-        NewPosting {
-            owner,
-            amount: money_of(asset, value),
-            payer: None,
-        }
+        let signed = money_of(asset, value);
+        let (side, amount) =
+            kuatia_core::Side::split(&signed).expect("a test value fits the backing");
+        NewPosting::new(owner, side, amount)
     }
 
     #[test]

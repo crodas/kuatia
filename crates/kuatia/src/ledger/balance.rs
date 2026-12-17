@@ -1,5 +1,5 @@
 //! Balances: the authoritative live-posting sum, the everyday cached read, and
-//! the append-only cache points that keep that read fast (ADR-0012, ADR-0019).
+//! the append-only cache points that keep that read fast (ADR-0007, ADR-0013).
 //!
 //! One concept, two computation strategies that must agree:
 //!
@@ -20,23 +20,23 @@
 //! derives the authoritative value again to check it against a cache point.
 //!
 //! Balances are always computed in Rust with checked arithmetic and are never
-//! summed across subaccounts (ADR-0012).
+//! summed across subaccounts (ADR-0007).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tracing::instrument;
 
 use kuatia_core::internals;
 use kuatia_core::internals::Cent;
-use kuatia_core::{AccountId, Amount, Asset, AssetId, PostingId};
-use kuatia_storage::store::{Store, TransferQuery, TransferRecord};
+use kuatia_core::{AccountId, Amount, Asset, AssetId, Posting, PostingId, Totals, is_compaction};
+use kuatia_storage::store::{BalanceCachePoint, Store, TransferQuery, TransferRecord};
 
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
 
 /// A single subaccount's balance. Balances are always reported per subaccount
-/// and never summed across them (ADR-0012).
+/// and never summed across them (ADR-0007).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SubAccountBalance {
     /// The subaccount this balance belongs to.
@@ -46,37 +46,71 @@ pub struct SubAccountBalance {
 }
 
 // ---------------------------------------------------------------------------
-// Cache-point internals (ADR-0019): fold committed-transfer deltas onto a
+// Cache-point internals (ADR-0013): fold committed-transfer deltas onto a
 // snapshot. Private to this module; the read/reconcile entry points are on
 // `Ledger` below.
 // ---------------------------------------------------------------------------
 
-/// Fold the per-`(account, asset)` delta of a set of committed transfers. That
-/// delta is `Σ created(+) − Σ consumed(−)`, over the postings `account` owns in
-/// `asset`. Also count how many such postings (credits plus debits) were seen.
-/// Consumed postings are resolved from the immutable table, because the
-/// envelope carries only their ids. All arithmetic is checked, in Rust.
+/// What a window of committed transfers did to one `(account, asset)`.
+///
+/// `delta` is the signed net the balance moves by. `debit` and `credit` are the
+/// gross flow: what a counterparty paid in, and what the account paid out.
+///
+/// The two sides of an envelope are not the two sides of the book, so the legs
+/// cannot be counted one by one. Consuming a posting of 100 to pay 30 would
+/// read as a debit of 100 and a credit of 70 in change, and folding a live set
+/// would read as traffic although compaction moves no money. Both inflate the
+/// figure with mechanics the account never transacted.
+///
+/// So the credit side counts only the legs that face a counterparty, and the
+/// debit side is whatever those leave to explain:
+///
+/// - A created credit leg counts as a credit when it carries a `payer`, which
+///   is what marks it as the destination of a movement rather than change or a
+///   fold.
+/// - A consumed debit leg counts as a credit too. Removing a debit returns
+///   value, which is how a reversal undoes the debit side of an entry.
+/// - The debit side is `credit − delta`. An account's balance can only rise by
+///   a credit, so whatever the credits do not account for went out.
+/// - A compaction is skipped. It consumes a live set and creates its net, so it
+///   is balance neutral by construction and no part of it is flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Fold {
+    /// The signed net.
+    pub delta: Cent,
+    /// Gross debit over the window, as a magnitude.
+    pub debit: Cent,
+    /// Gross credit over the window, as a magnitude.
+    pub credit: Cent,
+    /// How many legs were seen, which is what the snapshot interval counts.
+    pub count: u64,
+}
+
+impl Fold {
+    const ZERO: Self = Self {
+        delta: Cent::ZERO,
+        debit: Cent::ZERO,
+        credit: Cent::ZERO,
+        count: 0,
+    };
+}
+
+/// Fold a set of committed transfers into the [`Fold`] for one
+/// `(account, asset)`.
+///
+/// Consumed postings are resolved from the immutable table in one batch,
+/// because an envelope carries only their ids. Each record is then measured on
+/// its own, because the flow of an entry is a property of that entry. All
+/// arithmetic is checked, in Rust.
 async fn fold_account_delta(
     store: &dyn Store,
     account: &AccountId,
     asset: &AssetId,
     records: &[TransferRecord],
-) -> Result<(Cent, u64), LedgerError> {
-    let mut delta = Cent::ZERO;
-    let mut count: u64 = 0;
-
-    // Created side (credits): the envelope carries owner/asset/value directly.
-    for record in records {
-        for np in record.envelope.creates() {
-            if np.owner == *account && np.asset() == *asset {
-                delta = delta.checked_add(internals::cent(&np.amount))?;
-                count += 1;
-            }
-        }
-    }
-
-    // Consumed side (debits): gather every consumed id across the window, resolve
-    // the postings in one batch, and subtract those owned by this (account, asset).
+) -> Result<Fold, LedgerError> {
+    // One batch read for every consumed id across the window. An id can repeat
+    // across records only if the same posting were spent twice, which the
+    // commit guard forbids, so the map is keyed once per id.
     let mut consumed_ids: Vec<PostingId> = Vec::new();
     let mut seen: HashSet<PostingId> = HashSet::new();
     for record in records {
@@ -86,30 +120,68 @@ async fn fold_account_delta(
             }
         }
     }
+    let mut spent: HashMap<PostingId, Posting> = HashMap::new();
     if !consumed_ids.is_empty() {
         for posting in store.get_postings(&consumed_ids).await? {
-            if posting.owner == *account && posting.asset() == *asset {
-                delta = delta.checked_sub(internals::cent(&posting.amount))?;
-                count += 1;
-            }
+            spent.insert(posting.id, posting);
         }
     }
 
-    Ok((delta, count))
+    let mut fold = Fold::ZERO;
+    for record in records {
+        let mut entry_delta = Cent::ZERO;
+        let mut entry_credit = Cent::ZERO;
+
+        for np in record.envelope.creates() {
+            if np.owner != *account || np.asset() != *asset {
+                continue;
+            }
+            entry_delta = entry_delta.checked_add(internals::cent(&np.signed()))?;
+            fold.count += 1;
+            if np.side.is_credit() && np.payer.is_some() {
+                entry_credit = entry_credit.checked_add(internals::cent(&np.amount))?;
+            }
+        }
+        for id in record.envelope.consumes() {
+            let Some(posting) = spent.get(id) else {
+                continue;
+            };
+            if posting.owner != *account || posting.asset() != *asset {
+                continue;
+            }
+            // A consumed posting is a deleted leg, so its own side still signs
+            // it and the subtraction removes it.
+            entry_delta = entry_delta.checked_sub(internals::cent(&posting.signed()))?;
+            fold.count += 1;
+            if posting.side.is_debit() {
+                entry_credit = entry_credit.checked_add(internals::cent(&posting.amount))?;
+            }
+        }
+
+        fold.delta = fold.delta.checked_add(entry_delta)?;
+        if is_compaction(&record.envelope) {
+            continue;
+        }
+        fold.credit = fold.credit.checked_add(entry_credit)?;
+        fold.debit = fold
+            .debit
+            .checked_add(entry_credit.checked_sub(entry_delta)?)?;
+    }
+
+    Ok(fold)
 }
 
 /// Load the committed transfers that `account` takes part in, with a commit
-/// time in `[from_ts, to_ts)`, where both bounds are optional. Then fold their
-/// `(account, asset)` delta and their credit and debit count. `from_ts == None`
-/// spans from the first transfer; `to_ts == None` spans to the newest committed
-/// one.
+/// time in `[from_ts, to_ts)`, where both bounds are optional. Then fold them
+/// into the [`Fold`] for that `(account, asset)`. `from_ts == None` spans from
+/// the first transfer; `to_ts == None` spans to the newest committed one.
 async fn fold_tail(
     store: &dyn Store,
     account: &AccountId,
     asset: &AssetId,
     from_ts: Option<i64>,
     to_ts: Option<i64>,
-) -> Result<(Cent, u64), LedgerError> {
+) -> Result<Fold, LedgerError> {
     let query = TransferQuery {
         account: Some(account.id),
         sub: Some(account.sub),
@@ -136,7 +208,7 @@ async fn fold_tail(
 ///
 /// The guard lives in the shared `balance_projection` rows and not in process
 /// memory. So it dedups across every ledger instance, it survives a restart,
-/// and it needs no lease, lock or CAS (ADR-0019). `debounce_ms == 0` disables
+/// and it needs no lease, lock or CAS (ADR-0013). `debounce_ms == 0` disables
 /// it, and the reconcile path forces an append whatever it is set to.
 pub(super) async fn append_cache_point(
     store: &dyn Store,
@@ -150,21 +222,28 @@ pub(super) async fn append_cache_point(
     let closest = store
         .get_closest_balance_projection(account, &asset.id, new_watermark)
         .await?;
-    let (snapshot, from_ts) = match closest {
+    let (snapshot, from_ts): (Fold, Option<i64>) = match closest {
         // Storage-based debounce: a cache point within `debounce_ms` below the
         // target already shortens the tail enough, so skip the fold. This is what
         // collapses a per-read fan-out into at most one fold per debounce window.
-        Some(p) if new_watermark.saturating_sub(p.watermark) < debounce_ms => return Ok(()),
+        Some(p) if new_watermark.saturating_sub(p.point.watermark) < debounce_ms => {
+            return Ok(());
+        }
         // A cache point already covers this watermark: nothing to add. (Also the
         // debounce == 0 stop, so an exact-or-newer watermark is never duplicated.)
-        Some(p) if p.watermark >= new_watermark => return Ok(()),
+        Some(p) if p.point.watermark >= new_watermark => return Ok(()),
         Some(p) => (
-            internals::cent(&p.balance),
-            Some(p.watermark.saturating_add(1)),
+            Fold {
+                delta: internals::cent(&p.point.balance),
+                debit: internals::cent(&p.point.debit_total),
+                credit: internals::cent(&p.point.credit_total),
+                count: 0,
+            },
+            Some(p.point.watermark.saturating_add(1)),
         ),
-        None => (Cent::ZERO, None),
+        None => (Fold::ZERO, None),
     };
-    let (fold, count) = fold_tail(
+    let tail = fold_tail(
         store,
         account,
         &asset.id,
@@ -173,13 +252,16 @@ pub(super) async fn append_cache_point(
     )
     .await?;
     // Not enough new activity since the closest cache point to earn a new row.
-    if count < min_new {
+    if tail.count < min_new {
         return Ok(());
     }
-    let balance = internals::amount(asset, snapshot.checked_add(fold)?);
-    store
-        .append_balance_projection(account, balance, new_watermark)
-        .await?;
+    let point = BalanceCachePoint {
+        balance: internals::amount(Arc::clone(&asset), snapshot.delta.checked_add(tail.delta)?),
+        debit_total: internals::amount(Arc::clone(&asset), snapshot.debit.checked_add(tail.debit)?),
+        credit_total: internals::amount(asset, snapshot.credit.checked_add(tail.credit)?),
+        watermark: new_watermark,
+    };
+    store.append_balance_projection(account, point).await?;
     Ok(())
 }
 
@@ -211,7 +293,7 @@ impl Ledger {
         Ok(self.store.live_balance(account, asset).await?)
     }
 
-    /// The everyday balance read for one subaccount and asset (ADR-0019). It is
+    /// The everyday balance read for one subaccount and asset (ADR-0013). It is
     /// the closest cache point, at or before now, plus the folded tail of the
     /// transfers committed after its watermark. Always equal to
     /// [`balance_exact`](Ledger::balance_exact) at rest, and faster once a
@@ -245,22 +327,22 @@ impl Ledger {
             .await?;
         let value = match closest {
             Some(p) => {
-                let (tail, count) = fold_tail(
+                let tail = fold_tail(
                     self.store(),
                     account,
                     asset,
-                    Some(p.watermark.saturating_add(1)),
+                    Some(p.point.watermark.saturating_add(1)),
                     None,
                 )
                 .await?;
-                if count >= self.projection.snapshot_interval {
+                if tail.count >= self.projection.snapshot_interval {
                     self.spawn_append(
                         *account,
                         Arc::clone(&row),
                         self.projection.snapshot_interval,
                     );
                 }
-                internals::cent(&p.balance).checked_add(tail)?
+                internals::cent(&p.point.balance).checked_add(tail.delta)?
             }
             // No cache point: the authoritative live sum is O(live postings),
             // cheaper than folding the whole history. Bootstrap a cache point in
@@ -277,10 +359,101 @@ impl Ledger {
         Ok(internals::amount(row, value))
     }
 
+    /// The gross debit and credit of one `(account, asset)` over its whole
+    /// history.
+    ///
+    /// A balance says where an account stands. A turnover says how much passed
+    /// through it, which a balance cannot: an account that took in 10000 and
+    /// paid out 10000 stands at zero and is not idle. Both totals are
+    /// magnitudes and both are monotonic, because nothing decrements a
+    /// turnover.
+    ///
+    /// It counts what the account transacted and not which postings carried it.
+    /// A floored payer that spends a posting of 100 to pay 30 reports a debit
+    /// of 30, because the change of 70 never left the account, and a compaction
+    /// reports nothing at all, because folding a live set moves no money. Value
+    /// routed through a clearing account inside one entry does count on both
+    /// sides, because a counterparty stands on each.
+    ///
+    /// So the two totals face each other across the ledger: every debit of 30
+    /// has a credit of 30 against it. The mechanical figures, which are the
+    /// postings consumed and created, stay recoverable from the posting rows.
+    ///
+    /// It reads the cached cache point plus the folded tail, exactly as
+    /// [`balance`](Ledger::balance) does, and it stays bounded by one account
+    /// (ADR-0023).
+    pub async fn turnover(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+        asset: impl Into<AssetId>,
+    ) -> Result<Totals, LedgerError> {
+        let account = account.try_into().map_err(Into::into)?;
+        let asset = asset.into();
+        let row = self.asset_by_id(&asset).await?;
+        let closest = self
+            .store
+            .get_closest_balance_projection(&account, &asset, now_millis()?)
+            .await?;
+        let (snapshot, from_ts) = match &closest {
+            Some(p) => (
+                (
+                    internals::cent(&p.point.debit_total),
+                    internals::cent(&p.point.credit_total),
+                ),
+                Some(p.point.watermark.saturating_add(1)),
+            ),
+            None => ((Cent::ZERO, Cent::ZERO), None),
+        };
+        let tail = fold_tail(self.store(), &account, &asset, from_ts, None).await?;
+        Ok(Totals {
+            debit: internals::amount(Arc::clone(&row), snapshot.0.checked_add(tail.debit)?),
+            credit: internals::amount(row, snapshot.1.checked_add(tail.credit)?),
+        })
+    }
+
+    /// The balance of `account`, stated on the side the account is normally on.
+    ///
+    /// A signed balance is a net credit position: a credit leg signs positive
+    /// and a debit leg signs negative, so an account built from credits reads
+    /// positive and one built from debits reads negative. That is the arithmetic
+    /// the ledger needs and it is not how a report reads. A chart of accounts
+    /// states every balance as a positive figure on its own normal side, and
+    /// reports a figure on the other side as a contra balance.
+    ///
+    /// So this read orients the balance:
+    ///
+    /// - An account with [`CREDIT_NORMAL`](kuatia_core::AccountFlags::CREDIT_NORMAL) is normally net
+    ///   credited, and its signed balance already reads positive. It is
+    ///   returned as it stands.
+    /// - An account without the flag is debit normal, which is the default. It
+    ///   is normally net debited, so its signed balance reads negative, and the
+    ///   figure here is the negation.
+    ///
+    /// A negative figure from this read is therefore a contra balance: an
+    /// account standing on the side it does not normally stand on. The flag
+    /// enforces nothing, so nothing stops one.
+    ///
+    /// This reads [`balance`](Ledger::balance), so it carries the same cache
+    /// behaviour, and it stays bounded by one account (ADR-0023).
+    pub async fn balance_in_normal_side(
+        &self,
+        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
+        asset: impl Into<AssetId>,
+    ) -> Result<Amount, LedgerError> {
+        let account = account.try_into().map_err(Into::into)?;
+        let asset = asset.into();
+        let signed = self.balance_of(&account, &asset).await?;
+        let row = self.store.get_account(&account).await?;
+        if row.is_credit_normal() {
+            return Ok(signed);
+        }
+        Ok(signed.checked_neg()?)
+    }
+
     /// The balance as it stood at `as_of`, a commit instant in unix
     /// milliseconds. It is the closest cache point at or before `as_of`, plus
     /// the tail of the transfers committed after the watermark of that point.
-    /// That tail runs up to `as_of` (ADR-0019).
+    /// That tail runs up to `as_of` (ADR-0013).
     ///
     /// `as_of` is commit time and never the value date, because the commit
     /// clock watermarks the cache points a read folds against.
@@ -316,8 +489,10 @@ impl Ledger {
             .store
             .get_closest_balance_projection(account, asset, as_of)
             .await?;
-        let from_ts = closest.as_ref().map(|p| p.watermark.saturating_add(1));
-        let (tail, _) = fold_tail(
+        let from_ts = closest
+            .as_ref()
+            .map(|p| p.point.watermark.saturating_add(1));
+        let tail = fold_tail(
             self.store(),
             account,
             asset,
@@ -326,8 +501,8 @@ impl Ledger {
         )
         .await?;
         let value = match closest {
-            Some(p) => internals::cent(&p.balance).checked_add(tail)?,
-            None => tail,
+            Some(p) => internals::cent(&p.point.balance).checked_add(tail.delta)?,
+            None => tail.delta,
         };
         Ok(internals::amount(self.asset_by_id(asset).await?, value))
     }
@@ -338,7 +513,7 @@ impl Ledger {
     /// cached [`balance`](Ledger::balance), so every balance read takes one
     /// path. `sub == None` spans every subaccount of the base id of `account`;
     /// `Some(s)` restricts to that one. Balances are never summed across
-    /// subaccounts (ADR-0012).
+    /// subaccounts (ADR-0007).
     pub async fn balances(
         &self,
         account: impl TryInto<AccountId, Error: Into<LedgerError>>,
@@ -403,7 +578,7 @@ impl Ledger {
     /// List the non-closed subaccounts of a base account.
     ///
     /// This scans every account row and filters in memory, so it pays for the
-    /// subaccounts that were created and later closed (ADR-0012).
+    /// subaccounts that were created and later closed (ADR-0007).
     pub async fn list_subaccounts(
         &self,
         account: impl TryInto<AccountId, Error: Into<LedgerError>>,
@@ -471,7 +646,7 @@ impl Ledger {
             }
             // Compaction rides the same trigger, so the hot read path gains no
             // work and the count below runs once per grace window at most
-            // (ADR-0032).
+            // (ADR-0024).
             if let Err(err) = ledger.compact_if_fragmented(&account, &id).await {
                 tracing::warn!(?account, asset = ?id, error = %err, "posting compaction failed");
             }

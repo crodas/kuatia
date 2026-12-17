@@ -72,6 +72,7 @@ mod tests {
         EnvelopeBuilder::new()
             .creates(vec![NewPosting {
                 owner: AccountId::new(1),
+                side: Side::Credit,
                 amount: Amount::from((
                     100,
                     std::sync::Arc::new(Asset::new(AssetId::new(1), "USD", "$", 2)),

@@ -42,24 +42,24 @@ pub use projection::Projection;
 
 /// Default grace window (milliseconds) for the balance projection watermark. It
 /// is how far behind live a snapshot can advance, and it allows for the
-/// commit-to-visibility lag. See ADR-0019.
+/// commit-to-visibility lag. See ADR-0013.
 pub const DEFAULT_PROJECTION_GRACE_MS: i64 = 60_000;
 
 /// Default number of credits and debits that must accrue for a
 /// `(account, asset)` since its latest cache point, before a read appends a new
-/// one. See ADR-0019.
+/// one. See ADR-0013.
 pub const DEFAULT_SNAPSHOT_INTERVAL: u64 = 128;
 
 /// Default number of live postings one `(account, asset)` must hold before the
-/// projection's background task compacts them into one. See ADR-0032.
+/// projection's background task compacts them into one. See ADR-0024.
 pub const DEFAULT_COMPACTION_THRESHOLD: u64 = 128;
 
 /// Default cap on how many live postings one compaction consumes, which keeps
 /// the commit transaction bounded on an account nobody compacted for a long
-/// time. See ADR-0032.
+/// time. See ADR-0024.
 pub const DEFAULT_COMPACTION_LIMIT: usize = 512;
 
-/// How the balance projection maintains itself (ADR-0019). One type, because
+/// How the balance projection maintains itself (ADR-0013). One type, because
 /// these tune the cache alone. Correctness never depends on them, so a caller
 /// can ignore them entirely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub struct ProjectionConfig {
     /// shortens a read tail and adds rows.
     pub snapshot_interval: u64,
     /// Live postings one `(account, asset)` must hold before the same
-    /// background task compacts them (ADR-0032). `0` leaves compaction to
+    /// background task compacts them (ADR-0024). `0` leaves compaction to
     /// [`Ledger::compact`] alone.
     pub compaction_threshold: u64,
     /// Most live postings one compaction consumes. Repeated runs converge, so
