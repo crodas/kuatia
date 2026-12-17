@@ -9,7 +9,7 @@
 //!
 //! Run with:
 //! ```sh
-//! cargo run -p kuatia --example escrow
+//! cargo run -p kuatia --features sqlite --example escrow
 //! ```
 
 use kuatia::prelude::*;
@@ -57,6 +57,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for agreement in [sale, cancelled] {
         // An escrow account forbids overdraft. That is what makes releasing
         // more than was deposited impossible rather than merely wrong.
+        //
+        // Not the clearing rule: that pins a balance at zero, and escrow is
+        // value that must rest in the account between the deposit and the
+        // release. A clearing account is for value that passes straight
+        // through inside one transfer.
         ledger
             .create_account(Account::debit_must_not_exceed_credit(escrow_for(agreement)))
             .await?;

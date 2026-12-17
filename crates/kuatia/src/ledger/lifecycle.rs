@@ -32,7 +32,7 @@ impl Ledger {
     /// refused rather than created.
     ///
     /// Both balance constraints at once leave an account that can take part in
-    /// no transfer at all. The floor forbids a negative posting as well as a
+    /// no transfer at all. The floor forbids a debit leg as well as a
     /// negative balance, and the ceiling forbids a positive balance, so such an
     /// account can hold no posting of either sign.
     ///

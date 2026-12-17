@@ -335,7 +335,7 @@ async fn disjoint_transfers_all_commit_and_conserve() {
 
 /// An overdraft account, which carries no `DEBIT_MUST_NOT_EXCEED_CREDIT` flag,
 /// can be spent past its balance by several tasks at once. Every shortfall
-/// becomes a real negative posting, and never minted value. This asserts the
+/// becomes a real debit leg, and never minted value. This asserts the
 /// invariant that always holds: per-asset conservation, under a concurrent
 /// overdraft too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1261,7 +1261,7 @@ mod tests {
     fn subaccount_floor_is_segregated_from_base() {
         // Base (1,0) holds 100, but the overdraft-forbidding subaccount (1,7)
         // holds nothing. The base's balance must not rescue the subaccount: a
-        // negative posting on the subaccount is rejected on its own flags.
+        // debit leg on the subaccount is rejected on its own flags.
         let sub = AccountId::with_sub(1, 7);
         let envelope = Envelope {
             consumes: vec![],

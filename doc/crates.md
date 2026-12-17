@@ -11,6 +11,7 @@ dependencies (`sha2`, `serde`, `bitflags`).
 |--------|---------|
 | `types` | Domain model: all core types, binary serialization, and `AutoId` generator |
 | `validate` | `validate_and_plan()`: single entry point for invariant enforcement |
+| `totals` | `account_deltas()` and `gross_totals()`: what an envelope moves, per account and as a gross debit and credit per asset. The two sides of an envelope are not the two sides of the book, so this is what reports a deposit as 500 against 500 |
 | `hash` | Double-SHA-256 (Secure Hash Algorithm), canonical encoding helpers, transfer/account hashing |
 | `posting_selection` | Greedy largest-first posting selection for the intent layer |
 
@@ -30,18 +31,19 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `Scale` | Decimal places, for parsing and formatting a decimal string. Not stored and not public; an amount formats itself |
 | `Asset` | Registry row: `{ id, code, symbol, decimals }`. Written once, never updated (ADR-0020) |
 | `Amount` | A value with the `Arc<Asset>` it is denominated in, and the only money type on the public surface. Built by conversion, value first: `(500, usd)` is minor units, `("5.00", usd)` the written form, and each also takes `&usd`. Gives up `Display` at the asset's scale, checked arithmetic that refuses two assets, and `minor_units() -> i128` |
-| `Denominate` | `usd.amount("100.00")?` on an `Asset` or an `Arc<Asset>`: the same conversions from the asset's side. A trait, so it must be in scope; the prelude brings it. See [transfers.md](transfers.md#operations) |
+| `Denominate` | `usd.amount("100.00")?` on an `Asset` or an `Arc<Asset>`: the same conversions from the asset's side. A trait, so it must be in scope; the prelude brings it. See [transfers.md](transfers.md#the-verb) |
 | `AmountError` | `AssetMismatch`, `Overflow`, or `Parse`: why an amount could not be built or combined |
 | `TransferError` | `Amount` or `AccountCode`: which argument of a builder verb could not be converted |
-| `Posting` | Immutable quantity of one asset on one `Side`, owned by one account. The `amount` is a magnitude and `signed()` applies the side. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
+| `Posting` | Immutable quantity of one asset on one `Side`, owned by one account. The `amount` is a magnitude and `signed()` applies the side; `from_signed` splits a stored value back. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
+| `Side` | `Debit` or `Credit`. The side a leg lands on, which the stored sign is derived from. `split` turns a signed amount into a side and a magnitude, `applied_to` reverses it, and `flip` gives the opposite. It names a leg and never an account's normal side |
 | `NewPosting` | Posting to be created (no id yet, assigned during validation) |
 | `Transfer` | Atomic unit: consumes postings + creates postings + metadata |
 | `EnvelopeBuilder` | Fluent builder for `Envelope` construction (the resolved form; `TransferBuilder` builds the intent) |
 | `REFERENCE_KEY` | Reserved metadata key for a caller's transfer reference, set via `TransferBuilder::reference` |
 | `Envelope::reference()` | The caller's reference bytes from the reserved key, or `None`. Bytes, not a string: a caller writing the metadata map directly is not held to UTF-8 |
 | `ValueDate` | The day an entry takes effect, as days since 1970-01-01. A calendar day rather than an instant, so no timezone shifts it. `ValueDate::new(y, m, d)` rejects a date that does not exist |
-| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions; `Account::debit_must_not_exceed_credit(id)` forbids a negative balance and `Account::credit_must_not_exceed_debit(id)` forbids a positive one; `forbids_overdraft()` and `forbids_surplus()` query them |
-| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `INFLIGHT`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (the balance stays `>= 0` and the account holds no negative posting) and `CREDIT_MUST_NOT_EXCEED_DEBIT` (the balance stays `<= 0`). Both set is refused at `create_account` |
+| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions; `debit_must_not_exceed_credit(id)` forbids a negative balance, `credit_must_not_exceed_debit(id)` a positive one, and `balance_must_net_to_zero(id)` bounds it at exactly zero; `credit_normal(id)` declares the normal side and bounds nothing. `forbids_overdraft()`, `forbids_surplus()`, `must_net_to_zero()` and `is_credit_normal()` query them |
+| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `INFLIGHT`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (the balance stays `>= 0` and the account takes no debit leg), `CREDIT_MUST_NOT_EXCEED_DEBIT` (the balance stays `<= 0`), `BALANCE_MUST_NET_TO_ZERO` (the balance is exactly `0`) and `CREDIT_NORMAL` (the declared normal side, enforcing nothing). The floor with the ceiling, and the clearing rule with either bound, are refused at `create_account` |
 | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form key-value data |
 | `Receipt` | Confirmation of a committed transfer (contains `transfer_id`) |
 | `AutoId` | Snowflake-inspired i64 ID generator: `[0][40-bit ms][23-bit CRC32 or counter]`. The ms field counts from `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), giving ~34.8 years forward. Lives in `kuatia-types::autoid` |
@@ -77,13 +79,13 @@ graph TD
 6. **Book policy**: when a book is loaded, referenced assets/accounts/flags must
    be allowed by the book
 7. **Per-asset conservation**: `sum(consumed) == sum(created)` for each asset
-8. **Negative posting restriction**: negative postings forbidden only on an
-   account that forbids overdraft, which is an account with the
-   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that permits overdraft can
-   hold one
-9. **Balance-constraint enforcement**: for an account that forbids overdraft the
-   projected balance stays `>= 0`, and for an account that forbids a surplus it
-   stays `<= 0`
+8. **Magnitude and side**: a created magnitude is never negative, and a debit
+   leg is forbidden only on an account that forbids overdraft, which is an
+   account with the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that permits
+   overdraft can take one
+9. **Balance-bound enforcement**: for an account that forbids overdraft the
+   projected balance stays `>= 0`, for one that forbids a surplus it stays
+   `<= 0`, and for a clearing account it is exactly `0`
 
 The output is a `Plan`. It holds `transfer_id`, `postings_to_deactivate` and
 `postings_to_create`.
@@ -194,6 +196,8 @@ transfer with no builder. The reference is mandatory there (ADR-0025).
 | `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark. Returns an `Amount`, hydrated from the registry. `asset` is anything that names one: the handle, the row, or the id |
 | `balance_as_of(account, asset, as_of)` | The balance at a past commit instant (unix ms), bounded above by `as_of`; commit time, never the value date |
 | `balance_exact(account, asset)` | The authoritative sum of the live (unspent) postings, uncached. What the commit path reads |
+| `balance_in_normal_side(account, asset)` | The balance stated on the side the account is normally on. A credit-normal account as it stands, a debit-normal one negated. A negative figure here is a contra balance |
+| `turnover(account, asset)` | The gross debit and credit of one account over its whole history, as `Totals`. Both magnitudes, both monotonic. Counts the legs that face a counterparty, so change and compaction count as nothing |
 | `holdings(account)` | One entry per asset the account holds, through the cached read |
 | `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0007) |
 | `list_accounts()` | All current account snapshots |

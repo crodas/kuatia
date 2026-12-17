@@ -33,12 +33,11 @@ bitflags::bitflags! {
         /// settlement, and it is closed once drained.
         const INFLIGHT = 1 << 2;
         /// The debits of the account must never exceed its credits. Its balance
-        /// must not go negative, and it must not hold a negative posting.
+        /// must not go negative, and it must not take a debit leg.
         ///
         /// When the flag is unset, which is the default, the account can
-        /// overdraw without bound. A negative offset posting covers the
-        /// shortfall, and the ledger records the transfer if it conserves value
-        /// per asset.
+        /// overdraw without bound. A minted debit leg covers the shortfall, and
+        /// the ledger records the transfer if it conserves value per asset.
         const DEBIT_MUST_NOT_EXCEED_CREDIT = 1 << 3;
         /// The credits of the account must never exceed its debits. Its balance
         /// must not go positive, which is a ceiling at zero and the mirror of
@@ -47,13 +46,13 @@ bitflags::bitflags! {
         /// Set it on the account at the boundary of the ledger to say that the
         /// ledger must never owe value to the outside world: no transfer can
         /// take out more than went in. Never set both flags: the floor forbids
-        /// a negative posting as well as a negative balance, so an account with
-        /// both could hold no posting of either sign, and
-        /// `Ledger::create_account` refuses one.
+        /// a debit leg as well as a negative balance, so an account with both
+        /// could hold no posting of either side, and `Ledger::create_account`
+        /// refuses one.
         ///
         /// Unlike the floor, this is a rule on the balance alone and not on a
-        /// posting. A positive posting is what every credit creates, so an
-        /// account that could hold none could never receive value at all.
+        /// posting. A credit leg is what every credit creates, so an account
+        /// that could hold none could never receive value at all.
         const CREDIT_MUST_NOT_EXCEED_DEBIT = 1 << 4;
         /// The normal side of this account is credit, so a liability, equity,
         /// income or a boundary account states its balance as a positive figure
@@ -181,7 +180,7 @@ impl Account {
     }
 
     /// A version-1 account whose debits must never exceed its credits. Its
-    /// balance must not go negative, and it must not hold a negative posting.
+    /// balance must not go negative, and it must not take a debit leg.
     /// Equivalent to `Account::new(id)` with
     /// [`AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`] set.
     pub fn debit_must_not_exceed_credit(id: impl Into<AccountId>) -> Self {

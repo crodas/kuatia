@@ -125,7 +125,7 @@ fn make_envelope() -> (Envelope, TransferId) {
 }
 
 /// Account record for an arbitrary owner. It permits overdraft, so a seed can
-/// plant a negative posting and the floor guard of the commit stays quiet.
+/// plant a debit leg and the floor guard of the commit stays quiet.
 fn seed_account(id: AccountId) -> Account {
     Account {
         id,
@@ -1305,7 +1305,7 @@ pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
         .await
         .unwrap();
     let tid = TransferId([0x0D; 32]);
-    // A negative posting on an overdraft-forbidding account drives its projected
+    // A debit leg on an overdraft-forbidding account drives its projected
     // balance below zero; the store must refuse it.
     let create = make_posting(tid.0, 0, 1, 1, -30);
     let outcome = store

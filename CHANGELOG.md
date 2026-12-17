@@ -7,7 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Side`, which is `Debit` or `Credit`. A `Posting` and a `NewPosting` now carry
+  one beside an `Amount` that is a magnitude, so a caller names the side and the
+  stored sign is derived from it. Arithmetic can produce a wrong magnitude and
+  never an inverted entry. `Posting::new` refuses a negative magnitude,
+  `signed()` applies the side where a signed value is still what the work needs,
+  and `Side::split` reverses it on a storage read. Nothing stored moves: the
+  preimage writes the same bytes, so `CANONICAL_VERSION` holds at 6 and no
+  `TransferId` changes (ADR-0030).
+- `AccountFlags::CREDIT_NORMAL`, which declares that an account is normally net
+  credited and enforces nothing. `Ledger::balance_in_normal_side` orients a
+  balance onto that side, so a boundary account states a positive figure where
+  `balance` reads negative, and a figure that comes back negative is a contra
+  balance. Debit normal is the default (ADR-0031).
+- `Ledger::turnover`, the gross debit and credit of one account over its whole
+  history. A balance says where an account stands and only this says how much
+  passed through it. Both totals are magnitudes and neither falls. It counts the
+  legs that face a counterparty, so change counts on neither side, a compaction
+  counts as nothing, and value routed through a clearing account counts on both.
+  A cache point stores the pair beside the balance, and migration 017 adds the
+  two columns (ADR-0032).
+- `AccountFlags::BALANCE_MUST_NET_TO_ZERO`, which bounds a balance at exactly
+  zero. Value passes through a clearing or suspense account inside one transfer
+  and settles in none of it, and an entry that would leave value behind is
+  refused as `NotCleared`, in validation and again inside the commit
+  transaction. It bounds the balance and never a posting, which is what lets one
+  transfer credit the account and debit it at once. `create_account` refuses it
+  beside either balance bound, as `LedgerError::RedundantBalanceConstraint`
+  (ADR-0033).
+- `kuatia_core::totals`, which holds what an envelope moves: the signed change
+  per account, and the gross debit and credit per asset. The two sides of an
+  envelope are not the two sides of the book, so a deposit satisfies
+  conservation as zero against zero; this is what reports it as 500 against 500.
+  `ConservationViolation` carries the pair.
+- Two examples, `turnover` and `clearing_account`, both on the in-memory store.
+
 ### Changed
+
+- `ValidationError::NegativePostingOnNonSystemAccount` is
+  `DebitLegForbidden`, and it carries a magnitude rather than a negative value.
+  `NegativeMagnitude` and `NotCleared` are new. `LedgerError` gains `Posting`
+  and `RedundantBalanceConstraint`.
+- `BalanceProjection` holds a `BalanceCachePoint`, which groups the balance, the
+  two turnover totals and the watermark. `append_balance_projection` takes that
+  struct, because three bare `Amount` parameters of one type let a caller swap
+  two without a word from the compiler.
+- The ADR set is renumbered from 0001. Eight records that described designs no
+  longer in the code were removed, and a `Removed records` table in
+  `doc/adr/README.md` says where each design went.
 
 - The store answers a set in one statement wherever the caller knows the set up
   front. A commit used to run a statement per created posting in each posting

@@ -7,12 +7,14 @@ Auditable, multi-asset UTXO-style ledger in Rust.
 
 ## Overview
 
-kuatia models value as **postings** — signed amounts owned by exactly one account.
-Transfers atomically consume existing postings and create new ones, enforcing
-per-asset conservation. This gives the same safety guarantee as double-entry
-bookkeeping (`Σ debits = Σ credits`), expressed as `sum(consumed) == sum(created)`
-per asset over signed postings. There are no mutable balance fields; an account's
-balance is always the sum of its active postings.
+kuatia models value as **postings**. Each posting is a quantity of one asset on
+one side of the book, owned by exactly one account: a `Side` says whether the
+entry is a debit or a credit, and the amount is a magnitude. Transfers atomically
+consume existing postings and create new ones, enforcing per-asset conservation.
+This gives the same safety guarantee as double-entry bookkeeping
+(`Σ debits = Σ credits`), expressed as `sum(consumed) == sum(created)` per asset
+over the signed form of each leg. There are no mutable balance fields, and an
+account's balance is always the sum of its live postings.
 
 It supports **journaling**: a committed transfer is a journal entry, a transfer
 with multiple movements is a compound journal entry (one balanced event touching
@@ -67,9 +69,10 @@ tokio = { version = "1", features = ["full"] }
 
 An asset is registered by code on first sight, and the handle it returns is
 what every amount is denominated in. `"100.00"` parses at that asset's own
-scale. Alice and Bob forbid overdraft, so neither can go negative; `external`
-is the boundary account where value enters and leaves, and it permits
-overdraft, so it goes negative by exactly what the ledger holds.
+scale. Alice and Bob forbid overdraft, so neither balance can go negative.
+`external` is the boundary account where value enters and leaves. It permits
+overdraft, so it takes a debit leg for whatever it funds and its balance is the
+mirror of what the ledger holds.
 
 ```rust
 use kuatia::prelude::*;

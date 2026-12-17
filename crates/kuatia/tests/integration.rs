@@ -912,7 +912,7 @@ async fn account_hash_changes_with_version() {
 }
 
 // ---------------------------------------------------------------------------
-// Overdraft via negative postings
+// Overdraft via debit legs
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -933,7 +933,7 @@ async fn overdraft_creates_a_debit_leg() {
     }
 
     // Fund account 10 with 50, then pay 100. Account 10 permits overdraft, so
-    // it proves nothing and mints the whole 100 as one negative posting.
+    // it proves nothing and mints the whole 100 as one debit leg.
     deposit(&ledger, 10, usd(), 50, 99).await;
     pay(&ledger, 10, 2, usd(), 100).await;
 
@@ -1549,7 +1549,7 @@ async fn compaction_of_a_short_live_set_is_a_no_op() {
     assert!(ledger.compact(1, usd()).await.unwrap().is_none());
 }
 
-/// An account that forbids overdraft holds only positive postings, so its
+/// An account that forbids overdraft holds only credit postings, so its
 /// compaction is change-dust consolidation and stays above the floor.
 #[tokio::test]
 async fn compaction_consolidates_change_dust() {

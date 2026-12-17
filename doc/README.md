@@ -25,13 +25,14 @@ reason for its shape, [accounts](accounts.md), [transfers](transfers.md) with
 the resolve algorithm, and [inflight holds](inflight.md).
 
 **Examples** are worked cases: the [two balance
-constraints](examples/overdraft.md), a [currency
+bounds](examples/overdraft.md), a [Bitcoin
 exchange](examples/exchange.md), and a [retail
 point of sale](examples/retail.md). The [runnable
 programs](examples/runnable.md) start with `cargo run`.
 
-**Accounting** maps the model onto practice. It does so both as
-[journaling](journaling.md) and as a term-by-term
+**Accounting** maps the model onto practice. [How double entry
+works](double-entry.md) states the rule and then models a whole exchange with
+it, flow by flow. Beside it sit [journaling](journaling.md) and a term-by-term
 [mapping](accounting-mapping.md) from classical double-entry.
 
 **Reference** is the [crate reference](crates.md), the [SQL storage

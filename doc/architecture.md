@@ -2,10 +2,12 @@
 
 ## UTXO (Unspent Transaction Output)-Style Postings
 
-The ledger stores value as **postings**, which are quantities of a single
-asset. Exactly one account owns each posting. A positive posting is value that
-the account controls. A negative posting is an offset position, and it covers
-issuance, an external flow, or a system balance.
+The ledger stores value as **postings**. Each posting is a quantity of a single
+asset on one side of the book, and exactly one account owns it. A
+[`Side`](glossary.md#side) says whether the entry is a debit or a credit, and
+the amount is a magnitude, so the stored sign is derived from the side rather
+than stated beside it. A credit leg is value the account controls. A debit leg
+covers an issuance, an external flow, an overdraft, or a system balance.
 
 An account balance is the sum of the live, unspent postings for that (account,
 asset) pair. There is no mutable balance field, so nothing can drift out of
@@ -231,26 +233,33 @@ The single per-account balance constraint is the `AccountFlags` bit
 | unset (default) | unbounded in both directions | Yes |
 | `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | No |
 | `CREDIT_MUST_NOT_EXCEED_DEBIT` | `<= 0` | Yes |
-| both | refused at creation | n/a |
+| `BALANCE_MUST_NET_TO_ZERO` | `== 0` | Yes |
+| floor with ceiling, or the clearing rule with either | refused at creation | n/a |
 
 By default the ledger allows overdraft. Selection exists to prove that an
 account holds what it owes, so an unbounded account proves nothing: resolve
-creates one **negative posting** for its whole debit and consumes none of the
-postings it holds. The ledger then records the transfer, if it conserves value
+creates one **debit leg** for its whole debit and consumes none of the postings
+it holds. The ledger then records the transfer, if it conserves value
 per asset, and nothing consumed against nothing created does (ADR-0026). A
 credit-line limit is an application concern, and the ledger does not enforce
 one.
 
 With `DEBIT_MUST_NOT_EXCEED_CREDIT` the account's debits must not exceed its
-credits. Its balance must not go negative, and it must not hold a negative
-posting. Validation rejects a negative posting on such an account. It is also
-the only kind of account resolve selects postings for.
+credits. Its balance must not go negative, and it must not take a debit leg.
+Validation rejects a debit leg on such an account. It is also the only kind of
+account resolve selects postings for.
 
 `CREDIT_MUST_NOT_EXCEED_DEBIT` is the mirror, and it bounds the balance alone: a
-positive posting is what every credit creates, so an account that could hold
-none could never receive value. That asymmetry is why `create_account` refuses
-both flags at once: the pair would leave an account unable to hold a posting of
-either sign (ADR-0027).
+credit leg is what every credit creates, so an account that could hold none
+could never receive value. That asymmetry is why `create_account` refuses both
+flags at once: the pair would leave an account unable to hold a posting of
+either side (ADR-0027).
+
+`BALANCE_MUST_NET_TO_ZERO` is the clearing rule, and it bounds the balance at
+exactly zero. It bounds no posting either, so value passes through such an
+account inside one transfer, with a credit in and a debit out that net to zero.
+An entry that would leave value behind is refused as `NotCleared`. It is refused
+beside either bound, as redundant rather than contradictory (ADR-0033).
 
 Use `Account::debit_must_not_exceed_credit(id)` and
 `Account::credit_must_not_exceed_debit(id)` to set a flag, and
@@ -304,7 +313,7 @@ from one account to another. The builder splits each movement into the
 
 The resolve step aggregates the net debit per (account, asset) pair across all the movements. Then, for each pair with a positive net debit, `resolve_envelope` runs a **greedy largest-first** algorithm:
 
-1. Filter to the live, positive postings of the target asset.
+1. Filter to the live credit postings of the target asset.
 2. Sort by value, highest first.
 3. Add values until the sum meets or passes the target.
 

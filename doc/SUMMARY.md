@@ -13,13 +13,14 @@
 # Examples
 
 - [Examples](examples/README.md)
-  - [The two balance constraints](examples/overdraft.md)
-  - [Currency exchange](examples/exchange.md)
+  - [The balance bounds](examples/overdraft.md)
+  - [A Bitcoin exchange](examples/exchange.md)
   - [Retail point of sale](examples/retail.md)
   - [Runnable programs](examples/runnable.md)
 
 # Accounting
 
+- [How double entry works](double-entry.md)
 - [Journaling](journaling.md)
 - [Accounting mapping](accounting-mapping.md)
 

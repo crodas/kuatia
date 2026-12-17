@@ -8,7 +8,7 @@
 //!
 //! Run with:
 //! ```sh
-//! cargo run -p kuatia --example inflight_hold
+//! cargo run -p kuatia --features sqlite --example inflight_hold
 //! ```
 
 use std::sync::Arc;

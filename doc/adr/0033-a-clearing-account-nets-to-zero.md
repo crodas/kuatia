@@ -46,7 +46,7 @@ Set the floor and the ceiling together and let the intersection be the point.
 
 **Cons:**
 
-* `create_account` already refuses the pair, and for a good reason: the floor forbids a negative posting as well as a negative balance, so the pair leaves an account unable to hold a posting of either sign. Reversing that refusal to reach the clearing rule would reintroduce exactly the account the refusal exists to prevent.
+* `create_account` already refuses the pair, and for a good reason: the floor forbids a debit leg as well as a negative balance, so the pair leaves an account unable to hold a posting of either side. Reversing that refusal to reach the clearing rule would reintroduce exactly the account the refusal exists to prevent.
 
 #### Leave it to the application
 

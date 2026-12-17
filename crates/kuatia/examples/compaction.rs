@@ -1,9 +1,12 @@
 //! Compaction: an account that permits overdraft gathers postings nothing
 //! consumes, and one entry folds them into their net.
 //!
-//! Such an account proves nothing when it is debited, so it mints a posting
-//! rather than spending one. Its live set therefore only grows, and this is how
-//! a caller nets it back down.
+//! Such an account proves nothing when it is debited, so it mints a debit leg
+//! rather than spending a credit one. Selection never consumes a debit leg, so
+//! its live set only grows, and this is how a caller nets it back down.
+//!
+//! The fold moves no money, so no balance read changes its answer, and
+//! `turnover` records nothing for it either.
 //!
 //! Run with:
 //! ```sh
@@ -71,7 +74,11 @@ async fn print_live(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (posting, state) in ledger.postings_with_state(account).await? {
         if posting.amount.asset_id() == asset.id && state == PostingState::Live {
-            println!("    {:>12}", posting.amount.to_string());
+            println!(
+                "    {:<6} {:>12}",
+                posting.side.to_string(),
+                posting.amount.to_string()
+            );
         }
     }
     Ok(())

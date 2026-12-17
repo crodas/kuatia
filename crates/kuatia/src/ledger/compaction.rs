@@ -2,7 +2,7 @@
 //!
 //! An account that permits overdraft accumulates postings nothing consumes: a
 //! deposit nets to zero on the boundary account, so selection never visits it,
-//! and selection ignores a negative posting anyway. Its live set therefore only
+//! and selection ignores a debit posting anyway. Its live set therefore only
 //! grows, and every read that sums or lists it pays for the growth.
 //!
 //! The fold itself is pure (`kuatia_core::compaction`). Here the ledger reads

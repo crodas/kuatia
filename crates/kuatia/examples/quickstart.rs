@@ -5,6 +5,10 @@
 //! Alice and Bob must never go negative, and the boundary account must, because
 //! it holds the mirror of every unit of value inside the ledger.
 //!
+//! A caller writes amounts and never a side. The ledger derives one per leg:
+//! the account a movement comes from is debited and the one it goes to is
+//! credited. The `overdraft` example prints the legs themselves.
+//!
 //! Run with:
 //! ```sh
 //! cargo run -p kuatia --example quickstart

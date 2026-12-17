@@ -2,7 +2,7 @@
 //!
 //! Run with:
 //! ```sh
-//! cargo run -p kuatia --example fund_and_trade
+//! cargo run -p kuatia --features sqlite --example fund_and_trade
 //! ```
 
 use kuatia::prelude::*;

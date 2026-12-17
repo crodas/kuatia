@@ -174,7 +174,7 @@ pub struct ResolveInput<'a> {
     /// `debits` drive selection.
     pub draft: MovementDraft,
     /// Active postings available for the (account, asset) of each debit. An
-    /// absent or empty entry means no positive postings to draw on. A debit
+    /// absent or empty entry means no credit postings to draw on. A debit
     /// account that permits overdraft needs no entry at all.
     pub available: &'a HashMap<(AccountId, AssetId), Vec<Posting>>,
     /// The debit accounts, keyed by id. The flag of each one decides whether it
@@ -191,7 +191,7 @@ pub struct ResolveInput<'a> {
 /// that permits overdraft has nothing to prove, so it mints the negative
 /// counterpart of the whole debit and consumes nothing, and the envelope then
 /// conserves value as zero against zero. An account that forbids overdraft
-/// selects its positive postings largest-first and takes back the change, and
+/// selects its credit postings largest-first and takes back the change, and
 /// it fails with [`InsufficientFunds`] when they do not cover the debit.
 ///
 /// The floor itself is enforced later, in validation and again inside the
@@ -246,7 +246,7 @@ pub fn resolve_envelope(input: ResolveInput<'_>) -> Result<Envelope, ResolveErro
             }));
         }
 
-        // Enough positive postings: greedily take them largest-first to
+        // Enough credit postings: greedily take them largest-first to
         // minimise the number consumed (and therefore the change postings
         // created), summing as we go so we stop once the debit is covered.
         let mut candidates: Vec<&Posting> = avail.iter().filter(|p| p.side.is_credit()).collect();

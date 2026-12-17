@@ -836,7 +836,7 @@ mod tests {
     #[test]
     fn a_compactions_net_posting_is_neither_change_nor_an_offset() {
         // Its sign says nothing about what it is: the same fold yields a
-        // positive posting on one account and a negative one on another. Only
+        // credit leg on one account and a debit leg on another. Only
         // the entry's own marker tells a reader which it is.
         let pyg = pyg();
         let first = consumed(1, -300, &pyg, 1);

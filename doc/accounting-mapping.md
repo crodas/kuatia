@@ -15,6 +15,10 @@ the stored sign is derived from it. What the conservation check compares is
 still the two sides of the *envelope*, which are not the two sides of the book:
 see [the two sides of an envelope](#the-two-sides-of-an-envelope-are-not-the-two-sides-of-the-book).
 
+[How double entry works](double-entry.md) is the companion to this page: it
+states the conservation rule and then models a whole exchange with it. Start
+there for the mechanism, and here for the vocabulary.
+
 This page maps classical accounting vocabulary onto Kuatia's types. It also
 separates the terms that are easy to confuse. See [journaling.md](journaling.md)
 for a direct description of journaling. That page covers single, compound and

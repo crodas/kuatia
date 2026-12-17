@@ -110,6 +110,8 @@ erDiagram
         BIGINT subaccount
         INTEGER asset
         AMOUNT balance
+        AMOUNT debit_total
+        AMOUNT credit_total
         BIGINT watermark
     }
     events {
@@ -220,7 +222,7 @@ The immutable record. A row here that is absent from `live_postings` is Spent.
 | `owner` | `BIGINT` | | Owning base account id. |
 | `subaccount` | `BIGINT` | | Owning subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
-| `value` | `NUMERIC(39,0)` / `BLOB` | | Signed `Cent`, stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. |
+| `value` | `NUMERIC(39,0)` / `BLOB` | | The signed form of the posting: a credit leg writes its magnitude and a debit leg writes the negation. Stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. There is no side column, because a read splits the sign back into a `Side` (ADR-0030). |
 
 - **Primary key**: `(transfer_id, idx)`.
 - **Index**: `idx_postings_owner (owner, subaccount, asset)`.
@@ -239,7 +241,7 @@ transfer log.
 | `owner` | `BIGINT` | | Owning base account id. |
 | `subaccount` | `BIGINT` | | Owning subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
-| `value` | `NUMERIC(39,0)` / `BLOB` | | Signed `Cent`, stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. |
+| `value` | `NUMERIC(39,0)` / `BLOB` | | The signed form of the posting: a credit leg writes its magnitude and a debit leg writes the negation. Stored natively: `NUMERIC(39,0)` on PostgreSQL, the 16-byte order-preserving encoding on SQLite. Read a SQLite one with `kuatia_i128_to_text(value)`. There is no side column, because a read splits the sign back into a `Side` (ADR-0030). |
 
 - **Primary key**: `(transfer_id, idx)`.
 - **Index**: `idx_live_owner (owner, subaccount, asset)`.
@@ -344,11 +346,12 @@ asset a transfer moves value in (ADR-0021).
 ### `balance_projection`
 
 Append-only balance cache points: each row snapshots one
-`(account, subaccount, asset)` balance at a commit-time watermark. Rows are only
-inserted; a read picks the highest-id row at or before a watermark. A derived,
-rebuildable accelerator, never authoritative. Owned by `projection.rs`
-(`BalanceProjectionStore`). See
-[ADR-0013](adr/0013-cached-balance-projection.md).
+`(account, subaccount, asset)` balance and turnover at a commit-time watermark.
+Rows are only inserted; a read picks the highest-id row at or before a
+watermark. A derived, rebuildable accelerator, never authoritative. Owned by
+`projection.rs` (`BalanceProjectionStore`). See
+[ADR-0013](adr/0013-cached-balance-projection.md) and
+[ADR-0032](adr/0032-the-turnover-of-an-account.md).
 
 | Column | Type | Key | Purpose |
 |---|---|---|---|
@@ -356,7 +359,9 @@ rebuildable accelerator, never authoritative. Owned by `projection.rs`
 | `account` | `BIGINT` | | Base account id. |
 | `subaccount` | `BIGINT` | | Subaccount code. |
 | `asset` | `INTEGER` | | Asset id. |
-| `balance` | `NUMERIC(39,0)` / `BLOB` | | The cached `Cent`, stored natively (see `postings.value`). |
+| `balance` | `NUMERIC(39,0)` / `BLOB` | | The cached signed balance, stored natively (see `postings.value`). |
+| `debit_total` | `NUMERIC(39,0)` / `BLOB` | | Gross debit over the same window, as a magnitude. Monotonic: nothing decrements a turnover. |
+| `credit_total` | `NUMERIC(39,0)` / `BLOB` | | Gross credit over the same window, as a magnitude, and monotonic for the same reason. |
 | `watermark` | `BIGINT` | | Commit-time watermark (unix millis) this snapshot covers. |
 
 - **Primary key**: `id`.

@@ -1,13 +1,16 @@
-//! The two balance constraints, and the default that has neither.
+//! The floor and the ceiling, and the default that has neither.
 //!
 //! An account with no flag is unbounded in both directions. It proves nothing,
-//! so it mints the negative counterpart of whatever it owes. An account that
-//! forbids overdraft must cover its debit from its own postings, and one that
+//! so it mints a debit leg for whatever it owes. An account that forbids
+//! overdraft must cover its debit from its own credit postings, and one that
 //! forbids a surplus must not end up holding value.
+//!
+//! The third bound is the clearing rule, which pins a balance at exactly zero.
+//! See the `clearing_account` example for it.
 //!
 //! Run with:
 //! ```sh
-//! cargo run -p kuatia --example overdraft
+//! cargo run -p kuatia --features sqlite --example overdraft
 //! ```
 
 use kuatia::error::LedgerError;
@@ -56,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  commit succeeded, balance {}",
         ledger.balance(treasury, &usd).await?
     );
-    println!("  it proved nothing, so the 30.00 posting stands and 70.00 was minted:");
+    println!("  it proved nothing, so the 30.00 credit stands and a 70.00 debit was minted:");
     print_postings(&ledger, treasury, &usd).await?;
 
     println!("\nwallet forbids overdraft (Account::debit_must_not_exceed_credit):");
@@ -103,8 +106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Prints each posting with its lifecycle state, so a consumed positive and a
-/// created negative are visible side by side rather than inferred from balances.
+/// Prints each posting with its side and its lifecycle state. The side is what
+/// tells a minted debit leg from the credit posting that funded the account, and
+/// an amount is a magnitude, so neither is legible without it.
 async fn print_postings(
     ledger: &Ledger,
     account: impl Into<AccountId>,
@@ -112,7 +116,12 @@ async fn print_postings(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (posting, state) in ledger.postings_with_state(account).await? {
         if posting.amount.asset_id() == asset.id {
-            println!("    {:>12}  {:?}", posting.amount.to_string(), state);
+            println!(
+                "    {:<6} {:>12}  {:?}",
+                posting.side.to_string(),
+                posting.amount.to_string(),
+                state
+            );
         }
     }
     Ok(())

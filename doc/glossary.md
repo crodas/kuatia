@@ -8,31 +8,79 @@
 
 ### Posting
 
-A quantity of one asset on one [side](#side) of the book. One account owns it. It is the fundamental unit of
-value in the ledger. A posting is immutable after creation. A consumed posting
-leaves the live index, but the record keeps it forever.
+A quantity of one asset on one [side](#side) of the book. One account owns it.
+It is the fundamental unit of value in the ledger. A posting is immutable after
+creation. A consumed posting leaves the live index, but the record keeps it
+forever.
 
-- **Positive posting**: value that the account controls.
-- **Negative posting**: an offset position. Any account that permits overdraft
-  can hold one, which is an account without the `DEBIT_MUST_NOT_EXCEED_CREDIT`
-  flag. It represents issuance, an external flow, a boundary or system balance,
-  or an overdraft. An account that forbids overdraft must not hold one. Resolve
-  mints one for the whole debit of an account that permits one, rather than
-  selecting its positive postings (ADR-0026).
+`Posting { id, owner, side, amount }`. The `amount` is a magnitude, so it is
+never negative, and the `side` carries the direction.
+
+- **Credit leg**: value that arrived, and so value the account controls.
+- **Debit leg**: value that left. An issuance, an external flow, a boundary or
+  system balance, or an overdraft. Any account that permits overdraft can hold
+  one, which is an account without the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An
+  account that forbids overdraft must not hold one: resolve mints a debit leg
+  for the whole debit of an account that permits one, rather than selecting its
+  credit postings (ADR-0026).
 
 State: `Live` (unspent) → `Spent` (consumed by a committed transfer). The ledger
 derives the state from live-index membership and does not store it. **Balance**
 sums the live postings. There is no state between the two, so the set that an
 account holds and the set that it can spend are the same.
 
+### Side
+
+Which side of the book an entry lands on: `Side::Debit` or `Side::Credit`
+(ADR-0030). A caller names it and the ledger derives the stored sign from it, so
+arithmetic can produce a wrong magnitude and never an inverted entry. A credit
+leg signs its magnitude positive and a debit leg signs it negative, which is
+what `Posting::signed` applies and `Side::split` reverses.
+
+A `Side` names one leg. It is not the normal side of an account, which is
+[`AccountFlags::CREDIT_NORMAL`](#normal-side) and enforces nothing: a
+credit-normal account still takes debit legs.
+
+### Normal side
+
+The side an account normally stands on, declared by
+`AccountFlags::CREDIT_NORMAL` and enforcing nothing (ADR-0031). Debit normal is
+the default, which is the flag unset.
+
+A signed balance in this ledger is a net credit position, which is the
+arithmetic a bound and a conservation sum need and not how a report reads.
+`Ledger::balance_in_normal_side` orients it, so an account states a positive
+figure on its own side, and a figure that comes back negative is a contra
+balance.
+
+### Turnover
+
+The gross debit and the gross credit of one `(account, asset)` over its whole
+history, from `Ledger::turnover` (ADR-0032). A balance says where an account
+stands and a turnover says how much passed through it: an account that took in
+10000 and paid out 10000 stands at zero and is not idle. Both totals are
+magnitudes and neither ever falls.
+
+It counts what the account transacted and not which postings carried it. Change
+counts on neither side, a compaction counts as nothing, and value routed through
+a [clearing account](#clearing-account) counts on both.
+
+### Clearing account
+
+An account whose balance must net to zero, declared by
+`AccountFlags::BALANCE_MUST_NET_TO_ZERO` (ADR-0033). Value passes through it and
+settles in none of it, so an entry that would leave any behind is refused as
+`NotCleared`. The rule bounds the balance and never a posting, which is what
+lets one transfer credit it and debit it at once.
+
 ### Account
 
 A versioned entity that owns postings. The ledger never stores a balance. A
 balance is always the sum of the live postings for one (account, asset) pair.
 
-An account has **flags** for the lifecycle, for the
-two balance constraints, and for user-defined bits. It
-also has a **book** assignment. An account carries no accounting class, so a
+An account has **flags** for the lifecycle, for the three balance bounds, for
+its declared [normal side](#normal-side), and for user-defined bits. It also has
+a **book** assignment. An account carries no accounting class, so a
 class lives in metadata or in a user flag bit: see [accounts carry no accounting
 class](accounts.md#accounts-carry-no-accounting-class).
 

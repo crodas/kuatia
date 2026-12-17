@@ -182,13 +182,14 @@ For each `(account, asset)` pair where the net debit is above 0:
    one that forbids overdraft, so an under-fetch refuses the transfer and never
    mints value.
 2. The account permits overdraft, which means it has no
-   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. Then create one **negative posting** for
-   the whole net debit and consume nothing. This reads no postings.
+   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. Then create one **debit leg** for the
+   whole net debit and consume nothing. This reads no postings.
 3. The account forbids overdraft. Then query its live postings for that asset.
-   - The positive postings cover the net debit: run a greedy largest-first
-     selection and compute `change = selected sum − net debit`. Create a change
-     posting for a change above 0, which returns the remainder to the account.
-   - The positive postings do not cover it: fail with `InsufficientFunds`.
+   - The credit postings cover the net debit: run a greedy largest-first
+     selection and compute `change = selected sum - net debit`. Create a change
+     posting for a change above 0, which returns the remainder to the account as
+     a credit leg.
+   - The credit postings do not cover it: fail with `InsufficientFunds`.
 
 A pair with a net debit of 0 or below needs no work at all, so resolve skips it.
 
