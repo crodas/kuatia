@@ -3,8 +3,8 @@
 //! Accounts are stored as append-only version logs keyed by `AccountId`.
 
 use async_trait::async_trait;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{RwLock, RwLockWriteGuard};
 
@@ -17,7 +17,7 @@ use kuatia_types::{
 };
 
 use crate::error::StoreError;
-use crate::events::{EventStore, LedgerEvent, event_dedup_key};
+use crate::events::{EventStore, LedgerEvent, LedgerEventKind, event_dedup_key};
 use crate::query::{filter_transfers, paginate};
 use crate::store::{
     AccountStore, AssetStore, BalanceCachePoint, BalanceProjection, BalanceProjectionStore,
@@ -34,6 +34,103 @@ struct PostingTables {
     immutable: HashMap<PostingId, Posting>,
     /// Full copies of the unspent postings.
     live: HashMap<PostingId, Posting>,
+    /// Live posting ids per owning account, and per base account id. Without
+    /// them a per-account read filters the whole live map, so a commit against
+    /// one account pays for every live posting in the store (ADR-0041). The SQL
+    /// backend has the same two access paths as indexes.
+    live_by_owner: HashMap<AccountId, HashSet<PostingId>>,
+    live_by_base: HashMap<i64, HashSet<PostingId>>,
+}
+
+impl PostingTables {
+    /// Add a posting to the live index and to both of its indexes. Every write
+    /// goes through here, so an index cannot fall behind the map.
+    fn insert_live(&mut self, posting: Posting) {
+        self.live_by_owner
+            .entry(posting.owner)
+            .or_default()
+            .insert(posting.id);
+        self.live_by_base
+            .entry(posting.owner.id)
+            .or_default()
+            .insert(posting.id);
+        self.live.insert(posting.id, posting);
+    }
+
+    /// Take a posting out of the live index, with its index rows.
+    fn remove_live(&mut self, id: &PostingId) -> Option<Posting> {
+        let posting = self.live.remove(id)?;
+        if let Some(ids) = self.live_by_owner.get_mut(&posting.owner) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.live_by_owner.remove(&posting.owner);
+            }
+        }
+        if let Some(ids) = self.live_by_base.get_mut(&posting.owner.id) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.live_by_base.remove(&posting.owner.id);
+            }
+        }
+        Some(posting)
+    }
+
+    /// The live postings of one base account, narrowed by subaccount and by
+    /// asset. `None` for either widens the read to every value of it.
+    fn live_of(&self, id: i64, sub: Option<i64>, asset: Option<&AssetId>) -> Vec<&Posting> {
+        let ids = match sub {
+            Some(sub) => self.live_by_owner.get(&AccountId { id, sub }),
+            None => self.live_by_base.get(&id),
+        };
+        ids.into_iter()
+            .flatten()
+            .filter_map(|pid| self.live.get(pid))
+            .filter(|p| asset.is_none_or(|a| p.asset() == *a))
+            .collect()
+    }
+}
+
+/// The event stream plus a dedup index. An append is idempotent on the dedup
+/// key, and finding that key by a scan formats a key per stored event, so an
+/// append was linear in the whole ledger. The commit benchmark measured it
+/// (ADR-0041).
+#[derive(Default)]
+struct EventLog {
+    entries: Vec<LedgerEvent>,
+    /// Dedup key to the position of the event that holds it. The position is
+    /// what lets a rolled-back transaction drop the keys it added.
+    keys: HashMap<String, usize>,
+}
+
+impl EventLog {
+    /// The `seq` of the event already stored under the dedup key of `kind`.
+    fn seq_of(&self, kind: &LedgerEventKind) -> Option<u64> {
+        let key = event_dedup_key(kind)?;
+        let at = *self.keys.get(&key)?;
+        self.entries.get(at).map(|e| e.seq)
+    }
+
+    /// Append an event that no dedup key already claims.
+    fn push(&mut self, event: LedgerEvent) {
+        if let Some(key) = event_dedup_key(&event.kind) {
+            self.keys.insert(key, self.entries.len());
+        }
+        self.entries.push(event);
+    }
+
+    /// Drop every event after `len`, with the keys they claimed. A rollback
+    /// takes this, so a key cannot outlive the event that carried it.
+    fn truncate(&mut self, len: usize) {
+        if self.entries.len() <= len {
+            return;
+        }
+        for event in &self.entries[len..] {
+            if let Some(key) = event_dedup_key(&event.kind) {
+                self.keys.remove(&key);
+            }
+        }
+        self.entries.truncate(len);
+    }
 }
 
 /// In-memory [`Store`](crate::store::Store) implementation backed by
@@ -46,7 +143,7 @@ pub struct InMemoryStore {
     /// the commit. It mirrors the SQL `transfer_accounts` table, so both
     /// backends resolve `get_transfers_for_account` from the same instruction.
     transfer_accounts: RwLock<HashMap<TransferId, Vec<AccountId>>>,
-    events: RwLock<Vec<LedgerEvent>>,
+    events: RwLock<EventLog>,
     assets: RwLock<HashMap<AssetId, Asset>>,
     books: RwLock<HashMap<BookId, Book>>,
     /// Append-only balance cache points keyed by `(account, asset)` (ADR-0013).
@@ -68,7 +165,7 @@ impl InMemoryStore {
             accounts: RwLock::new(HashMap::new()),
             transfers: RwLock::new(HashMap::new()),
             transfer_accounts: RwLock::new(HashMap::new()),
-            events: RwLock::new(Vec::new()),
+            events: RwLock::new(EventLog::default()),
             assets: RwLock::new(HashMap::new()),
             books: RwLock::new(HashMap::new()),
             projections: RwLock::new(HashMap::new()),
@@ -216,19 +313,23 @@ impl PostingStore for InMemoryStore {
         filter: PostingFilter,
     ) -> Result<Vec<Posting>, StoreError> {
         let postings = self.postings.read().await;
-        let matches = |p: &&Posting| {
-            p.owner.id == id
-                && sub.is_none_or(|s| p.owner.sub == s)
-                && asset.is_none_or(|a| p.asset() == *a)
-        };
         // Read the requested set directly, with no merge back to the immutable
-        // record.
+        // record. The live side goes through the index; the immutable record has
+        // none, because nothing on a request path reads the whole history.
         let mut result: Vec<Posting> = match filter {
-            PostingFilter::Live => postings.live.values().filter(matches).cloned().collect(),
+            PostingFilter::Live => postings
+                .live_of(id, sub, asset)
+                .into_iter()
+                .cloned()
+                .collect(),
             PostingFilter::All => postings
                 .immutable
                 .values()
-                .filter(matches)
+                .filter(|p: &&Posting| {
+                    p.owner.id == id
+                        && sub.is_none_or(|s| p.owner.sub == s)
+                        && asset.is_none_or(|a| p.asset() == *a)
+                })
                 .cloned()
                 .collect(),
         };
@@ -245,10 +346,8 @@ impl PostingStore for InMemoryStore {
     ) -> Result<u64, StoreError> {
         let postings = self.postings.read().await;
         Ok(postings
-            .live
-            .values()
-            .filter(|p| p.owner == *account && p.asset() == *asset)
-            .count() as u64)
+            .live_of(account.id, Some(account.sub), Some(asset))
+            .len() as u64)
     }
 
     async fn live_balance(
@@ -357,12 +456,8 @@ impl TransferStore for InMemoryStore {
 /// its key. Mirrors [`EventStore::append_event`], but takes the guard the
 /// atomic commit already holds, so the whole commit stays under one set of
 /// locks.
-fn append_event_locked(events: &mut Vec<LedgerEvent>, autoid: &AutoId, event: &LedgerEvent) {
-    if let Some(key) = event_dedup_key(&event.kind)
-        && events
-            .iter()
-            .any(|e| event_dedup_key(&e.kind).as_deref() == Some(key.as_str()))
-    {
+fn append_event_locked(events: &mut EventLog, autoid: &AutoId, event: &LedgerEvent) {
+    if events.seq_of(&event.kind).is_some() {
         return;
     }
     let seq = autoid.next() as u64;
@@ -400,7 +495,7 @@ struct MemTx<'a> {
     postings: RwLockWriteGuard<'a, PostingTables>,
     transfers: RwLockWriteGuard<'a, HashMap<TransferId, TransferRecord>>,
     transfer_accounts: RwLockWriteGuard<'a, HashMap<TransferId, Vec<AccountId>>>,
-    events: RwLockWriteGuard<'a, Vec<LedgerEvent>>,
+    events: RwLockWriteGuard<'a, EventLog>,
     autoid: &'a AutoId,
     undo: Undo,
     committed: bool,
@@ -412,13 +507,13 @@ impl Drop for MemTx<'_> {
             return;
         }
         for id in self.undo.live_inserted.drain(..) {
-            self.postings.live.remove(&id);
+            self.postings.remove_live(&id);
         }
         for id in self.undo.immutable_inserted.drain(..) {
             self.postings.immutable.remove(&id);
         }
         for posting in self.undo.live_removed.drain(..) {
-            self.postings.live.insert(posting.id, posting);
+            self.postings.insert_live(posting);
         }
         for tid in self.undo.transfers_inserted.drain(..) {
             self.transfers.remove(&tid);
@@ -447,7 +542,7 @@ impl LedgerTx for MemTx<'_> {
     async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError> {
         let mut spent = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(posting) = self.postings.live.remove(id) {
+            if let Some(posting) = self.postings.remove_live(id) {
                 spent.push(SpentPosting {
                     id: posting.id,
                     owner: posting.owner,
@@ -465,7 +560,7 @@ impl LedgerTx for MemTx<'_> {
                 slot.insert(p.clone());
                 self.undo.immutable_inserted.push(p.id);
             }
-            self.postings.live.insert(p.id, p.clone());
+            self.postings.insert_live(p.clone());
             self.undo.live_inserted.push(p.id);
         }
         Ok(())
@@ -478,9 +573,8 @@ impl LedgerTx for MemTx<'_> {
     ) -> Result<Cent, StoreError> {
         Cent::checked_sum(
             self.postings
-                .live
-                .values()
-                .filter(|p| p.owner == *account && p.asset() == *asset)
+                .live_of(account.id, Some(account.sub), Some(asset))
+                .into_iter()
                 .map(|p| internals::cent(&p.signed())),
         )
         .map_err(|_| StoreError::Internal("commit: monetary overflow".to_string()))
@@ -532,7 +626,7 @@ impl CommitStore for InMemoryStore {
         let transfers = self.transfers.write().await;
         let transfer_accounts = self.transfer_accounts.write().await;
         let events = self.events.write().await;
-        let events_len = events.len();
+        let events_len = events.entries.len();
 
         Ok(Box::new(MemTx {
             accounts,
@@ -560,12 +654,8 @@ impl EventStore for InMemoryStore {
         let mut events = self.events.write().await;
         // Idempotent on the dedup key: a replayed transfer or lifecycle-transition
         // event returns the existing seq instead of inserting a duplicate.
-        if let Some(key) = event_dedup_key(&event.kind)
-            && let Some(existing) = events
-                .iter()
-                .find(|e| event_dedup_key(&e.kind).as_deref() == Some(key.as_str()))
-        {
-            return Ok(existing.seq);
+        if let Some(seq) = events.seq_of(&event.kind) {
+            return Ok(seq);
         }
         let seq = self.autoid.next() as u64;
         events.push(LedgerEvent {
@@ -583,6 +673,7 @@ impl EventStore for InMemoryStore {
     ) -> Result<Vec<LedgerEvent>, StoreError> {
         let events = self.events.read().await;
         Ok(events
+            .entries
             .iter()
             .filter(|e| e.seq > after_seq)
             .take(limit as usize)

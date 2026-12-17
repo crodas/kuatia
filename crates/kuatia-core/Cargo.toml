@@ -22,3 +22,6 @@ i128 = ["kuatia-types/i128"]
 kuatia-types.workspace = true
 sha2.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+proptest = { workspace = true }

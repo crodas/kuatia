@@ -23,9 +23,11 @@ The walk repairs nothing. A finding is a fact about the store, and what to do ab
 |---|---|---|
 | 1 | Conservation, per transfer and per asset | The core safety invariant |
 | 2 | The stored id is the hash of the stored bytes | [ADR-0018](adr/0018-public-api-vocabulary.md) |
-| 3 | Every live row is a real posting that no committed envelope consumed | [ADR-0011](adr/0011-correctness-first-append-only-hot-indexes.md): the hot index is disposable |
+| 3 | The live index and the transfer log agree in both directions | [ADR-0011](adr/0011-correctness-first-append-only-hot-indexes.md): the hot index is disposable |
 | 4 | The newest cache point equals the fold up to its watermark | [ADR-0013](adr/0013-cached-balance-projection.md): correctness never depends on the cache |
 | 5 | Each version chain is contiguous, and every snapshot pin names a real version | The append-only account model |
+
+Check 3 reads both ways. Every live row must be a real posting that no committed envelope consumed, and every posting a transfer created must still be live unless a transfer consumed it. The second direction is what catches value removed from the index out of band, which is the shape a half-applied transaction would leave. It needs no extra read: a created posting's id is the transfer plus its position in the envelope, so the walk derives the whole created set from the log it already pages (ADR-0042).
 
 A compaction passes check 1 like any other entry. It consumes a live set and creates their net, so the two sides agree, and it needs no exemption.
 
@@ -39,6 +41,7 @@ A compaction passes check 1 like any other entry. It consumes a live set and cre
 | `Record { fault: ForeignCanonicalVersion }` | The row was written under a version this build does not hash with |
 | `OrphanLivePosting` | A live row names a posting the immutable table does not hold |
 | `SpentButStillLive` | A consumed posting is back in the live index, so it can be spent again |
+| `MissingLivePosting` | A created posting is neither live nor consumed, so value left the ledger with no entry for it |
 | `CachePointDrift` | A cached read answers differently from the live sum |
 | `VersionChainBreak` | An account version was written outside the one transition path |
 | `UnknownAccountSnapshot` | A transfer pinned a snapshot that matches no version of that account |
@@ -62,3 +65,9 @@ A runnable walk is in `crates/kuatia/examples/verify.rs`:
 ```sh
 cargo run -p kuatia --example verify
 ```
+
+## What drives the walk
+
+`crates/kuatia/tests/simulation.rs` fails one step of a commit transaction and then runs the walk. Every step of one commit is covered, and three points inside a batch, so the all-or-nothing claim of [ADR-0015](adr/0015-atomic-storage-commit.md) is asserted and not only argued. One test spends a live posting outside any commit, which shows the walk can fail (ADR-0042).
+
+The walk is the oracle there, so a gap in the walk is a gap in that whole sweep. That is how the second direction of check 3 was found.

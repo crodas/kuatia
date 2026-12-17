@@ -28,6 +28,7 @@
 
 - [Crate reference](crates.md)
 - [The audit walk](verify.md)
+- [Performance](performance.md)
 - [SQL storage schema](storage-schema.md)
 - [Changelog](changelog.md)
 
@@ -111,4 +112,8 @@
     stated](adr/0039-the-read-consistency-model.md)
   - [0040: A settlement of an inflight is one
     transaction](adr/0040-a-settlement-is-one-transaction.md)
+  - [0041: Every cost claim carries a
+    figure](adr/0041-every-cost-claim-carries-a-figure.md)
+  - [0042: Fault injection, with the audit walk as the
+    oracle](adr/0042-fault-injection-with-the-walk-as-the-oracle.md)
   - [ADR template](adr/template.md)

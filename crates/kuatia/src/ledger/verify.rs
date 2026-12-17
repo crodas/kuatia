@@ -88,6 +88,15 @@ pub enum Finding {
         /// The live row with no immutable record.
         posting: PostingId,
     },
+    /// A posting a transfer created is in neither the live index nor the
+    /// consumed set of any transfer, so value left the ledger with no entry to
+    /// account for it.
+    MissingLivePosting {
+        /// The posting that should be live and is not.
+        posting: PostingId,
+        /// The transfer that created it.
+        created_by: TransferId,
+    },
     /// A posting a committed envelope consumed is still in the live index, so
     /// it can be spent a second time.
     SpentButStillLive {
@@ -148,7 +157,7 @@ impl Ledger {
         };
 
         let walked = self.walk_transfers(&mut report).await?;
-        self.walk_live_index(&mut report, &walked.consumed).await?;
+        self.walk_live_index(&mut report, &walked).await?;
         self.walk_accounts(&mut report, &walked.snapshots).await?;
         self.walk_cache_points(&mut report, &walked.keys).await?;
 
@@ -203,8 +212,17 @@ impl Ledger {
                         .or_default()
                         .push((id, pin.snapshot_id));
                 }
-                for new in record.envelope.creates() {
+                for (index, new) in record.envelope.creates().iter().enumerate() {
                     walked.keys.insert((new.owner, new.asset()));
+                    if let Ok(index) = u16::try_from(index) {
+                        walked.created.insert(
+                            PostingId {
+                                transfer: id,
+                                index,
+                            },
+                            id,
+                        );
+                    }
                 }
                 for posting in &consumed {
                     walked.keys.insert((posting.owner, posting.asset()));
@@ -215,12 +233,20 @@ impl Ledger {
         Ok(walked)
     }
 
-    /// Check 3. Every live row must be a real posting that nothing consumed.
+    /// Check 3. The live index and the transfer log must agree in both
+    /// directions: every live row is a real posting that nothing consumed, and
+    /// every posting a transfer created is live unless a transfer consumed it.
+    ///
+    /// The second direction is the one that catches value removed from the
+    /// index out of band. Without it a posting deleted from the live index is
+    /// invisible, because nothing else in the walk reads that row's absence.
     async fn walk_live_index(
         &self,
         report: &mut VerifyReport,
-        consumed: &HashMap<PostingId, TransferId>,
+        walked: &Walked,
     ) -> Result<(), LedgerError> {
+        let consumed = &walked.consumed;
+        let mut live: HashSet<PostingId> = HashSet::new();
         let mut after = None;
         loop {
             let page = self.store.page_live_postings(after, PAGE).await?;
@@ -231,6 +257,7 @@ impl Ledger {
             report.live_postings_checked += page.len() as u64;
 
             let ids: Vec<PostingId> = page.iter().map(|p| p.id).collect();
+            live.extend(ids.iter().copied());
             for (id, state) in ids.iter().zip(self.store.get_posting_states(&ids).await?) {
                 if state == PostingState::Missing {
                     report
@@ -244,6 +271,20 @@ impl Ledger {
                     });
                 }
             }
+        }
+
+        let mut absent: Vec<(PostingId, TransferId)> = walked
+            .created
+            .iter()
+            .filter(|(id, _)| !consumed.contains_key(*id) && !live.contains(*id))
+            .map(|(id, transfer)| (*id, *transfer))
+            .collect();
+        absent.sort_by_key(|(id, _)| *id);
+        for (posting, created_by) in absent {
+            report.findings.push(Finding::MissingLivePosting {
+                posting,
+                created_by,
+            });
         }
         Ok(())
     }
@@ -336,6 +377,11 @@ impl Ledger {
 struct Walked {
     /// Every consumed posting, and the transfer that consumed it.
     consumed: HashMap<PostingId, TransferId>,
+    /// Every posting the log says a transfer created, and the transfer that
+    /// created it. A created posting that nothing consumed must still be live,
+    /// and the id needs no store read: it is the transfer plus the position of
+    /// the posting in the envelope.
+    created: HashMap<PostingId, TransferId>,
     /// Every account snapshot pin, grouped by the account it names.
     snapshots: HashMap<AccountId, Vec<(TransferId, [u8; 32])>>,
     /// Every `(account, asset)` the log touches, which is where a cache point

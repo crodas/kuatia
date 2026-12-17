@@ -53,6 +53,59 @@ In this order, before the first commit against an upgraded database:
 
 ### Added
 
+- A deterministic fault injection in `crates/kuatia/tests/simulation.rs`. A
+  store wrapper fails the nth step of a commit transaction, and `Ledger::verify`
+  is the assertion, so the invariant is the library's own and not the test's.
+  ADR-0015 claims a commit is all-or-nothing and removed the whole recovery
+  subsystem on that claim, and no test asserted it. The sweep covers every step
+  of one commit and three points inside a batch, and the step number is the
+  whole reproduction (ADR-0042).
+- Property tests in `kuatia-core` and `kuatia-money`, over the greedy selection,
+  the agreement between resolve and validate, the content address, the 16-byte
+  storage codec, the checked arithmetic and the decimal round trip. The codec is
+  the one piece whose failure is silent: ADR-0016 lets the database order an
+  amount column directly, and one inversion would corrupt `MIN`, `MAX` and every
+  range predicate with no error (ADR-0042).
+- `Finding::MissingLivePosting`, a sixth kind of finding for the audit walk. A
+  posting a transfer created that is neither live nor consumed is value that
+  left the ledger with no entry for it.
+- Benchmarks in `crates/kuatia/benches`, one per cost claim a record makes, with
+  the figures in a new `doc/performance.md`. Six records claimed a cost and none
+  carried a figure, so each was argued from the shape of the code. The targets
+  are `commit`, `reads`, `audit` and `durability`, the last behind the `sqlite`
+  feature. No record quotes a number, because a record outlives the machine that
+  produced it (ADR-0041).
+
+### Fixed
+
+- `Ledger::verify` checks the live index in both directions. It required every
+  live row to be a real posting that nothing consumed, and nothing required the
+  converse: that a posting a transfer created is still live unless a transfer
+  consumed it. So a row deleted from the live index out of band was invisible,
+  which is the exact shape a half-applied transaction would leave, and the one
+  fault class the walk existed to catch was the one it missed. The fix costs no
+  new store read, because a created posting's id is the transfer plus its
+  position in the envelope. Found by the fault injection on its first run
+  (ADR-0042).
+- `InMemoryStore` indexes its event log by dedup key. An append deduplicates on
+  that key and used to find it by walking the whole stream, formatting a key per
+  stored event, so every commit paid for every event the ledger ever recorded.
+  A batch of thirty-two transfers fell from 646 µs to 299 µs, and a commit
+  against a live set of 1024 postings fell from 996 µs to 145 µs.
+- `InMemoryStore` indexes its live postings by `(owner, asset)` and by base
+  account. It held them in one map and filtered that map on every per-account
+  read, so a balance read of one account paid for every live posting in the
+  store, and so did the balance guard inside a commit. A read beside 1024 other
+  funded accounts fell from about 47 µs to 264 ns. A read on an account that
+  owns most of the live set costs about half as much again, which is the trade
+  an index makes.
+
+  Both were in the reference store and in neither backend's design: the SQL
+  backend always had both indexes. The benchmarks of ADR-0041 found them on
+  their first run.
+
+### Added
+
 - `Ledger::verify`, the audit walk. Nothing checked that the store still holds
   what the ledger claimed: every invariant was enforced when a row was written
   and none was re-checked, so a row edited in the database, a hot index that
