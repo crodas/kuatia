@@ -294,6 +294,23 @@ records. See
 
 An account that permits overdraft has no floor to violate.
 
+## What a Read Guarantees
+
+Every read is account scoped (ADR-0023), and none of them takes a transaction. So a read beside a concurrent commit is eventually consistent, and this section states what that means rather than leaving it to be inferred.
+
+| Read | What it is | What a concurrent commit can do to it |
+|---|---|---|
+| `balance_exact` | One exact `SUM()` over the live rows of one `(account, asset)` | Nothing. The sum is one statement, so it sees the state before the commit or the state after it |
+| `balance`, `balance_as_of`, `turnover` | A cache-point read plus a folded tail, which is two statements | A commit between them is visible to the second and not the first. The answer is still a state the ledger held, and it may be older than the newest one |
+| `balances`, `holdings`, `list_subaccounts` | Several reads, one per subaccount or asset | Each is its own instant, so the set can mix instants. Two entries need not be from one moment |
+| `postings`, `history`, `query_transfers`, `query_postings` | Paged reads ordered by a key | A commit during the paging can add a row the walk has passed, or move one into a page already read |
+
+The guarantee each read does give is that it answers from committed state. A commit is one store transaction (ADR-0015), so no read observes half of one: a posting is live or spent, never both, and a transfer is recorded with every posting it created or with none.
+
+The invariant the module holds is that `balance` equals `balance_exact` once no commit is in flight. A cache point shortens the tail and never decides the answer, so correctness never depends on one (ADR-0013).
+
+An application that needs two figures from one instant takes that above the library. A read model off the event stream (ADR-0005) is where a consistent cross-account view belongs, because it can hold a snapshot and this ledger cannot.
+
 ## No Sequential Hash Chain
 
 An earlier design linked each transfer to the one before it through a hash

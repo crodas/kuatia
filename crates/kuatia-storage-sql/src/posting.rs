@@ -218,6 +218,40 @@ impl PostingStore for SqlStore {
         Ok(result)
     }
 
+    /// The primary key is `(transfer_id, idx)`, so the keyset predicate is the
+    /// lexicographic one on that pair. It is written out rather than as a row
+    /// comparison, because SQLite and PostgreSQL disagree on the latter under
+    /// `sqlx::Any`.
+    async fn page_live_postings(
+        &self,
+        after: Option<PostingId>,
+        limit: u32,
+    ) -> Result<Vec<Posting>, StoreError> {
+        let mut sql = format!(
+            "SELECT {} FROM {}",
+            self.dialect.posting_columns(),
+            joined("live_postings")
+        );
+        if after.is_some() {
+            sql.push_str(" WHERE (transfer_id > $1 OR (transfer_id = $1 AND idx > $2))");
+        }
+        sql.push_str(&format!(" ORDER BY transfer_id, idx LIMIT {limit}"));
+
+        let mut q = sqlx::query(&sql);
+        if let Some(after) = after {
+            q = q
+                .bind(transfer_id_to_hex(&after.transfer))
+                .bind(after.index as i16);
+        }
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        rows.iter()
+            .map(|row| row_to_posting(self.dialect, row))
+            .collect()
+    }
+
     async fn get_postings_by_account(
         &self,
         id: i64,

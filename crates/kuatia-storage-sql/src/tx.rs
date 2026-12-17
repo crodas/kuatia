@@ -258,13 +258,14 @@ impl LedgerTx for SqlTx<'_> {
         let tid_hex = transfer_id_to_hex(&record.receipt.transfer_id);
         let transfer_json = serialize_json(&record.envelope)?;
         let receipt_json = serialize_json(&record.receipt)?;
-        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book, value_date) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING")
+        sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book, value_date, canonical_version) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING")
             .bind(&tid_hex)
             .bind(&transfer_json)
             .bind(&receipt_json)
             .bind(record.created_at)
             .bind(record.envelope.book().0)
             .bind(record.envelope.value_date().map(|d| d.days()))
+            .bind(record.canonical_version.map(i16::from))
             .execute(&mut *self.tx)
             .await
             .map_err(internal)?;

@@ -114,6 +114,7 @@ async fn migration_017_adds_the_turnover_and_drops_the_cache_points() {
         "CREATE TABLE balance_projection (id BIGINT NOT NULL, account BIGINT NOT NULL, \
          subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, balance BLOB NOT NULL, \
          watermark BIGINT NOT NULL, PRIMARY KEY (id))",
+        "CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)",
         "CREATE TABLE _migrations (name TEXT PRIMARY KEY)",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
@@ -307,6 +308,10 @@ async fn migration_004_backfills_index_tables() {
     // isolating its backfill. In particular 008 (which merges the index tables
     // into `live_postings`) is pinned as applied so it does not run and clobber
     // the active/reserved tables this test inspects.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -404,6 +409,10 @@ async fn migration_005_backfills_account_head() {
     // Record every migration except 005 as applied so migrate() runs only 005.
     // 008 and 011 are pinned as applied so they do not run against a DB whose
     // 004 index tables were never created.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -481,6 +490,10 @@ async fn migration_008_merges_live_postings() {
         .unwrap();
 
     // Record every migration except 008 as applied so migrate() runs only 008.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -704,6 +717,10 @@ async fn migration_012_drops_reservation_and_keeps_rows_live() {
     }
 
     // Record every migration except 012 as applied so migrate() runs only 012.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -772,6 +789,10 @@ async fn migration_011_converts_text_amounts() {
     }
 
     // Record every migration except 011 as applied so migrate() runs only 011.
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -1253,6 +1274,7 @@ async fn value_date_window_filters_in_sql() {
                     envelope,
                     receipt: Receipt { transfer_id: tid },
                     created_at: 1000,
+                    canonical_version: None,
                 },
                 involved: &involved,
                 event: LedgerEvent {
@@ -1288,4 +1310,81 @@ async fn value_date_window_filters_in_sql() {
         .await
         .unwrap();
     assert_eq!(row.try_get::<i64, _>("n").unwrap(), 1);
+}
+
+/// The 018 migration adds the canonical-version column, and a row that is
+/// already there gets NULL.
+///
+/// The version byte is part of the hash preimage, so a recompute is only
+/// meaningful against the version that wrote the row. A row written before this
+/// column cannot say which version it used, and a default of the current one
+/// would assert something false about it. The audit walk reads NULL as
+/// unverifiable rather than tampered (ADR-0038).
+#[tokio::test]
+async fn migration_018_adds_the_canonical_version_as_null_for_existing_rows() {
+    let pool = new_pool().await;
+
+    sqlx::query("CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0, value_date BIGINT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book) VALUES ('bb', '{}', '{}', 5, 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("CREATE TABLE _migrations (name TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+        "013_value_date",
+        "016_transfer_accounts_time",
+        "017_turnover",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    SqlStore::new(pool.clone()).migrate().await.unwrap();
+
+    let row = sqlx::query("SELECT canonical_version FROM transfers WHERE id = 'bb'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        row.try_get::<Option<i16>, _>("canonical_version")
+            .unwrap()
+            .is_none(),
+        "a row written before the column records no version"
+    );
+
+    // A row written after it carries the version that wrote it.
+    sqlx::query("INSERT INTO transfers (id, transfer, receipt, created_at, book, canonical_version) VALUES ('cc', '{}', '{}', 6, 0, 6)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = sqlx::query("SELECT canonical_version FROM transfers WHERE id = 'cc'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        row.try_get::<Option<i16>, _>("canonical_version").unwrap(),
+        Some(6)
+    );
 }

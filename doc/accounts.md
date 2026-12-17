@@ -286,6 +286,13 @@ balance(account, asset) = sum(p.value for p in postings
 There is no stored balance field. So no drift can appear between the balance and
 the postings under it.
 
+`balance_exact` is that sum, as one statement, so a concurrent commit cannot
+split it. `balance` is the cached read: the closest cache point plus the tail
+folded onto it, which is two statements, so it can answer from a slightly older
+instant than the newest commit. Both answer from committed state, and they agree
+once no commit is in flight. See [what a read
+guarantees](architecture.md#what-a-read-guarantees).
+
 A read returns an [`Amount`](glossary.md#amount). The asset travels with the
 value, so a caller that holds two balances of different assets cannot add them.
 The money type underneath is not public. A caller gets the amount's own

@@ -15,6 +15,7 @@ with golden vectors. Depends only on `kuatia-types` and `sha2`.
 | `batch` | The overlay that lets a leg of a batch resolve against what an earlier leg created |
 | `compaction` | Folds the live set of one `(account, asset)` into one posting of its net sum |
 | `totals` | The gross debit and credit of an envelope, per account, which conservation cannot report |
+| `verify` | The pure checks of the audit walk: conservation and the recomputed id of one stored record (ADR-0038) |
 
 ## Validation invariants
 

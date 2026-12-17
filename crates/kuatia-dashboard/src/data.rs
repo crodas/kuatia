@@ -731,6 +731,7 @@ mod tests {
                 transfer_id: TransferId([9u8; 32]),
             },
             created_at: 0,
+            canonical_version: None,
         }
     }
 
@@ -758,6 +759,7 @@ mod tests {
                 transfer_id: TransferId([9u8; 32]),
             },
             created_at: 0,
+            canonical_version: None,
         }
     }
 

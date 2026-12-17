@@ -137,6 +137,10 @@ impl SqlStore {
                     sqlite: include_str!("migrations/017_turnover.sqlite.sql"),
                 },
             ),
+            (
+                "018_canonical_version",
+                Migration::Shared(include_str!("migrations/018_canonical_version.sql")),
+            ),
         ];
 
         for (name, migration) in migrations {

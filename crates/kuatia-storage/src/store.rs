@@ -33,6 +33,11 @@ pub struct TransferRecord {
     pub receipt: Receipt,
     /// Unix milliseconds when this record was created.
     pub created_at: i64,
+    /// The `CANONICAL_VERSION` that wrote this row, which is part of the hash
+    /// preimage. `None` is a row written before the column existed, whose
+    /// version cannot be recovered, so a recompute of its id proves nothing
+    /// (ADR-0038).
+    pub canonical_version: Option<u8>,
 }
 
 /// The page window and the filters a posting query takes.
@@ -141,6 +146,29 @@ pub trait PostingStore: Send + Sync {
     /// Return the derived [`PostingState`] of each id, aligned to the input
     /// order. An id that the immutable table does not hold is `Missing`.
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError>;
+
+    /// Page the whole live index, ordered by posting id, with no account
+    /// filter. `after` continues from the last id of the previous page, and
+    /// `None` starts at the beginning.
+    ///
+    /// This is the one read on the trait that no account bounds, and it exists
+    /// for the audit walk alone ([ADR-0038]). The walk checks that every live
+    /// row is a real posting that no committed envelope has consumed, which is
+    /// the claim [ADR-0011] makes about a disposable hot index and that nothing
+    /// else asserts. It folds no value, it pages, and it is off the request
+    /// path, which is what keeps it inside the rule [ADR-0023] states.
+    ///
+    /// Ordering by the posting id and not by a clock is what makes the paging
+    /// stable: an id is unique, so a page boundary cannot repeat or skip a row.
+    ///
+    /// [ADR-0011]: https://docs.rs/kuatia/latest/kuatia/
+    /// [ADR-0023]: https://docs.rs/kuatia/latest/kuatia/
+    /// [ADR-0038]: https://docs.rs/kuatia/latest/kuatia/
+    async fn page_live_postings(
+        &self,
+        after: Option<PostingId>,
+        limit: u32,
+    ) -> Result<Vec<Posting>, StoreError>;
 
     /// Sum the live postings of one `(account, asset)` pair, which is the
     /// balance of that account in that asset.

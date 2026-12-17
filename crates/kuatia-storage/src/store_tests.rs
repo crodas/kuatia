@@ -193,6 +193,7 @@ async fn commit_as(
                 envelope,
                 receipt: Receipt { transfer_id: tid },
                 created_at,
+                canonical_version: None,
             },
             involved: &involved,
             event: committed_event(tid),
@@ -585,6 +586,44 @@ pub async fn spent_posting_remains_in_immutable_table(store: &(impl Store + 'sta
     assert_eq!(state_of(store, p.id).await, PostingState::Spent);
 }
 
+/// The audit walk's read: the whole live index, across accounts, paged by the
+/// posting id. A spent posting is absent, and the pages partition the set with
+/// no repeat and no gap, which is what ordering by a unique key buys.
+pub async fn page_live_postings_walks_every_account(store: &(impl Store + 'static)) {
+    let first = make_posting([0xC1; 32], 0, 1, 1, 100);
+    let second = make_posting([0xC1; 32], 1, 2, 1, 200);
+    let third = make_posting([0xC2; 32], 0, 3, 1, 300);
+    let spent = make_posting([0xC2; 32], 1, 4, 1, 400);
+    seed_live(
+        store,
+        0xC1,
+        &[first.clone(), second.clone(), third.clone(), spent.clone()],
+    )
+    .await;
+    spend_live(store, 0xC3, &[spent.id]).await;
+
+    let all = store.page_live_postings(None, 100).await.unwrap();
+    let ids: Vec<_> = all.iter().map(|p| p.id).collect();
+    assert_eq!(
+        ids,
+        vec![first.id, second.id, third.id],
+        "the live index spans every account, and the spent row is gone"
+    );
+
+    // Walk it one page at a time and rebuild the same sequence.
+    let mut walked = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.page_live_postings(after, 2).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().map(|p| p.id);
+        walked.extend(page.into_iter().map(|p| p.id));
+    }
+    assert_eq!(walked, ids, "paging must partition the live set exactly");
+}
+
 /// The `Live` filter returns the postings that carry the balance, and excludes
 /// the spent ones.
 pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static)) {
@@ -853,6 +892,7 @@ pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
                 envelope,
                 receipt: Receipt { transfer_id: tid },
                 created_at: 2000,
+                canonical_version: None,
             },
             involved: &involved,
             event: committed_event(tid),
@@ -1113,6 +1153,7 @@ pub async fn commit_atomic_creates_and_returns_receipt(store: &(impl Store + 'st
                 envelope,
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &involved,
             event: committed_event(tid),
@@ -1159,6 +1200,7 @@ pub async fn commit_atomic_idempotent(store: &(impl Store + 'static)) {
             envelope: envelope.clone(),
             receipt: Receipt { transfer_id: tid },
             created_at: 1000,
+            canonical_version: None,
         },
         involved: &involved,
         event: committed_event(tid),
@@ -1203,6 +1245,7 @@ pub async fn commit_atomic_double_spend_rejects_and_applies_nothing(
                 envelope: EnvelopeBuilder::new().consumes(vec![funded.id]).build(),
                 receipt: Receipt { transfer_id: tid1 },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &involved,
             event: committed_event(tid1),
@@ -1221,6 +1264,7 @@ pub async fn commit_atomic_double_spend_rejects_and_applies_nothing(
                 envelope: EnvelopeBuilder::new().consumes(vec![funded.id]).build(),
                 receipt: Receipt { transfer_id: tid2 },
                 created_at: 2000,
+                canonical_version: None,
             },
             involved: &involved,
             event: committed_event(tid2),
@@ -1252,6 +1296,7 @@ pub async fn commit_atomic_rejects_frozen(store: &(impl Store + 'static)) {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &[AccountId::new(1)],
             event: committed_event(tid),
@@ -1283,6 +1328,7 @@ pub async fn commit_atomic_rejects_closed(store: &(impl Store + 'static)) {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &[AccountId::new(1)],
             event: committed_event(tid),
@@ -1317,6 +1363,7 @@ pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &[AccountId::new(1)],
             event: committed_event(tid),
@@ -1354,6 +1401,7 @@ pub async fn commit_atomic_rejects_surplus(store: &(impl Store + 'static)) {
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &[AccountId::new(1)],
             event: committed_event(tid),
@@ -1391,6 +1439,7 @@ pub async fn commit_atomic_rejects_an_uncleared_balance(store: &(impl Store + 's
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &[AccountId::new(1)],
             event: committed_event(tid),
@@ -1435,6 +1484,7 @@ pub async fn commit_atomic_lets_value_pass_through_a_clearing_account(
                 envelope: EnvelopeBuilder::new().build(),
                 receipt: Receipt { transfer_id: tid },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &[AccountId::new(1)],
             event: committed_event(tid),
@@ -1680,6 +1730,7 @@ impl BatchLeg {
                     transfer_id: self.transfer_id,
                 },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &self.involved,
             event: committed_event(self.transfer_id),
@@ -2543,6 +2594,7 @@ macro_rules! store_tests {
             get_posting_states_reflect_membership,
             get_posting_states_batch_preserves_order,
             spent_posting_remains_in_immutable_table,
+            page_live_postings_walks_every_account,
             get_postings_by_account_live_filter,
             live_balance_matches_rust_sum,
             live_balances_agree_with_the_single_read,

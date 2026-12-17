@@ -10,6 +10,7 @@ pub mod hash;
 pub mod posting_resolution;
 pub mod totals;
 pub mod validate;
+pub mod verify;
 
 pub use kuatia_types::*;
 
@@ -28,3 +29,4 @@ pub use validate::{
     Plan, PlanInput, RequiredState, ValidationError, constrained_balance_keys, required_state,
     validate_and_plan,
 };
+pub use verify::{RecordFault, check_conservation, check_id};

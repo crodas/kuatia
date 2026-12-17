@@ -17,11 +17,11 @@ use tracing::instrument;
 use kuatia_core::internals;
 use kuatia_core::internals::Cent;
 use kuatia_core::{
-    Account, AccountId, AccountSnapshotId, AssetId, BatchOverlay, Book, DEFAULT_BOOK, Envelope,
-    EnvelopeBuilder, NewPosting, Plan, PlanInput, Posting, PostingFilter, PostingId, Receipt,
-    ResolveInput, Transfer, TransferBuilder, TransferError, TransferId, ValidationError,
-    account_snapshot_id, constrained_balance_keys, draft_movements, envelope_id, required_state,
-    resolve_envelope, validate_and_plan,
+    Account, AccountId, AccountSnapshotId, AssetId, BatchOverlay, Book, CANONICAL_VERSION,
+    DEFAULT_BOOK, Envelope, EnvelopeBuilder, NewPosting, Plan, PlanInput, Posting, PostingFilter,
+    PostingId, Receipt, ResolveInput, Transfer, TransferBuilder, TransferError, TransferId,
+    ValidationError, account_snapshot_id, constrained_balance_keys, draft_movements, envelope_id,
+    required_state, resolve_envelope, validate_and_plan,
 };
 use kuatia_types::Amount;
 
@@ -347,6 +347,7 @@ impl Ledger {
             envelope: envelope.clone(),
             receipt: receipt.clone(),
             created_at: ts,
+            canonical_version: Some(CANONICAL_VERSION),
         };
         let event = LedgerEvent {
             seq: 0,
@@ -463,6 +464,7 @@ impl Ledger {
                     transfer_id: plan.transfer_id,
                 },
                 created_at: ts,
+                canonical_version: Some(CANONICAL_VERSION),
             };
             let event = LedgerEvent {
                 seq: 0,

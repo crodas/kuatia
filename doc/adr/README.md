@@ -8,7 +8,7 @@ sections are context, then drivers, then the considered options with their pros
 and cons, then the decision outcome, then the consequences, then the links.
 
 The numbers run in sequence. Nobody edits a record to reverse a decision.
-Instead a new record supersedes it. The next free number is 0034.
+Instead a new record supersedes it. The next free number is 0040.
 
 ## Index
 
@@ -51,6 +51,8 @@ Instead a new record supersedes it. The next free number is 0034.
 | [0035](0035-the-metadata-of-an-account-can-change.md) | The metadata of an account can change | accepted | `Ledger::set_metadata` appends a version carrying a new map, over the `commit_transition` the lifecycle verbs already use. The `accounts` row is keyed by version and the metadata is a column on it, so the storage needed no change and no migration. `transition` now mutates the whole `Account` and not its flags alone. The whole map is replaced, not merged. A frozen account accepts the change, a closed one refuses it, and a holding account refuses it as `InflightMetadataIsFixed`, because 0009 puts the deadline of a hold in that map. |
 | [0036](0036-the-error-enums-are-closed.md) | The error enums are closed to exhaustive matching | accepted | `#[non_exhaustive]` on the seven error enums that break no match site: `LedgerError`, `ValidationError`, `StoreError`, `PostingError`, `AmountError`, `InvalidDate` and `ParseDecimalError`. A caller writes its wildcard arm one time instead of once per release. Nothing in the workspace changed, because every `Display` and `source` impl is in-crate and every test and example already ends in a catch-all. `BatchOverlayError`, `ResolveError` and `TransferError` stay open: their `From` impls in `kuatia` have no `LedgerError` to return for an unnamed source. The store outcome enums stay open as a closed protocol, and `Side`, `PostingState`, `PostingFilter` and `InflightState` stay open as closed domains. |
 | [0037](0037-a-caller-supplied-commit-time.md) | A caller-supplied commit time, for an import | accepted | `Transfer::created_at` lets an import keep the instant its source ledger recorded, so `balance_as_of` answers for the real dates. 0019 rejected this and named the hazard: a row behind a watermark that `balance` never folds while `balance_exact` counts it. The guard makes that unreachable, refusing an instant at or below the newest cache point of any `(account, asset)` the commit touches. The instant is outside the content address, so an imported entry keeps its `TransferId` and `CANONICAL_VERSION` holds at 6. A native commit reads nothing extra. The event stream still orders by `seq`, so imported history reaches a subscriber as new. Amends 0019. |
+| [0038](0038-the-audit-walk.md) | The audit walk, and the one read that crosses every account | accepted | `Ledger::verify` walks the store and reports what it cannot reconcile: conservation per transfer, the recomputed id, live-index agreement, cache-point agreement and the account version chains. Each check asserts a claim a record made and nothing enforced after write time. `kuatia_core::verify` holds the pure half. Migration 018 adds a nullable `canonical_version`, because the version byte is in the preimage and a recompute would otherwise call every pre-0.4.0 row tampered; `NULL` reads as unverifiable. `page_live_postings` is the one trait read no account bounds, exempted from 0023 as an administrative operation off the request path. The walk is point-in-time, because the log pages by a commit time that is not unique. |
+| [0039](0039-the-read-consistency-model.md) | The read consistency model, stated | accepted | No read takes a transaction, so a read beside a commit is eventually consistent, and every document implied a guarantee instead of stating one. `balance_exact` is one aggregate and cannot be split. `balance`, `balance_as_of` and `turnover` read a cache point and then fold a tail, so they can answer from an older state. `balances` and `holdings` are a read per subaccount or asset, so one answer can mix instants. Every read answers from committed state, because a commit is one store transaction. `balance` equals `balance_exact` once no commit is in flight, which is what "at rest" meant. Documentation only. Answers recommended future ADR 7. |
 
 ## Removed records
 
@@ -103,10 +105,8 @@ and no record captures it yet. They are in rough order of priority:
    policy are both deferred, and that omission is deliberate today. The live
    index keeps the spent history physically apart from the live set
    (ADR-0011), which is where a retention policy applies.
-7. **The consistency model for a read and a projection**: a balance is a sum
-   over the live postings, and that sum takes no transaction. So a read that
-   runs beside a commit is eventually consistent. The documents imply the
-   guarantee on the read side and never state it.
+7. ~~**The consistency model for a read and a projection**~~: written as
+   [ADR-0039](0039-the-read-consistency-model.md).
 8. **An accounting class on an account**: an account has no dimension for an
    asset, a liability, equity, income or an expense. So the ledger cannot group
    a balance sheet or a profit-and-loss statement. Nobody has decided where that

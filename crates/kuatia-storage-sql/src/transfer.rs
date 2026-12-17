@@ -10,14 +10,32 @@ use kuatia_types::*;
 use crate::SqlStore;
 use crate::row::{deserialize_json, transfer_id_to_hex};
 
+/// Decode the `canonical_version` column, which migration 018 added as
+/// nullable. A row written before it reads as `None`, and the audit walk calls
+/// such a row unverifiable rather than tampered (ADR-0038). The column is
+/// `SMALLINT`, so it decodes through `i16` and narrows.
+fn canonical_version_of(row: &sqlx::any::AnyRow) -> Result<Option<u8>, StoreError> {
+    let raw: Option<i16> = row
+        .try_get("canonical_version")
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    raw.map(|v| {
+        u8::try_from(v).map_err(|_| {
+            StoreError::Internal(format!("canonical_version {v} is outside a version byte"))
+        })
+    })
+    .transpose()
+}
+
 #[async_trait]
 impl TransferStore for SqlStore {
     async fn get_transfer(&self, id: &TransferId) -> Result<Option<TransferRecord>, StoreError> {
-        let row = sqlx::query("SELECT transfer, receipt, created_at FROM transfers WHERE id = $1")
-            .bind(transfer_id_to_hex(id))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row = sqlx::query(
+            "SELECT transfer, receipt, created_at, canonical_version FROM transfers WHERE id = $1",
+        )
+        .bind(transfer_id_to_hex(id))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
 
         match row {
             None => Ok(None),
@@ -35,6 +53,7 @@ impl TransferStore for SqlStore {
                     envelope: deserialize_json(&transfer_json)?,
                     receipt: deserialize_json(&receipt_json)?,
                     created_at,
+                    canonical_version: canonical_version_of(&row)?,
                 }))
             }
         }
@@ -48,7 +67,7 @@ impl TransferStore for SqlStore {
         // `sub == None` spans every subaccount of `id`; `Some(s)` restricts to
         // one. The subaccount is matched only for equality.
         let mut sql = String::from(
-            "SELECT t.id, t.transfer, t.receipt, t.created_at FROM transfers t INNER JOIN transfer_accounts ta ON t.id = ta.transfer_id WHERE ta.account_id = $1",
+            "SELECT t.id, t.transfer, t.receipt, t.created_at, t.canonical_version FROM transfers t INNER JOIN transfer_accounts ta ON t.id = ta.transfer_id WHERE ta.account_id = $1",
         );
         if sub.is_some() {
             sql.push_str(" AND ta.subaccount = $2");
@@ -79,6 +98,7 @@ impl TransferStore for SqlStore {
                 envelope: deserialize_json(&transfer_json)?,
                 receipt: deserialize_json(&receipt_json)?,
                 created_at,
+                canonical_version: canonical_version_of(row)?,
             });
         }
         Ok(result)
@@ -160,7 +180,7 @@ impl TransferStore for SqlStore {
 
         let (offset, limit) = kuatia_storage::query::window(query.offset, query.limit);
         let data_sql = format!(
-            "SELECT t.transfer, t.receipt, t.created_at {from_clause}{where_sql} \
+            "SELECT t.transfer, t.receipt, t.created_at, t.canonical_version {from_clause}{where_sql} \
              ORDER BY {time_column} LIMIT {limit} OFFSET {offset}"
         );
         let mut data_q = sqlx::query(&data_sql);
@@ -207,6 +227,7 @@ impl TransferStore for SqlStore {
                 envelope: deserialize_json(&transfer_json)?,
                 receipt: deserialize_json(&receipt_json)?,
                 created_at,
+                canonical_version: canonical_version_of(row)?,
             });
         }
         Ok(Page {

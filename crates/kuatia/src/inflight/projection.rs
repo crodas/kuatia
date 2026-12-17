@@ -480,6 +480,7 @@ mod tests {
                 transfer_id: TransferId([0; 32]),
             },
             created_at: 0,
+            canonical_version: None,
         }
     }
 

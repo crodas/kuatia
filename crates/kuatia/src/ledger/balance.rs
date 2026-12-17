@@ -15,9 +15,23 @@
 //!
 //! The core contract of the module: the sum of every transfer delta of an
 //! account equals its live-posting sum. So **`balance` always equals
-//! `balance_exact` at rest**. Cache points are a pure optimization that
-//! shortens the tail. Correctness never depends on them, and reconciliation
-//! derives the authoritative value again to check it against a cache point.
+//! `balance_exact` once no commit is in flight**. Cache points are a pure
+//! optimization that shortens the tail. Correctness never depends on them, and
+//! reconciliation derives the authoritative value again to check it against a
+//! cache point.
+//!
+//! No read here takes a transaction, so what "in flight" costs is worth
+//! stating. [`balance_exact`](Ledger::balance_exact) is one exact aggregate, so
+//! a concurrent commit cannot split it. [`balance`](Ledger::balance),
+//! [`balance_as_of`](Ledger::balance_as_of) and
+//! [`turnover`](Ledger::turnover) each read a cache point and then fold a tail,
+//! which is two statements, so a commit between them is visible to the second
+//! and not the first. [`balances`](Ledger::balances) and
+//! [`holdings`](Ledger::holdings) are a read per subaccount or asset, so the
+//! entries of one answer can come from different instants. Every one of them
+//! answers from committed state, because a commit is one store transaction
+//! (ADR-0015). An application that needs two figures from one instant takes
+//! that above the library.
 //!
 //! Balances are always computed in Rust with checked arithmetic and are never
 //! summed across subaccounts (ADR-0007).
@@ -175,7 +189,7 @@ async fn fold_account_delta(
 /// time in `[from_ts, to_ts)`, where both bounds are optional. Then fold them
 /// into the [`Fold`] for that `(account, asset)`. `from_ts == None` spans from
 /// the first transfer; `to_ts == None` spans to the newest committed one.
-async fn fold_tail(
+pub(super) async fn fold_tail(
     store: &dyn Store,
     account: &AccountId,
     asset: &AssetId,

@@ -3,7 +3,7 @@
 Reference for the tables that `kuatia-storage-sql` creates. This is the composed
 end-state after a replay of every migration in
 `crates/kuatia-storage-sql/src/migrations/`, from `001_init` through
-`017_turnover`. It also covers the `_migrations` bookkeeping table,
+`018_canonical_version`. It also covers the `_migrations` bookkeeping table,
 which `crates/kuatia-storage-sql/src/migrate.rs` creates.
 
 This reference must stay current, so update it when a migration lands. For the
@@ -88,6 +88,7 @@ erDiagram
         BIGINT created_at
         BIGINT book
         BIGINT value_date
+        SMALLINT canonical_version
     }
     transfer_accounts {
         TEXT transfer_id PK
@@ -262,6 +263,7 @@ Committed envelope records and the account index that finds them. Owned by
 | `created_at` | `BIGINT` | | Unix millis when this entry was committed (default `0`). The ledger's own clock, or the instant an import supplies for an entry its source ledger already recorded. The balance cache folds its tail against it (ADR-0013), so a supplied value at or below an existing cache point is refused (ADR-0037). |
 | `book` | `BIGINT` | | Owning book id (default `0`). |
 | `value_date` | `BIGINT` | | Days since 1970-01-01 for the day this entry takes effect; `NULL` means the day it was committed. A filterable projection of `Envelope.value_date`, written at commit and never read back (ADR-0019). |
+| `canonical_version` | `SMALLINT` | | The `CANONICAL_VERSION` that wrote this row, which is part of the hash preimage. Nullable: a row written before migration 018 cannot say which version it used, and the audit walk calls such a row unverifiable rather than tampered (ADR-0038). |
 
 - **Primary key**: `id`.
 - **Indexes**: `idx_transfers_created_at (created_at)`,

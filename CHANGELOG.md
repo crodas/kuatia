@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Ledger::verify`, the audit walk. Nothing checked that the store still holds
+  what the ledger claimed: every invariant was enforced when a row was written
+  and none was re-checked, so a row edited in the database, a hot index that
+  drifted, or a cache point that no longer matched its watermark each passed
+  unnoticed. The walk runs five checks, each asserting a claim a record made:
+  conservation per transfer, the recomputed transfer id, live-index agreement,
+  cache-point agreement, and the account version chains. It returns a
+  `VerifyReport` of what it read and a `Vec<Finding>` of what it could not
+  reconcile, and it repairs nothing. `kuatia_core::verify` holds the pure half
+  as `check_conservation` and `check_id` over a `RecordFault`. The walk crosses
+  every account, which ADR-0023 forbids of a request-path read, so ADR-0038
+  states the exemption for an administrative operation. It is point-in-time:
+  the transfer log pages by a commit time that is not unique, so a commit
+  landing during the walk can be read twice or missed (ADR-0038).
+- `PostingStore::page_live_postings`, which pages the whole live index by
+  posting id with no account filter. It exists for the audit walk, and it is
+  the only read on the trait that no account bounds.
+- Migration 018 adds a nullable `canonical_version` to `transfers`. The version
+  byte is part of the hash preimage, so recomputing a row written under an
+  older version would report it as tampered. A row written from now on records
+  its version, and a row already present stays `NULL` and reads as
+  unverifiable.
+- An example, `verify`, which runs the walk against an in-memory ledger.
 - `Transfer::created_at` and `TransferBuilder::created_at`, which record the
   instant a source ledger committed an entry, so an existing history can be
   imported and `balance_as_of` answers for the real dates. `None` takes the
@@ -81,6 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `TransferRecord` gained a `canonical_version` field, so a struct literal
+  needs it. This breaks a third-party `Store` implementation that constructs
+  the record.
 - `Transfer` gained a `created_at` field, so a struct literal needs it. The
   builder and `Default` are unaffected, and the field deserializes to `None`
   when absent.

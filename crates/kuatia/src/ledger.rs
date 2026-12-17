@@ -35,10 +35,12 @@ mod lifecycle;
 mod projection;
 mod query;
 mod transition;
+mod verify;
 
 pub use balance::SubAccountBalance;
 pub use commit::MAX_BATCH_TRANSFERS;
 pub use projection::Projection;
+pub use verify::{Finding, VerifyReport};
 
 /// Default grace window (milliseconds) for the balance projection watermark. It
 /// is how far behind live a snapshot can advance, and it allows for the

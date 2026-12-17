@@ -27,6 +27,7 @@
 # Reference
 
 - [Crate reference](crates.md)
+- [The audit walk](verify.md)
 - [SQL storage schema](storage-schema.md)
 - [Changelog](changelog.md)
 
@@ -104,4 +105,8 @@
     matching](adr/0036-the-error-enums-are-closed.md)
   - [0037: A caller-supplied commit time, for an
     import](adr/0037-a-caller-supplied-commit-time.md)
+  - [0038: The audit walk, and the one read that crosses every
+    account](adr/0038-the-audit-walk.md)
+  - [0039: The read consistency model,
+    stated](adr/0039-the-read-consistency-model.md)
   - [ADR template](adr/template.md)

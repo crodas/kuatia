@@ -97,6 +97,7 @@ async fn concurrent_commits_spend_a_posting_once() {
                         envelope: Envelope::default(),
                         receipt: Receipt { transfer_id: tid },
                         created_at: 1000,
+                        canonical_version: None,
                     },
                     involved: &involved,
                     event: LedgerEvent {
@@ -166,6 +167,7 @@ async fn concurrent_commit_and_transition_do_not_deadlock() {
                         envelope: Envelope::default(),
                         receipt: Receipt { transfer_id: tid },
                         created_at: 1000,
+                        canonical_version: None,
                     },
                     involved: &involved,
                     event: LedgerEvent {
@@ -251,6 +253,7 @@ impl Leg {
                     transfer_id: self.transfer_id,
                 },
                 created_at: 1000,
+                canonical_version: None,
             },
             involved: &self.involved,
             event: LedgerEvent {

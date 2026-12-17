@@ -191,6 +191,23 @@ impl PostingStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn page_live_postings(
+        &self,
+        after: Option<PostingId>,
+        limit: u32,
+    ) -> Result<Vec<Posting>, StoreError> {
+        let postings = self.postings.read().await;
+        let mut live: Vec<Posting> = postings
+            .live
+            .values()
+            .filter(|p| after.is_none_or(|a| p.id > a))
+            .cloned()
+            .collect();
+        live.sort_by_key(|p| p.id);
+        live.truncate(limit as usize);
+        Ok(live)
+    }
+
     async fn get_postings_by_account(
         &self,
         id: i64,

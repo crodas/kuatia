@@ -13,6 +13,7 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `validate` | `validate_and_plan()`: single entry point for invariant enforcement |
 | `totals` | `account_deltas()` and `gross_totals()`: what an envelope moves, per account and as a gross debit and credit per asset. The two sides of an envelope are not the two sides of the book, so this is what reports a deposit as 500 against 500 |
 | `hash` | Double-SHA-256 (Secure Hash Algorithm), canonical encoding helpers, transfer/account hashing |
+| `verify` | `check_conservation()` and `check_id()` over a `RecordFault`: the pure checks the audit walk applies to one stored record (ADR-0038) |
 | `posting_selection` | Greedy largest-first posting selection for the intent layer |
 
 ### Key Types
@@ -120,6 +121,7 @@ or a hand-written `Store` does not compile `sqlx`.
 | `sql` | The SQL backend (`SqlStore`), under the `sqlite` or `postgres` feature |
 | `prelude` | The domain types, the builders, `Ledger`, and the stores in one import |
 | `workflow` | `run_transfers`: multi-transfer LIFO composition over `commit`/`reverse` |
+| `ledger::verify` | `Ledger::verify`, `VerifyReport`, `Finding`: the audit walk over the whole store |
 
 ### Open a ledger
 
@@ -167,6 +169,7 @@ transfer and adds no sequence of its own.
 | `commit_all(transfers)` | Several transfers as one atomic unit, applied in order over `store.commit_batch`, so a leg can spend what an earlier leg delivered. One refusal discards the batch, as `LedgerError::BatchRejected`. Capped at `MAX_BATCH_TRANSFERS` (ADR-0029) |
 | `commit_each(transfers)` | Each transfer on its own, with one `Result` per input in input order. A refusal costs that transfer alone. No outer `Result` and no cap, because no failure is global and each transfer is its own transaction (ADR-0034) |
 | `reverse(transfer_id)` | Builds a compensating envelope and runs `commit_envelope` |
+| `verify()` | Walks the store and reports what it cannot reconcile: conservation, the recomputed id, live-index agreement, cache-point agreement and the account chains. Repairs nothing. Administrative, so its cost grows with the ledger (ADR-0038) |
 | `compact(account, asset)` | Folds the live postings of one `(account, asset)` into one posting of their net sum, through the same commit path. `None` when there are fewer than two to fold. Moves no money (ADR-0024) |
 
 #### Intent Layer
