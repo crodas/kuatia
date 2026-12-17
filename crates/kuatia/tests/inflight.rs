@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use kuatia::ledger::MAX_BATCH_TRANSFERS;
 use kuatia::prelude::*;
 
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
@@ -477,4 +478,100 @@ async fn sweeping_twice_moves_nothing_the_second_time() {
     let before = bal(&ledger, 1, eur()).await;
     assert!(ledger.expire_due(10).await.unwrap().is_empty());
     assert_eq!(bal(&ledger, 1, eur()).await, before);
+}
+
+/// A confirmation of several legs settles in one transaction. A leg that the
+/// store refuses leaves none of the earlier legs applied (ADR-0040).
+#[tokio::test]
+async fn a_refused_leg_leaves_the_whole_confirmation_unapplied() {
+    let ledger = setup().await;
+    let auth = ledger.authorize(trade()).await.unwrap();
+
+    // A is the destination of the BTC leg, so the freeze guard refuses that
+    // leg inside the commit transaction and not before it.
+    ledger.freeze(1i64).await.unwrap();
+
+    let confirms = TransferBuilder::new()
+        .transfer(1, 2, money(eur(), 100))
+        .transfer(2, 1, money(btc(), 10))
+        .build()
+        .unwrap();
+    let err = ledger.confirm(&auth.inflight, confirms).await.unwrap_err();
+    assert!(
+        matches!(err, LedgerError::BatchRejected { index: 1, .. }),
+        "got {err:?}"
+    );
+    assert_eq!(
+        bal(&ledger, 2, eur()).await,
+        0,
+        "the EUR leg before the refused one did not apply"
+    );
+}
+
+/// Two movements that draw the same hold are checked against what that hold
+/// holds once. Before the settlement became one transaction each was checked
+/// against the same figure, so the pair could over-confirm.
+#[tokio::test]
+async fn two_movements_on_one_hold_cannot_over_confirm() {
+    let ledger = setup().await;
+    // Both funders deliver EUR to the fee account, so one hold collects both.
+    let shared = TransferBuilder::new()
+        .transfer(1, 3, money(eur(), 1))
+        .transfer(2, 3, money(eur(), 1))
+        .build()
+        .unwrap();
+    let auth = ledger.authorize(shared).await.unwrap();
+
+    let confirms = TransferBuilder::new()
+        .transfer(1, 3, money(eur(), 2))
+        .transfer(2, 3, money(eur(), 1))
+        .build()
+        .unwrap();
+    let err = ledger.confirm(&auth.inflight, confirms).await.unwrap_err();
+    assert!(matches!(err, LedgerError::Selection(_)), "got {err:?}");
+    assert_eq!(bal(&ledger, 3, eur()).await, 0, "nothing settled");
+}
+
+/// One transaction bounds how many legs a confirmation takes, which is the cost
+/// of the atomic settlement (ADR-0040).
+#[tokio::test]
+async fn a_confirmation_over_the_batch_cap_is_refused() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    ledger
+        .store()
+        .create_account(make_account(99, AccountFlags::empty()))
+        .await
+        .unwrap();
+    ledger
+        .create_asset(Asset::new(eur(), "EUR", "\u{20ac}", 2))
+        .await
+        .unwrap();
+    let count = i64::try_from(MAX_BATCH_TRANSFERS).unwrap() + 1;
+    let mut builder = TransferBuilder::new();
+    for id in 0..count {
+        let dest = 1000 + id;
+        ledger
+            .store()
+            .create_account(make_account(
+                dest,
+                AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
+            ))
+            .await
+            .unwrap();
+        builder = builder.transfer(99, dest, money(eur(), 1));
+    }
+    let auth = ledger.authorize(builder.build().unwrap()).await.unwrap();
+
+    let mut confirms = TransferBuilder::new();
+    for id in 0..count {
+        confirms = confirms.transfer(99, 1000 + id, money(eur(), 1));
+    }
+    let err = ledger
+        .confirm(&auth.inflight, confirms.build().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LedgerError::BatchTooLarge { .. }),
+        "got {err:?}"
+    );
 }

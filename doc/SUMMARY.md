@@ -109,4 +109,6 @@
     account](adr/0038-the-audit-walk.md)
   - [0039: The read consistency model,
     stated](adr/0039-the-read-consistency-model.md)
+  - [0040: A settlement of an inflight is one
+    transaction](adr/0040-a-settlement-is-one-transaction.md)
   - [ADR template](adr/template.md)

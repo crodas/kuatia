@@ -8,7 +8,7 @@ sections are context, then drivers, then the considered options with their pros
 and cons, then the decision outcome, then the consequences, then the links.
 
 The numbers run in sequence. Nobody edits a record to reverse a decision.
-Instead a new record supersedes it. The next free number is 0040.
+Instead a new record supersedes it. The next free number is 0041.
 
 ## Index
 
@@ -53,6 +53,7 @@ Instead a new record supersedes it. The next free number is 0040.
 | [0037](0037-a-caller-supplied-commit-time.md) | A caller-supplied commit time, for an import | accepted | `Transfer::created_at` lets an import keep the instant its source ledger recorded, so `balance_as_of` answers for the real dates. 0019 rejected this and named the hazard: a row behind a watermark that `balance` never folds while `balance_exact` counts it. The guard makes that unreachable, refusing an instant at or below the newest cache point of any `(account, asset)` the commit touches. The instant is outside the content address, so an imported entry keeps its `TransferId` and `CANONICAL_VERSION` holds at 6. A native commit reads nothing extra. The event stream still orders by `seq`, so imported history reaches a subscriber as new. Amends 0019. |
 | [0038](0038-the-audit-walk.md) | The audit walk, and the one read that crosses every account | accepted | `Ledger::verify` walks the store and reports what it cannot reconcile: conservation per transfer, the recomputed id, live-index agreement, cache-point agreement and the account version chains. Each check asserts a claim a record made and nothing enforced after write time. `kuatia_core::verify` holds the pure half. Migration 018 adds a nullable `canonical_version`, because the version byte is in the preimage and a recompute would otherwise call every pre-0.4.0 row tampered; `NULL` reads as unverifiable. `page_live_postings` is the one trait read no account bounds, exempted from 0023 as an administrative operation off the request path. The walk is point-in-time, because the log pages by a commit time that is not unique. |
 | [0039](0039-the-read-consistency-model.md) | The read consistency model, stated | accepted | No read takes a transaction, so a read beside a commit is eventually consistent, and every document implied a guarantee instead of stating one. `balance_exact` is one aggregate and cannot be split. `balance`, `balance_as_of` and `turnover` read a cache point and then fold a tail, so they can answer from an older state. `balances` and `holdings` are a read per subaccount or asset, so one answer can mix instants. Every read answers from committed state, because a commit is one store transaction. `balance` equals `balance_exact` once no commit is in flight, which is what "at rest" meant. Documentation only. Answers recommended future ADR 7. |
+| [0040](0040-a-settlement-is-one-transaction.md) | A settlement of an inflight is one transaction | accepted | `confirm`, `confirm_all` and `void` each looped over their legs and committed one at a time, so a failure on leg `k` left the legs before it applied and the caller owned a compensation it had no verb for. The three verbs now build one transfer per leg and pass the set to `commit_all` (ADR-0029), so a refusal on any leg applies none of them. Each leg keeps its own content address and stays reversible alone. `confirm` also checks the running claim on one hold against that hold once, rather than each movement against the same balance. The cost is `MAX_BATCH_TRANSFERS`, which now bounds the leg count of one settlement. |
 
 ## Removed records
 
@@ -116,3 +117,27 @@ and no record captures it yet. They are in rough order of priority:
    isolates nothing, so a tenant is a separate `Store` today. Nobody has
    decided whether the ledger must own a tenant dimension instead. See
    [glossary.md](../glossary.md#books-are-not-a-tenancy-boundary).
+10. **A balancing movement, which moves as much as the account holds**: this is
+   TigerBeetle's `balancing_debit` and `balancing_credit`, and it is the sweep
+   case and the payout case. It is deferred and the reason is a race, not a
+   cost. `resolve` runs read-only before the commit transaction, so an amount
+   it chose from a balance can be stale by the time the transaction opens.
+   TigerBeetle decides the amount inside its state machine. Matching that means
+   moving the resolve step inside the store transaction, which is the split
+   recommended record 2 above exists to defend.
+11. **A pending amount on an account**: TigerBeetle carries a pending debit and
+   a pending credit counter per account, so one read reports what is held. A
+   hold here is a per-destination subaccount (ADR-0009), so the same question
+   costs a read per subaccount and no counter exists to drift. Nobody has
+   decided whether the convenience is worth a stored figure that every commit
+   must keep true.
+12. **A write route on the dashboard**: `kuatia-dashboard` serves six `GET`
+   routes and the library is the only write path. A write route would put the
+   guarantees of the ledger behind HTTP, and it would make Kuatia a service
+   rather than a library. That is a product decision and not a technical one.
+13. **A re-check of the asset of each consumed posting**: `resolve_envelope`
+   trusts the `(account, asset)` key the loader gives it, rather than reading
+   the asset of each consumed posting back. ADR-0014 left the gap, and the
+   audit walk reports the result afterwards instead of refusing it at the
+   commit. The selection pass is the one place that still works in bare values,
+   so the fix wants the resolve benchmark of ADR-0041 first.

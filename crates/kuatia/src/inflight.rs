@@ -116,6 +116,17 @@ enum SettleRole {
     Void,
 }
 
+/// One leg of a settlement, before it becomes a transfer. `destination` is the
+/// leg the settlement belongs to, which the recorded metadata needs, and it is
+/// not always where the value goes: a void returns value to a funder and still
+/// names the destination of the leg.
+struct Settlement {
+    hold: AccountId,
+    target: AccountId,
+    destination: AccountId,
+    amount: Amount,
+}
+
 impl Ledger {
     // -----------------------------------------------------------------------
     // Authorize
@@ -229,29 +240,33 @@ impl Ledger {
 
     /// Confirm the whole inflight transaction. It sweeps what each hold still
     /// holds to its destination, and closes the drained holds.
+    ///
+    /// Every sweep settles in one transaction, so a failure on any leg leaves
+    /// the whole confirmation unapplied (ADR-0040).
     pub async fn confirm_all(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
-        let mut receipts = Vec::new();
+        let mut settlements = Vec::new();
+        let mut holds = Vec::new();
         for group in group_holds(&legs, *inflight)? {
             for asset in group.assets {
                 let bal = self.balance(&group.hold, &asset).await?;
                 if bal.is_positive() {
-                    receipts.push(
-                        self.settle(
-                            book,
-                            *inflight,
-                            group.hold,
-                            group.destination,
-                            group.destination,
-                            bal,
-                            SettleRole::Confirm,
-                        )
-                        .await?,
-                    );
+                    settlements.push(Settlement {
+                        hold: group.hold,
+                        target: group.destination,
+                        destination: group.destination,
+                        amount: bal,
+                    });
                 }
             }
-            self.close_if_drained(&group.hold).await?;
+            holds.push(group.hold);
+        }
+        let receipts = self
+            .settle_all(book, *inflight, SettleRole::Confirm, settlements)
+            .await?;
+        for hold in holds {
+            self.close_if_drained(&hold).await?;
         }
         Ok(receipts)
     }
@@ -267,9 +282,15 @@ impl Ledger {
     /// held. The hold forbids overdraft, which makes over-confirmation
     /// impossible in any case. A hold is closed once it is fully drained.
     ///
-    /// Movements settle in order, each in its own commit, so the batch is not
-    /// atomic. A movement that fails leaves the confirmations before it
-    /// applied.
+    /// Every movement settles in one transaction, so a failure on any one of
+    /// them leaves none of them applied (ADR-0040). Two movements that draw the
+    /// same hold are checked against what that hold holds once, and not each
+    /// against the same figure.
+    ///
+    /// # Errors
+    ///
+    /// [`LedgerError::BatchTooLarge`] when the call names more movements than
+    /// one transaction takes.
     pub async fn confirm(
         &self,
         inflight: &TransferId,
@@ -277,8 +298,9 @@ impl Ledger {
     ) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
-        let mut receipts = Vec::new();
+        let mut settlements = Vec::with_capacity(confirms.movements.len());
         let mut touched: BTreeSet<AccountId> = BTreeSet::new();
+        let mut claimed: BTreeMap<(AccountId, AssetId), i128> = BTreeMap::new();
         for m in &confirms.movements {
             let leg = legs
                 .iter()
@@ -292,26 +314,30 @@ impl Ledger {
                     asset: m.amount.asset_id(),
                 })?;
             let held = self.balance(&leg.hold, &m.amount.asset_id()).await?;
-            if m.amount.minor_units() > held.minor_units() {
+            let claim = claimed
+                .entry((leg.hold, m.amount.asset_id()))
+                .or_insert(0i128);
+            let wanted = claim
+                .checked_add(m.amount.minor_units())
+                .ok_or(LedgerError::Overflow)?;
+            if wanted > held.minor_units() {
                 return Err(LedgerError::Selection(InsufficientFunds {
                     available: held,
                     requested: m.amount.clone(),
                 }));
             }
-            receipts.push(
-                self.settle(
-                    book,
-                    *inflight,
-                    leg.hold,
-                    m.to,
-                    m.to,
-                    m.amount.clone(),
-                    SettleRole::Confirm,
-                )
-                .await?,
-            );
+            *claim = wanted;
+            settlements.push(Settlement {
+                hold: leg.hold,
+                target: m.to,
+                destination: m.to,
+                amount: m.amount.clone(),
+            });
             touched.insert(leg.hold);
         }
+        let receipts = self
+            .settle_all(book, *inflight, SettleRole::Confirm, settlements)
+            .await?;
         for hold in touched {
             self.close_if_drained(&hold).await?;
         }
@@ -324,10 +350,14 @@ impl Ledger {
 
     /// Void the whole inflight transaction. It returns what each hold still
     /// holds to the funders the leg table records, and closes the holds.
+    ///
+    /// Every return settles in one transaction, so a failure on any funder
+    /// leaves the whole void unapplied (ADR-0040).
     pub async fn void(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
-        let mut receipts = Vec::new();
+        let mut settlements = Vec::new();
+        let mut holds = Vec::new();
         for group in group_holds(&legs, *inflight)? {
             for asset in &group.assets {
                 // Return each hold's remaining balance to its funders; the pure
@@ -336,21 +366,21 @@ impl Ledger {
                 for FunderPayout { funder, give } in
                     distribute_to_funders(&legs, group.hold, &remaining)?
                 {
-                    receipts.push(
-                        self.settle(
-                            book,
-                            *inflight,
-                            group.hold,
-                            funder,
-                            group.destination,
-                            give,
-                            SettleRole::Void,
-                        )
-                        .await?,
-                    );
+                    settlements.push(Settlement {
+                        hold: group.hold,
+                        target: funder,
+                        destination: group.destination,
+                        amount: give,
+                    });
                 }
             }
-            self.close_if_drained(&group.hold).await?;
+            holds.push(group.hold);
+        }
+        let receipts = self
+            .settle_all(book, *inflight, SettleRole::Void, settlements)
+            .await?;
+        for hold in holds {
+            self.close_if_drained(&hold).await?;
         }
         Ok(receipts)
     }
@@ -509,32 +539,37 @@ impl Ledger {
     /// Commit a `hold -> target` settling transfer, tagged with the inflight
     /// role.
     #[allow(clippy::too_many_arguments)]
-    async fn settle(
+    async fn settle_all(
         &self,
         book: BookId,
         inflight: TransferId,
-        hold: AccountId,
-        target: AccountId,
-        destination: AccountId,
-        amount: Amount,
         role: SettleRole,
-    ) -> Result<Receipt, LedgerError> {
-        let meta = match role {
-            SettleRole::Confirm => InflightMeta::Confirm {
-                tx: inflight,
-                destination,
-            },
-            SettleRole::Void => InflightMeta::Void {
-                tx: inflight,
-                destination,
-            },
-        };
-        let tx = TransferBuilder::new()
-            .book(book)
-            .transfer(hold, target, amount)
-            .metadata(meta_map(&meta)?)
-            .build()?;
-        self.commit(tx).await
+        settlements: Vec<Settlement>,
+    ) -> Result<Vec<Receipt>, LedgerError> {
+        if settlements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut transfers = Vec::with_capacity(settlements.len());
+        for s in settlements {
+            let meta = match role {
+                SettleRole::Confirm => InflightMeta::Confirm {
+                    tx: inflight,
+                    destination: s.destination,
+                },
+                SettleRole::Void => InflightMeta::Void {
+                    tx: inflight,
+                    destination: s.destination,
+                },
+            };
+            transfers.push(
+                TransferBuilder::new()
+                    .book(book)
+                    .transfer(s.hold, s.target, s.amount)
+                    .metadata(meta_map(&meta)?)
+                    .build()?,
+            );
+        }
+        self.commit_all(&transfers).await
     }
 
     /// Close a holding account once no unspent posting is left on it. A no-op

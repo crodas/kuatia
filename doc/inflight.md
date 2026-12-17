@@ -118,6 +118,16 @@ receipt of the authorize commit comes from the `receipt()` method.
 - **State is derived.** The amount a leg still holds is `balance(hold, asset)`.
   The ledger sums the confirmed and voided amounts from the settlement transfers
   that the metadata tags. It stores nothing mutable.
+- **A settlement is one transaction.** `confirm`, `confirm_all` and `void` build
+  one transfer per leg and commit the set through `commit_all`. A refusal on any
+  leg applies none of them, so a failed settlement leaves the ledger as it was.
+  Each leg keeps its own content address and stays reversible on its own. See
+  [ADR-0040](adr/0040-a-settlement-is-one-transaction.md).
+
+The cost of that last one is a bound. One transaction takes at most
+`MAX_BATCH_TRANSFERS` legs, so a settlement of more is refused with
+`LedgerError::BatchTooLarge` and the caller splits it. A split is not atomic
+across its parts.
 
 ## Subaccounts and concurrency
 

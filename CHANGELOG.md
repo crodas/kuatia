@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 0.4.0
+
+In this order, before the first commit against an upgraded database:
+
+1. **Apply migrations 016, 017 and 018.** 017 is per-dialect, because the
+   turnover columns hold money and the column types differ. 018 is shared and
+   adds a nullable `canonical_version` to `transfers`. The runner records each
+   one, so a second run is a no-op.
+2. **Expect every row written before 018 to read as unverifiable.**
+   `Ledger::verify` recomputes a transfer id from the canonical bytes, and the
+   version byte is part of that preimage. A row that records no version cannot
+   say which preimage wrote it, so the walk reports it as unverifiable and never
+   as tampered. Rows written from now on carry their version and verify.
+3. **Move off the four builder verbs.** `pay`, `deposit`, `withdraw` and
+   `movement` are gone. A caller writes `transfer(debit, credit, amount)`, and
+   the amount must be positive, because the side the posting lands on carries
+   the direction (ADR-0017).
+4. **Take a `Result` from `TransferBuilder::build`.** The verb converts an
+   account as well as an amount, so either argument can fail.
+5. **Rename `kuatia_core::floor_balance_keys` to `constrained_balance_keys`.**
+6. **Set `DEBIT_MUST_NOT_EXCEED_CREDIT` on any account whose
+   `InsufficientFunds` you relied on.** Only an account with that flag returns
+   it now. An account with no balance flag mints the offset it owes instead, and
+   it reads no postings (ADR-0018, ADR-0026).
+7. **Add a wildcard arm to every `match` on a library error.** `LedgerError`,
+   `ValidationError`, `StoreError`, `PostingError`, `AmountError`, `InvalidDate`
+   and `ParseDecimalError` are `#[non_exhaustive]` now, so a later refusal is no
+   longer a breaking change (ADR-0036).
+8. **Fill the new fields of any struct literal you build.** `TransferRecord`
+   gained `canonical_version` and `Transfer` gained `created_at`. The builder
+   and `Default` are unaffected.
+9. **Implement `begin`, the steps of `LedgerTx`, and `page_live_postings` in a
+   hand-written `Store`.** `commit_envelope` and `commit_transition` are
+   provided methods now, and so is `commit_batch` (ADR-0028). The whole batch
+   therefore needs no backend code.
+10. **Split a settlement of more than `MAX_BATCH_TRANSFERS` legs.** `confirm`,
+    `confirm_all` and `void` settle in one transaction now, so a longer
+    settlement is refused with `BatchTooLarge`. A refusal inside one arrives as
+    `BatchRejected`, which names the position of the leg and carries the error
+    it would have produced alone (ADR-0040).
+
+`CANONICAL_VERSION` stays 6, so a stored transfer id still reproduces. The
+0.4.0 section had to say the opposite.
+
 ### Added
 
 - `Ledger::verify`, the audit walk. Nothing checked that the store still holds
@@ -104,6 +148,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Ledger::confirm`, `Ledger::confirm_all` and `Ledger::void` settle every leg
+  in one transaction. Each looped over its legs and committed one at a time, so
+  a failure on one leg left the legs before it applied, and the caller owned a
+  compensation it had no verb for. The three verbs now build one transfer per
+  leg and pass the set to `commit_all`, so a refusal on any leg applies none of
+  them. Each leg keeps its own content address and stays reversible on its own.
+  `MAX_BATCH_TRANSFERS` now bounds how many legs one settlement takes, and a
+  longer settlement is refused with `LedgerError::BatchTooLarge`. A refusal
+  inside the transaction arrives as `LedgerError::BatchRejected`, which names
+  the position of the leg and carries the error it would have produced alone.
+  `confirm` also compares the running claim on one hold against what that hold
+  holds, rather than each movement against the same balance (ADR-0040).
 - `TransferRecord` gained a `canonical_version` field, so a struct literal
   needs it. This breaks a third-party `Store` implementation that constructs
   the record.
