@@ -234,7 +234,7 @@ invariants the ledger already enforces. Concretely:
   authorized amount is the leg's amount in the metadata leg table. Confirmed is
   authorized minus held. Whether a leg was confirmed or voided is read from the
   role tag on its settling transfer, not inferred from where the funds went.
-* **Termination closes the holds.** When a hold balance reaches zero, close it
+* **The end of a transaction closes the holds.** When a hold balance reaches zero, close it
   (legal, since it then has zero active postings). The inflight transaction is
   done when all its holds are closed.
 

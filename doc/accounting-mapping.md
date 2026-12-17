@@ -11,9 +11,9 @@ the goal of classical bookkeeping. The mechanical model is different:
 
 Debit and credit are native here. A `Posting` carries a
 [`Side`](glossary.md#side) and a magnitude, so a leg states its direction and
-the stored sign is derived from it. What the conservation check compares is
-still the two sides of the *envelope*, which are not the two sides of the book:
-see [the two sides of an envelope](#the-two-sides-of-an-envelope-are-not-the-two-sides-of-the-book).
+the stored sign is derived from it. The conservation check still compares the
+two sides of the *envelope*. Those are not the two sides of the book: see
+[the two sides of an envelope](#the-two-sides-of-an-envelope-are-not-the-two-sides-of-the-book).
 
 [How double entry works](double-entry.md) is the companion to this page: it
 states the conservation rule and then models a whole exchange with it. Start
@@ -41,7 +41,7 @@ accounting journal.
 | **Journal entry** (one balanced event) | Committed **`Transfer`** (intent) → **`Envelope`** (resolved) | One atomic accounting event. |
 | **Compound journal entry** | `Transfer` with multiple `Movement`s | One event that touches many accounts or assets. |
 | **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment, on one `Side`. A `Movement` is two-sided intent, an amount that moves `from` one account `to` another. It resolves into consumed and created postings, so it is not a 1:1 debit or credit line. |
-| **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | `validate_and_plan` enforces it, and reports `ConservationViolation` otherwise. The violation carries the gross debit and credit beside the two sums, because the two sides of an envelope do not read as a trial balance. |
+| **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | `validate_and_plan` enforces it, and reports `ConservationViolation` otherwise. The violation carries the gross debit and credit beside the two sums. The two sides of an envelope do not read as a trial balance. |
 | **Ledger** (accounts + running balances) | **Accounts + live postings** | A balance is a projection over the live (unspent) postings. The ledger never stores one. |
 | **Posting a transaction** (the verb) | **resolve + commit** (`Transfer` → `Envelope` → apply) | A collision that confuses: in Kuatia a *posting* is a noun, a value fragment, not the act of a record. |
 | **Accounting book** | *no direct equivalent unless modeled separately* | Kuatia `Book` is **not** this. |
@@ -139,15 +139,15 @@ Kuatia is UTXO-style, so the mechanism differs while the event grain stays
 identical. Debit and credit are native: each `Posting` carries a `Side`.
 
 What differs is the conservation check. It compares the two sides of the
-*envelope*, which are the postings consumed and the postings created, and those
-are not the debit and the credit side of the entry:
+*envelope*, which are the postings consumed and the postings created. Those are
+not the debit and the credit side of the entry:
 
 - A consumed posting is a deleted credit leg. It stood on the credit side when
   it was created, and spending it takes value out.
 - A change posting is a credit leg with no business counterpart. The resolver
   creates it when the selected postings exceed the amount owed.
 - A minted offset is a debit leg that an account with no floor creates for its
-  whole net debit, consuming nothing.
+  whole net debit, and it consumes nothing.
 
 So a deposit satisfies conservation as zero against zero: it consumes nothing
 and creates one debit of 500 beside one credit of 500. Both sides of the check

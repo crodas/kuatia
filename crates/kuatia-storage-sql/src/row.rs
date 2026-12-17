@@ -8,9 +8,9 @@
 //! depends on the backend, so every amount crosses this module through
 //! [`bind_money`] and [`row_to_cent`], and not through `Display`/`FromStr`.
 //!
-//! An amount column keeps the signed value, so a posting write applies its
-//! [`Side`](kuatia_types::Side) on the way out and a read splits the sign back
-//! into one on the way in.
+//! An amount column keeps the signed value. So a posting write applies its
+//! [`Side`](kuatia_types::Side) on the way out, and a read splits the sign
+//! back into one on the way in.
 
 use std::sync::Arc;
 

@@ -1570,7 +1570,7 @@ async fn compaction_consolidates_change_dust() {
 }
 
 /// A deposit and a withdrawal of the same size leave a boundary account at
-/// zero, so the fold creates no posting and the live set goes empty.
+/// zero. So the fold creates no posting, and the live set goes empty.
 #[tokio::test]
 async fn a_zero_net_compaction_empties_the_live_set() {
     let ledger = setup_ledger().await;
@@ -1608,8 +1608,8 @@ async fn a_repeated_compaction_replays_one_entry() {
     assert_eq!(live(&ledger, 99, usd()).await.len(), 1);
 }
 
-/// A reversal of a compaction is the same mirror swap as any entry: it spends
-/// the netted posting and gives back one posting per row that folded.
+/// A reversal of a compaction is the same mirror swap as any entry. It spends
+/// the netted posting, and gives back one posting per row that folded.
 #[tokio::test]
 async fn a_compaction_reverses() {
     let ledger = setup_ledger().await;
@@ -1785,8 +1785,8 @@ async fn a_clearing_account_refuses_an_entry_that_leaves_value_behind() {
     assert_eq!(ledger.balance(5, &usd()).await.unwrap().minor_units(), 0);
 }
 
-/// Value passes through a clearing account inside one entry: a credit in and a
-/// debit out net to zero, and both are written by the same transfer.
+/// Value passes through a clearing account inside one entry. A credit in and a
+/// debit out net to zero, and one transfer writes both.
 #[tokio::test]
 async fn value_passes_through_a_clearing_account_in_one_entry() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
@@ -1861,8 +1861,8 @@ async fn the_turnover_counts_the_gross_flow_a_balance_hides() {
     assert_eq!(flow.debit.minor_units(), 1000);
 }
 
-/// The gross debit of a floored account is the amount it owed and not the sum
-/// of the postings it spent, so the change never shows.
+/// The gross debit of a floored account is the amount it owed, and not the sum
+/// of the postings it spent. So the change never shows.
 #[tokio::test]
 async fn a_floored_payer_counts_what_it_owed_and_not_what_it_spent() {
     let ledger = setup_ledger().await;
@@ -1924,8 +1924,8 @@ async fn the_turnover_is_monotonic_across_a_cache_point() {
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
 }
 
-/// The default is debit normal, so a boundary account that mints its debits
-/// states a positive figure on its own side while the signed balance reads
+/// The default is debit normal. So a boundary account that mints its debits
+/// states a positive figure on its own side, where the signed balance reads
 /// negative.
 #[tokio::test]
 async fn a_debit_normal_account_states_its_debit_balance_as_a_positive_figure() {

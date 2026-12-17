@@ -9,9 +9,10 @@
 ## Context and Problem Statement
 
 `Store` is a trait with several sub-traits and more than one backend. There is
-an in-memory store, and a SQL store over SQLite and PostgreSQL. Since the dumb-storage saga recovery,
-the correctness of the saga depends on *identical* behaviour from every backend,
-down to the affected-row count that each primitive returns.
+an in-memory store, and a SQL store over SQLite and PostgreSQL. Since the
+dumb-storage saga recovery, the correctness of the saga depends on *identical*
+behaviour from every backend. That goes down to the affected-row count that each
+primitive returns.
 
 So how do we guarantee that two independent `Store` implementations have exactly
 the same observable semantics? And how do we keep them in step as the trait

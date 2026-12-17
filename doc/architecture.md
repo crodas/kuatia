@@ -5,9 +5,12 @@
 The ledger stores value as **postings**. Each posting is a quantity of a single
 asset on one side of the book, and exactly one account owns it. A
 [`Side`](glossary.md#side) says whether the entry is a debit or a credit, and
-the amount is a magnitude, so the stored sign is derived from the side rather
-than stated beside it. A credit leg is value the account controls. A debit leg
-covers an issuance, an external flow, an overdraft, or a system balance.
+the amount is a magnitude. The stored sign comes from the side, and no caller
+states it beside the value. A credit leg is value the account controls. A debit leg
+covers an issuance, an external flow, an overdraft, or a system balance. A
+transfer either moves credit postings that exist, or creates a debit leg beside
+the credit legs it funds. [Posting Selection](#posting-selection) below says
+which account gets which.
 
 An account balance is the sum of the live, unspent postings for that (account,
 asset) pair. There is no mutable balance field, so nothing can drift out of
@@ -134,7 +137,7 @@ sequenceDiagram
     L->>L: resolve(transfer) → envelope   [read-only]
     L->>L: load + validate_and_plan()     [pure core]
     L->>S: commit_envelope(consume, create, record, involved, event)
-    Note over S: one transaction —<br/>idempotency check, freeze/close,<br/>double-spend (delete-affected-count),<br/>balance floor and ceiling, then apply
+    Note over S: one transaction:<br/>idempotency check, freeze/close,<br/>double-spend (delete-affected-count),<br/>balance floor and ceiling, then apply
     S-->>L: Committed | AlreadyCommitted | Rejected
     L-->>C: Receipt (or mapped error)
 ```
@@ -237,9 +240,9 @@ The single per-account balance constraint is the `AccountFlags` bit
 | floor with ceiling, or the clearing rule with either | refused at creation | n/a |
 
 By default the ledger allows overdraft. Selection exists to prove that an
-account holds what it owes, so an unbounded account proves nothing: resolve
-creates one **debit leg** for its whole debit and consumes none of the postings
-it holds. The ledger then records the transfer, if it conserves value
+account holds what it owes, so an unbounded account proves nothing. Resolve
+creates one **debit leg** for its whole debit, and it consumes none of the
+postings it holds. The ledger then records the transfer, if it conserves value
 per asset, and nothing consumed against nothing created does (ADR-0026). A
 credit-line limit is an application concern, and the ledger does not enforce
 one.
@@ -249,7 +252,7 @@ credits. Its balance must not go negative, and it must not take a debit leg.
 Validation rejects a debit leg on such an account. It is also the only kind of
 account resolve selects postings for.
 
-`CREDIT_MUST_NOT_EXCEED_DEBIT` is the mirror, and it bounds the balance alone: a
+`CREDIT_MUST_NOT_EXCEED_DEBIT` is the mirror, and it bounds the balance alone. A
 credit leg is what every credit creates, so an account that could hold none
 could never receive value. That asymmetry is why `create_account` refuses both
 flags at once: the pair would leave an account unable to hold a posting of
@@ -257,7 +260,7 @@ either side (ADR-0027).
 
 `BALANCE_MUST_NET_TO_ZERO` is the clearing rule, and it bounds the balance at
 exactly zero. It bounds no posting either, so value passes through such an
-account inside one transfer, with a credit in and a debit out that net to zero.
+account inside one transfer. A credit in and a debit out net to zero.
 An entry that would leave value behind is refused as `NotCleared`. It is refused
 beside either bound, as redundant rather than contradictory (ADR-0033).
 
@@ -311,7 +314,15 @@ or more movements, and each one is an [`Amount`](glossary.md#amount) that moves
 from one account to another. The builder splits each movement into the
 `Movement { from, to, asset, amount }` that the resolve step reads.
 
-The resolve step aggregates the net debit per (account, asset) pair across all the movements. Then, for each pair with a positive net debit, `resolve_envelope` runs a **greedy largest-first** algorithm:
+The resolve step aggregates the net debit per (account, asset) pair across all the movements. Then, for each pair with a positive net debit, it reads the balance constraint of the account and takes one of two paths.
+
+An account that permits overdraft proves nothing by a selection, so
+`resolve_envelope` creates one **debit leg** for the whole net debit and
+consumes nothing. It reads no postings at all. A deposit therefore costs one
+account row and no live set (ADR-0026).
+
+An account that forbids overdraft must prove it holds what it owes, so
+`resolve_envelope` runs a **greedy largest-first** selection:
 
 1. Filter to the live credit postings of the target asset.
 2. Sort by value, highest first.
@@ -319,7 +330,10 @@ The resolve step aggregates the net debit per (account, asset) pair across all t
 
 If the selected sum passes the target, the resolve step creates a **change
 posting** that returns the remainder to the sender. This is exactly like a
-change output in Bitcoin.
+change output in Bitcoin. If the credit postings do not cover the debit, the
+transfer fails with `InsufficientFunds`. An account absent from the loaded set
+counts as one that forbids overdraft, so an under-fetch refuses the transfer
+and never creates value.
 
 Aggregation before selection means that several movements which debit the same
 account share one selection pass. So the resolver cannot select the same posting
@@ -350,7 +364,7 @@ See [ADR-0017](adr/0017-one-live-set-no-reservations.md).
 
 ## Compaction
 
-Selection breaks a balance into postings, and nothing puts them back. An account that permits overdraft is the worst case: resolve never selects for it, so it mints a posting on every debit rather than spending one, and nothing consumes what it already holds. The two signs never cancel. Every read that sums or lists the set pays for the growth.
+Selection breaks a balance into postings, and nothing puts them back. An account that permits overdraft is the worst case. Resolve never selects for it, so it mints a posting on every debit and spends none, and nothing consumes what it already holds. The two signs never cancel. Every read that sums or lists the set pays for the growth.
 
 `ledger.compact(account, asset)` consumes the live set of one `(account, asset)` and creates one posting of its net sum.
 
@@ -361,11 +375,11 @@ external USD live: {-100, -250, +50, -40, +10}
     creates  one posting of -330
 ```
 
-A compaction moves no money, so no balance read changes its answer. It is an ordinary journal entry through the one commit path, so it is content addressed, the freeze and close guards apply, and `reverse` undoes it. A net of zero creates no posting and leaves the live set empty. `compaction_limit` caps one call, so a long-neglected account converges over several.
+A compaction moves no money, so no balance read changes its answer. It is an ordinary journal entry through the one commit path. So it is content addressed, the freeze and close guards apply, and `reverse` undoes it. A net of zero creates no posting and leaves the live set empty. `compaction_limit` caps one call, so a long-neglected account converges over several.
 
-Two routes run it. A caller runs the method. The background task that a balance read already spawns for the cache point also folds, when the live set is at `compaction_threshold`. Both are best effort: a concurrent spend of a posting the fold chose makes the double-spend guard reject the entry, nothing is applied, and the next run folds what is left. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md).
+Two routes run it. A caller runs the method. The background task that a balance read already spawns for the cache point also folds, when the live set is at `compaction_threshold`. Both are best effort. A concurrent spend of a posting the fold chose makes the double-spend guard reject the entry. Nothing is applied, and the next run folds what is left. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md).
 
-The fold does not run inside `resolve`. Netting a credit against an account's offsets on every transfer would make two concurrent transfers consume the same rows, so one of them would be rejected on an account that every one of them touches. Minting instead of selecting (ADR-0026) exists for the same reason.
+The fold does not run inside `resolve`. A fold of a credit against an account's offsets on every transfer would make two concurrent transfers consume the same rows. One of them would then be rejected on an account that every one of them touches. The mint instead of a selection (ADR-0026) exists for the same reason.
 
 ## Multi-Transfer Composition
 

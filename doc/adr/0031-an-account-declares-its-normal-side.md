@@ -10,16 +10,16 @@
 
 [ADR-0030](0030-the-side-of-a-posting-is-a-type.md) gave a posting a `Side`. That names one leg. It is not a statement about the account the leg lands on, and the two are different: a credit-normal account still takes debit legs.
 
-A reader who sees only the leg tag takes it for the account's own side. A chart of accounts needs the second statement, because it reports every balance as a positive figure on the account's own normal side, and a figure on the other side as a contra balance.
+A reader who sees only the leg tag takes it for the account's own side. A chart of accounts needs the second statement. It reports every balance as a positive figure on the account's own normal side, and a figure on the other side as a contra balance.
 
-A signed balance in this ledger is a net credit position. A credit leg signs positive and a debit leg signs negative, so an account built from credits reads positive and one built from debits reads negative. That is the arithmetic a bound and a conservation sum need. It is not how a report reads.
+A signed balance in this ledger is a net credit position. A credit leg signs positive and a debit leg signs negative. So an account built from credits reads positive, and one built from debits reads negative. That is the arithmetic a bound and a conservation sum need. It is not how a report reads.
 
 ## Decision Drivers
 
 * The leg tag must not be mistaken for a statement about the account.
 * A report needs a figure on the account's own side, and the ledger holds a net.
 * An account carries no accounting class (see [accounts.md](../accounts.md#accounts-carry-no-accounting-class)), and this record must not quietly introduce one.
-* Nothing stored may move.
+* Nothing stored can move.
 
 ## Considered Options
 
@@ -64,7 +64,7 @@ Chosen option: a flag that declares the normal side and enforces nothing. It is 
 
 ### Negative Consequences
 
-* The default is debit normal, and an account that holds value is credit normal. So the common case is the one a caller has to state. The alternative was to default to credit normal, which would have made a boundary account the explicit one and read worse against a chart of accounts, where the debit-normal classes come first.
+* The default is debit normal, and an account that holds value is credit normal. So the common case is the one a caller has to state. The alternative was to default to credit normal. That would have made a boundary account the explicit one, and it reads worse against a chart of accounts, where the debit-normal classes come first.
 * A caller who sets no flag and calls the oriented read gets the negation of the balance. The doc comment says so, and the plain `balance` is the read for anyone who wants the net.
 
 ## Links

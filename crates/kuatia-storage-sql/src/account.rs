@@ -81,10 +81,10 @@ impl AccountStore for SqlStore {
         Ok(result)
     }
 
-    /// The `account_head` insert is the whole decision: its `ON CONFLICT DO
+    /// The `account_head` insert is the whole decision. Its `ON CONFLICT DO
     /// NOTHING` affected count names the winner, portably, where SQLite has no
-    /// `FOR UPDATE` and a probing read would lock nothing on PostgreSQL either,
-    /// the row being absent in the case this races on.
+    /// `FOR UPDATE`. A probing read would lock nothing on PostgreSQL either,
+    /// because the row is absent in the case this races on.
     ///
     /// The version row goes in first, so a loser must not leave it behind. The
     /// early return drops the handle, and that rolls it back.

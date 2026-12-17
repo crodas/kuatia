@@ -80,7 +80,7 @@ impl Side {
     /// into a posting, because an amount column keeps the signed value.
     ///
     /// Zero has no sign, so it comes back as a credit of nothing. The one
-    /// commit path never writes a posting of zero: a movement amount must be
+    /// commit path never writes a posting of zero. A movement amount must be
     /// positive, change is created only when it is positive, and a compaction
     /// of net zero creates no posting at all.
     pub fn split(amount: &Amount) -> Result<(Self, Amount), PostingError> {
@@ -242,7 +242,7 @@ impl NewPosting {
         }
     }
 
-    /// The same, naming the account the value came from.
+    /// The same, with the account the value came from.
     pub fn paid_by(mut self, payer: impl Into<AccountId>) -> Self {
         self.payer = Some(payer.into());
         self

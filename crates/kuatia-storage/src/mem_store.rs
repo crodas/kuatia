@@ -373,11 +373,11 @@ struct Undo {
 
 /// One transaction over [`InMemoryStore`], as the write guards it holds.
 ///
-/// Taking every guard for the life of the handle is what makes the transaction
-/// atomic here: no other writer runs while it is open, and no reader sees a
-/// half-applied state. The guards are taken in the order the store fixes,
-/// `accounts → postings → transfers → transfer_accounts → events`, so two
-/// transactions cannot deadlock against each other.
+/// One guard per map, held for the life of the handle, is what makes the
+/// transaction atomic here. No other writer runs while it is open, and no
+/// reader sees a half-applied state. The guards are taken in the order the
+/// store fixes, `accounts → postings → transfers → transfer_accounts →
+/// events`, so two transactions cannot deadlock against each other.
 struct MemTx<'a> {
     accounts: RwLockWriteGuard<'a, HashMap<AccountId, Vec<Account>>>,
     postings: RwLockWriteGuard<'a, PostingTables>,

@@ -53,27 +53,27 @@ pub struct SubAccountBalance {
 
 /// What a window of committed transfers did to one `(account, asset)`.
 ///
-/// `delta` is the signed net the balance moves by. `debit` and `credit` are the
-/// gross flow: what a counterparty paid in, and what the account paid out.
+/// `delta` is the signed net the balance moves by. `debit` and `credit` are
+/// the gross flow: what a counterparty paid in, and what the account paid out.
 ///
 /// The two sides of an envelope are not the two sides of the book, so the legs
-/// cannot be counted one by one. Consuming a posting of 100 to pay 30 would
-/// read as a debit of 100 and a credit of 70 in change, and folding a live set
-/// would read as traffic although compaction moves no money. Both inflate the
+/// cannot be counted one by one. A posting of 100 consumed to pay 30 would
+/// read as a debit of 100 and a credit of 70 in change. A folded live set
+/// would read as traffic, although compaction moves no money. Both inflate the
 /// figure with mechanics the account never transacted.
 ///
 /// So the credit side counts only the legs that face a counterparty, and the
 /// debit side is whatever those leave to explain:
 ///
-/// - A created credit leg counts as a credit when it carries a `payer`, which
-///   is what marks it as the destination of a movement rather than change or a
+/// - A created credit leg counts as a credit when it carries a `payer`. That
+///   is what marks it as the destination of a movement, and not change or a
 ///   fold.
 /// - A consumed debit leg counts as a credit too. Removing a debit returns
 ///   value, which is how a reversal undoes the debit side of an entry.
 /// - The debit side is `credit − delta`. An account's balance can only rise by
 ///   a credit, so whatever the credits do not account for went out.
-/// - A compaction is skipped. It consumes a live set and creates its net, so it
-///   is balance neutral by construction and no part of it is flow.
+/// - A compaction is skipped. It consumes a live set and creates its net, so
+///   it is balance neutral by construction and no part of it is flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Fold {
     /// The signed net.
@@ -363,15 +363,15 @@ impl Ledger {
     /// history.
     ///
     /// A balance says where an account stands. A turnover says how much passed
-    /// through it, which a balance cannot: an account that took in 10000 and
-    /// paid out 10000 stands at zero and is not idle. Both totals are
+    /// through it, which a balance cannot. An account that took in 10000 and
+    /// paid out 10000 stands at zero, and it is not idle. Both totals are
     /// magnitudes and both are monotonic, because nothing decrements a
     /// turnover.
     ///
-    /// It counts what the account transacted and not which postings carried it.
-    /// A floored payer that spends a posting of 100 to pay 30 reports a debit
-    /// of 30, because the change of 70 never left the account, and a compaction
-    /// reports nothing at all, because folding a live set moves no money. Value
+    /// It counts what the account transacted and not which postings carried
+    /// it. A floored payer that spends a posting of 100 to pay 30 reports a
+    /// debit of 30. The change of 70 never left the account. A compaction
+    /// reports nothing at all, because a folded live set moves no money. Value
     /// routed through a clearing account inside one entry does count on both
     /// sides, because a counterparty stands on each.
     ///
@@ -411,23 +411,25 @@ impl Ledger {
         })
     }
 
-    /// The balance of `account`, stated on the side the account is normally on.
+    /// The balance of `account`, stated on the side the account is normally
+    /// on.
     ///
-    /// A signed balance is a net credit position: a credit leg signs positive
-    /// and a debit leg signs negative, so an account built from credits reads
-    /// positive and one built from debits reads negative. That is the arithmetic
-    /// the ledger needs and it is not how a report reads. A chart of accounts
-    /// states every balance as a positive figure on its own normal side, and
-    /// reports a figure on the other side as a contra balance.
+    /// A signed balance is a net credit position. A credit leg signs positive
+    /// and a debit leg signs negative. So an account built from credits reads
+    /// positive, and one built from debits reads negative. That is the
+    /// arithmetic the ledger needs and it is not how a report reads. A chart
+    /// of accounts states every balance as a positive figure on its own normal
+    /// side. It reports a figure on the other side as a contra balance.
     ///
     /// So this read orients the balance:
     ///
-    /// - An account with [`CREDIT_NORMAL`](kuatia_core::AccountFlags::CREDIT_NORMAL) is normally net
-    ///   credited, and its signed balance already reads positive. It is
-    ///   returned as it stands.
+    /// - An account with
+    ///   [`CREDIT_NORMAL`](kuatia_core::AccountFlags::CREDIT_NORMAL) is
+    ///   normally net credited, and its signed balance already reads positive.
+    ///   It is returned as it stands.
     /// - An account without the flag is debit normal, which is the default. It
-    ///   is normally net debited, so its signed balance reads negative, and the
-    ///   figure here is the negation.
+    ///   is normally net debited, so its signed balance reads negative, and
+    ///   the figure here is the negation.
     ///
     /// A negative figure from this read is therefore a contra balance: an
     /// account standing on the side it does not normally stand on. The flag
@@ -605,18 +607,19 @@ impl Ledger {
         Ok(subs)
     }
 
-    /// Spawn the best-effort background maintenance of one `(account, asset)`:
-    /// a cache point gated on `snapshot_interval` new credits and debits, then
-    /// a compaction gated on `compaction_threshold` live postings. It takes a
-    /// `Ledger` clone, which is another handle on the same store, so it runs
-    /// from a `&self` read.
+    /// Spawn the best-effort background maintenance of one `(account, asset)`.
+    /// That is a cache point gated on `snapshot_interval` new credits and
+    /// debits, then a compaction gated on `compaction_threshold` live
+    /// postings. It takes a `Ledger` clone, which is another handle on the
+    /// same store, so it runs from a `&self` read.
     ///
-    /// `min_new` is the gate the append answers to: the configured interval for
-    /// a cache point that already exists, and zero to bootstrap the first one.
+    /// `min_new` is the gate the append answers to: the configured interval
+    /// for a cache point that already exists, and zero to bootstrap the first
+    /// one.
     ///
-    /// Both halves are disposable work, so a failure is logged and dropped: the
-    /// next read tries again, and neither the balance nor the live set is wrong
-    /// in the meantime.
+    /// Both halves are disposable work, so a failure is logged and dropped.
+    /// The next read tries again, and neither the balance nor the live set is
+    /// wrong in the meantime.
     ///
     /// A redundant spawn is cheap, and nothing suppresses it here. The
     /// storage-based debounce inside [`append_cache_point`] returns before the

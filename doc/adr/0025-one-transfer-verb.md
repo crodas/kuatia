@@ -18,15 +18,15 @@ exception to the rule it argued for.
 the arguments in another order.
 
 `deposit(to, amount, external)` was the only one that did work. It pushed two
-movements, a negative self-movement on the external account and a positive
-movement to the target, so the net debit on the external account came to zero.
+movements: a negative self-movement on the external account, and a positive
+movement to the target. So the net debit on the external account came to zero.
 
 So a caller met four names for one operation, and three of them hid which side
 of the movement each argument landed on. The fourth taught a caller that a
 deposit is a different kind of thing, which it is not.
 
 TigerBeetle names one operation. A transfer has a debit account, a credit
-account and an amount, and what an account can do with it is a property of the
+account and an amount. What an account can do with it is a property of the
 account.
 
 ## Decision Drivers
@@ -88,7 +88,7 @@ single-movement case with no builder.
 
 * Bad, because a `Transfer` is then assembled by calls named `transfer`. The
   journal-entry reading of ADR-0008 keeps `Movement` as the line of an entry, so
-  the type names stay right, but the verb and the container share a word.
+  the type names stay right. The verb and the container still share a word.
 
 ## Decision Outcome
 
@@ -96,13 +96,13 @@ Chosen option: **Option 3**.
 
 `Movement` keeps its name. Its `amount` is now always positive: the sign of a
 posting comes from the side it lands on, and no caller writes one. A zero or
-negative amount is refused at `build`, as `TransferError::NonPositiveAmount`,
-because the same value used to reach the commit and fail there as a
-conservation violation, which names the wrong cause.
+negative amount is refused at `build`, as `TransferError::NonPositiveAmount`.
+The same value used to reach the commit and fail there as a conservation
+violation, which names the wrong cause.
 
 The reference on `Ledger::transfer` is not optional. A transfer id is the hash
-of its content, and a debit account that permits overdraft consumes nothing, so
-two calls of the same amount between the same pair of accounts are one transfer
+of its content, and a debit account that permits overdraft consumes nothing. So
+two calls of the same amount between the same pair of accounts are one transfer,
 and the second commit reports a replay. A caller that wants no reference uses
 the builder, where the trap is documented on `reference`.
 

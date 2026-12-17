@@ -116,11 +116,11 @@ impl From<Infallible> for TransferError {
 /// The verb takes what the caller holds. An account arrives as an
 /// [`AccountId`], a reference to one, an [`Account`](crate::Account) row, a
 /// base id, an `(id, sub)` pair or an account code. An amount arrives as
-/// anything that converts into an [`Amount`]: `(500, usd)` for minor units,
-/// `("5.00", usd)` for the written form, and `(usd, cent)` for a value already
-/// in hand. A conversion that fails is held until [`build`](Self::build). So
-/// the chain stays fluent, and one bad argument cannot be mistaken for a
-/// committed transfer.
+/// anything that converts into an [`Amount`]. That is `(500, usd)` for minor
+/// units, `("5.00", usd)` for the written form, and `(usd, cent)` for a value
+/// already in hand. A conversion that fails is held until
+/// [`build`](Self::build). So the chain stays fluent, and one bad argument
+/// cannot be mistaken for a committed transfer.
 #[derive(Default)]
 pub struct TransferBuilder {
     transfer: Transfer,
@@ -138,8 +138,8 @@ impl TransferBuilder {
     /// Add one transfer: move `amount` out of `debit` and into `credit`.
     ///
     /// This is the only verb. A payment, a deposit and a withdrawal are the
-    /// same call, and what makes them differ is the balance constraint of the
-    /// account on the debit side. A debit account that permits overdraft mints
+    /// same call. The balance constraint of the account on the debit side is
+    /// what makes them differ. A debit account that permits overdraft mints
     /// the negative counterpart of the amount, so value enters the ledger at
     /// that account. One that forbids overdraft must cover the amount from its
     /// own live postings.

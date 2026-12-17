@@ -1,6 +1,6 @@
 # kuatia
 
-> **kuatia** (kuatiʼa) — Guaraní for *paper*, *document*, *writing*.
+> **kuatia** (kuatiʼa): Guaraní for *paper*, *document*, *writing*.
 > A fitting name for a small, append-only ledger library.
 
 Auditable, multi-asset UTXO-style ledger in Rust.
@@ -8,19 +8,19 @@ Auditable, multi-asset UTXO-style ledger in Rust.
 ## Overview
 
 kuatia models value as **postings**. Each posting is a quantity of one asset on
-one side of the book, owned by exactly one account: a `Side` says whether the
-entry is a debit or a credit, and the amount is a magnitude. Transfers atomically
-consume existing postings and create new ones, enforcing per-asset conservation.
-This gives the same safety guarantee as double-entry bookkeeping
-(`Σ debits = Σ credits`), expressed as `sum(consumed) == sum(created)` per asset
-over the signed form of each leg. There are no mutable balance fields, and an
-account's balance is always the sum of its live postings.
+one side of the book, and exactly one account owns it. A `Side` says whether the
+entry is a debit or a credit, and the amount is a magnitude. Every transfer
+enforces per-asset conservation. This gives the same safety guarantee as
+double-entry bookkeeping (`Σ debits = Σ credits`), expressed as
+`sum(consumed) == sum(created)` per asset over the signed form of each leg.
+There are no mutable balance fields, and an account's balance is always the sum
+of its live postings.
 
-It supports **journaling**: a committed transfer is a journal entry, a transfer
-with multiple movements is a compound journal entry (one balanced event touching
-many accounts, and, since each asset balances independently, many assets), and
-the append-only transfer log is the accounting journal. Replaying that log
-reconstructs every balance, so the ledger is auditable by construction. See
+It supports **journaling**. A committed transfer is a journal entry. A transfer
+with several movements is a compound journal entry: one balanced event that
+touches many accounts. It touches many assets too, because each asset balances
+on its own. The append-only transfer log is the accounting journal. A replay of
+that log rebuilds every balance, so the ledger is auditable by construction. See
 [doc/journaling.md](doc/journaling.md).
 
 ```
@@ -40,11 +40,28 @@ reconstructs every balance, so the ledger is auditable by construction. See
 └─────────────────────────────────────────────────────┘
 ```
 
+## Two ways value moves
+
+A transfer resolves one of two ways, and the balance constraint of the debit
+account decides which.
+
+| What resolve does | The debit account | The postings |
+|---|---|---|
+| Moves postings that exist | forbids overdraft | Selects its live credit postings largest-first, consumes them, and returns any change |
+| Creates a debit and credit pair | permits overdraft | Creates one debit leg for the whole debit, and consumes none |
+
+Per-asset conservation holds either way. A created pair satisfies it as zero
+against zero, because it consumes nothing and the two new legs cancel. The code
+and the records call the second path a mint, or the offset
+([ADR-0026](doc/adr/0026-mint-the-offset-for-an-unfloored-account.md)). The
+[balance bounds example](doc/examples/overdraft.md) runs both paths and prints
+the postings.
+
 ## Crates
 
-An application depends on **kuatia** alone. It re-exports the whole chain, the
-SQL backend as `kuatia::sql` behind the `sqlite` or `postgres` feature, so the
-crates below it are reachable without being named in a manifest. They are
+An application depends on **kuatia** alone. It re-exports the whole chain, and
+the SQL backend comes as `kuatia::sql` behind the `sqlite` or the `postgres`
+feature. So a crate below it is reachable, and no manifest names it. They are
 published for custom development: a hand-written `Store`, or an embedding of
 the pure core with no async layer at all.
 

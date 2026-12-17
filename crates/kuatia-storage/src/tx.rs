@@ -1,16 +1,17 @@
 //! The transaction a commit runs in, and the sequence that drives it.
 //!
-//! [`CommitStore`](crate::store::CommitStore) used to take a whole transfer and
-//! leave each backend to enforce the guards itself. Both backends then carried
-//! the same six phases in the same order, and they had already drifted: one
-//! derived the projected balance before the apply and the other read it after.
-//! A guard written two times is a guard that can disagree with itself.
+//! [`CommitStore`](crate::store::CommitStore) used to take a whole transfer
+//! and leave each backend to enforce the guards itself. Both backends then
+//! carried the same six phases in the same order, and they had already
+//! drifted. One derived the projected balance before the apply, and the other
+//! read it after. A guard written two times is a guard that can disagree with
+//! itself.
 //!
 //! A backend now opens a transaction and answers small mechanical questions.
 //! [`apply_envelope`], [`apply_batch`] and [`apply_transition`] hold the
-//! sequence, once, over [`LedgerTx`]. The transaction is still the store's, so a
-//! commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0015). What
-//! moved is who writes the order, not where the atomicity lives.
+//! sequence, once, over [`LedgerTx`]. The transaction is still the store's, so
+//! a commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0015).
+//! What moved is who writes the order, not where the atomicity lives.
 
 use std::collections::HashSet;
 
@@ -28,9 +29,9 @@ use crate::store::{
 
 /// What a spend took: enough to name the row and the balance it moved.
 ///
-/// The amount is deliberately absent. The sequence needs the key alone, and the
-/// claiming delete that reports these rows can name only its own table, so the
-/// asset registry is out of reach there.
+/// The amount is deliberately absent. The sequence needs the key alone, and
+/// the claiming delete that reports these rows can name only its own table. So
+/// the asset registry is out of reach there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpentPosting {
     /// The posting that was removed from the live index.
@@ -44,12 +45,13 @@ pub struct SpentPosting {
 /// One open store transaction, as the set of mechanical steps a commit needs.
 ///
 /// Every method runs inside the transaction, so a guard the sequence builds on
-/// one of these reads is strict and not best-effort. Dropping the handle without
-/// [`commit`](Self::commit) rolls the whole transaction back, which is what lets
-/// the sequence reject a transfer part way through and leave nothing behind.
+/// one of these reads is strict and not best-effort. A handle dropped with no
+/// [`commit`](Self::commit) rolls the whole transaction back. That is what
+/// lets the sequence reject a transfer part way through and leave nothing
+/// behind.
 ///
-/// A method is set-oriented wherever the sequence knows the whole set up front,
-/// so a backend answers in one round trip rather than one per row.
+/// A method is set-oriented wherever the sequence knows the whole set up
+/// front. A backend then answers in one round trip, and not one per row.
 #[async_trait]
 pub trait LedgerTx: Send {
     /// The receipt of an already-committed transfer, which makes a replay
@@ -60,7 +62,7 @@ pub trait LedgerTx: Send {
     /// two concurrent writers. `None` means no such account.
     ///
     /// The lock is what makes every later read in this transaction a decision
-    /// and not a guess, so the sequence takes it before it writes anything.
+    /// and not a guess. The sequence takes it before it writes anything.
     async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError>;
 
     /// The same lock over a whole set, answered in `ids` order so the caller can
@@ -135,13 +137,13 @@ pub trait LedgerTx: Send {
 
 /// Apply one validated transfer inside `tx`, without committing it.
 ///
-/// This is the whole commit policy, and the only copy of it. The caller commits
-/// the transaction when the outcome is [`CommitOutcome::Committed`] and drops it
-/// otherwise, so a rejection applies nothing.
+/// This is the whole commit policy, and the only copy of it. The caller
+/// commits the transaction when the outcome is [`CommitOutcome::Committed`]
+/// and drops it otherwise, so a rejection applies nothing.
 ///
-/// The order matters. The account locks come before any write, the spend is the
-/// claim on the consumed postings, and the balance bounds are read last because
-/// only then does the live set hold what the commit would leave.
+/// The order matters. The account locks come before any write, and the spend
+/// is the claim on the consumed postings. The balance bounds are read last,
+/// because only then does the live set hold what the commit would leave.
 ///
 /// # Errors
 ///
@@ -278,14 +280,15 @@ impl Bounded {
 
 /// Apply a whole batch of validated transfers inside `tx`, in the order given.
 ///
-/// Order is the whole difference from a loop of single commits. Request `k` runs
-/// after request `k-1` has written its rows, so it can consume a posting an
-/// earlier request created and the consumed id still names a committed row. The
-/// movements of one transfer are simultaneous, and the transfers of a batch are
-/// sequential.
+/// Order is the whole difference from a loop of single commits. Request `k`
+/// runs after request `k-1` wrote its rows, so it can consume a posting an
+/// earlier request created. The consumed id still names a committed row. The
+/// movements of one transfer are simultaneous, and the transfers of a batch
+/// are sequential.
 ///
-/// Every guard stays per request. A single balance read at the end of the batch
-/// would pass a breach in the middle, and each request is its own journal entry.
+/// Every guard stays per request. A single balance read at the end of the
+/// batch would pass a breach in the middle, and each request is its own
+/// journal entry.
 ///
 /// # Errors
 ///
@@ -341,14 +344,14 @@ pub async fn apply_batch(
 
 /// Apply one account-version transition inside `tx`, without committing it.
 ///
-/// The caller commits unless the outcome is
-/// [`TransitionOutcome::Rejected`]. An already-applied transition still commits,
-/// because it appends the event that a lost response may have dropped.
+/// The caller commits unless the outcome is [`TransitionOutcome::Rejected`].
+/// An already-applied transition still commits, because it appends the event
+/// that a lost response can drop.
 ///
 /// # Errors
 ///
-/// A [`StoreError`] is an IO or an invariant fault, and a refused transition is
-/// an `Ok(Rejected(..))` value.
+/// A [`StoreError`] is an IO or an invariant fault, and a refused transition
+/// is an `Ok(Rejected(..))` value.
 pub async fn apply_transition(
     tx: &mut dyn LedgerTx,
     next: &Account,

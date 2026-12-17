@@ -13,21 +13,28 @@
 boundary. `CommitStore::commit_envelope` takes a whole validated transfer, and
 each backend applies it and enforces the stateful guards itself.
 
-So each backend carried the whole commit policy: the idempotency read, the
-freeze and close guard, the double-spend claim, the balance floor and ceiling,
-the transfer record and the event, in that order. Two backends meant two copies.
-`commit_transition` was a second pair of copies for the version chain.
+So each backend carried the whole commit policy, in this order:
+
+1. the idempotency read,
+2. the freeze and close guard,
+3. the double-spend claim,
+4. the balance floor and ceiling,
+5. the transfer record,
+6. the event.
+
+Two backends meant two copies. `commit_transition` was a second pair of copies
+for the version chain.
 
 The copies had already drifted. `InMemoryStore` derived the projected balance
 **before** it applied the spends and the creates, from the surviving live rows
 plus the created deltas. The SQL backend read it **after**, from a live set that
 already held the result. Both answers were right. A guard written two times is a
-guard that can disagree with itself, and nothing in the conformance suite would
-have caught the day one of them did.
+guard that can disagree with itself. Nothing in the conformance suite would have
+caught the day one of them did.
 
 The cost also lands on anything new. A third backend has to reproduce the
-sequence rather than implement a store, and a change to a guard has to be made
-in every copy and kept identical by review.
+sequence, and it does not merely implement a store. A change to a guard has to
+be made in every copy, and kept identical by review.
 
 ## Decision Drivers
 
@@ -40,7 +47,7 @@ in every copy and kept identical by review.
 * A backend must stay able to apply a whole transfer its own way.
   [ADR-0015](0015-atomic-storage-commit.md) reserved exactly that route for a
   sharded store.
-* `Ledger` holds `Arc<dyn Store>`, so nothing added here may break object
+* `Ledger` holds `Arc<dyn Store>`, so nothing added here can break object
   safety.
 
 ## Considered Options
@@ -91,7 +98,7 @@ those two.
 **Cons:**
 
 * Bad, because the trait surface grows from two methods to one plus a handful
-  of steps, and each step needs a conformance test of its own.
+  of steps. Each step then needs a conformance test of its own.
 * Bad, because a backend loses the chance to fuse a guard and its write into
   one statement, unless it overrides.
 * Bad, because a store with no transaction of its own has to provide the
@@ -101,10 +108,10 @@ those two.
 
 Chosen option: **Option 3.**
 
-`LedgerTx` is the transaction as the steps a commit needs: read a transfer
-receipt, lock an account head, spend live postings, create postings, sum a live
-balance, record a transfer, append an account version, append an event, commit.
-Nothing on it decides anything.
+`LedgerTx` is the transaction as the steps a commit needs. It reads a transfer
+receipt, locks an account head, spends live postings and creates postings. It
+sums a live balance, records a transfer, appends an account version, appends an
+event, and commits. Nothing on it decides anything.
 
 `apply_envelope` and `apply_transition` in `kuatia_storage::tx` hold the order,
 and that is the only copy. The caller commits the transaction when the sequence
@@ -123,17 +130,17 @@ at all and the conformance suite could not drive one.
 asset. The sequence needs the owner and the asset to know which balance moved,
 and it never needs the value. A locking read also cannot join the asset
 registry, because PostgreSQL refuses `FOR UPDATE` on the nullable side of an
-outer join, and a `Posting` cannot be built without the asset definition.
+outer join. A `Posting` needs the asset definition, so it cannot be built there.
 
 The returned set is the single-winner claim. An id absent from it was already
-spent or a concurrent commit took it, so the sequence compares the two sets
-rather than trust a read taken before the delete.
+spent, or a concurrent commit took it. So the sequence compares the two sets,
+and it trusts no read taken before the delete.
 
 ### The balance is read after the writes
 
 Both backends now report the balance the commit would leave behind, because the
 sequence reads it after the spends and the creates are applied. That settles the
-drift in favour of the SQL derivation, and it makes the read trivial: a sum over
+drift in favour of the SQL derivation. It also makes the read trivial: a sum over
 the live rows, with no set of exclusions to carry.
 
 A transaction therefore has to see its own uncommitted writes. That was true of
@@ -142,9 +149,9 @@ now.
 
 ### This is not a return to the dumb-storage saga recovery
 
-the dumb-storage saga recovery drove dumb primitives from a
-saga because there was **no** shared transaction: it needed a write-ahead record
-and `Ledger::recover()` to put a half-applied state back together. A handle is a
+the dumb-storage saga recovery drove dumb primitives from a saga because there
+was **no** shared transaction. It needed a write-ahead record and
+`Ledger::recover()` to put a half-applied state back together. A handle is a
 real transaction with real rollback. There is no write-ahead record, there is no
 recovery, and a crash still leaves nothing half-applied.
 [ADR-0015](0015-atomic-storage-commit.md) stands, refined: the store owns the
@@ -152,7 +159,7 @@ transaction, and the sequence over it is written once.
 
 For the same reason this adds no posting state. "Reserve" is not a lifecycle
 step here. The spend inside the transaction is the claim, it is invisible
-outside, and a rollback undoes it, so
+outside, and a rollback undoes it. So
 [ADR-0017](0017-one-live-set-no-reservations.md) holds: a posting is live or
 spent with nothing between.
 
@@ -169,15 +176,14 @@ spent with nothing between.
 ### Negative Consequences
 
 * `InMemoryStore` takes a write guard on the accounts where the commit used to
-  take a read guard, because one handle serves both the commit and the
-  transition. A concurrent account read now waits for an open transaction. It is
+  take a read guard. One handle serves both the commit and the transition. A concurrent account read now waits for an open transaction. It is
   the in-process backend, and the guard order is unchanged, so no deadlock
   follows.
 * `InMemoryStore` has no rollback, so its handle logs what it touched and puts
   it back on drop. The log is proportional to the transaction and not to the
   ledger, and it is a second apply path to keep correct.
 * A step is a round trip. The sequence takes one account lock per involved
-  account, as the previous code did, so nothing regressed, but a set-oriented
-  lock is now the obvious next cut and it was not made here.
+  account, as the previous code did, so nothing regressed. A set-oriented lock
+  is now the obvious next cut, and it was not made here.
 * The SQL backend still writes one statement per created posting, per table. The
   step boundary makes a multi-row insert easy to add later and does not add it.

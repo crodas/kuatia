@@ -2,9 +2,11 @@
 
 ## Overview
 
-A transfer is the atomic unit of value movement in the ledger. It consumes the
-postings that exist and creates new ones. Per-asset conservation holds across
-both sides.
+A transfer is the atomic unit of value movement in the ledger. It resolves one
+of two ways: it moves postings that exist, or it creates a debit and credit
+pair and consumes nothing. The balance constraint of the debit account decides
+which, and [Resolve Algorithm](#resolve-algorithm) below has both paths.
+Per-asset conservation holds across both sides either way.
 
 There are two layers:
 
@@ -26,9 +28,9 @@ TransferBuilder::new()
     .build()?
 ```
 
-Each endpoint takes whatever names the account: an `AccountId`, a reference to
-one, an `Account` row, a base `i64`, an `(id, sub)` pair, or the account code as
-a string. A code that does not parse is held until `build`, the way a bad amount
+Each endpoint takes whatever names the account. That is an `AccountId`, a
+reference to one, an `Account` row, a base `i64`, an `(id, sub)` pair, or the
+account code as a string. A code that does not parse is held until `build`, the way a bad amount
 is, so `build` returns a `TransferError` that carries either failure.
 
 The stored movement holds the same thing:
@@ -42,8 +44,8 @@ struct Movement {
 ```
 
 The amount is always positive. The sign of a posting comes from the side it
-lands on, so a caller never writes one, and `build` refuses an amount that is
-zero or negative.
+lands on, so a caller never writes one. `build` refuses an amount that is zero
+or negative.
 
 An amount serializes with its asset's definition beside the value. So a stored
 movement reads back whole, and nothing has to consult the registry (ADR-0021).
@@ -57,8 +59,8 @@ owes value and forbids overdraft.
 
 ## The verb
 
-There is one verb. A payment, a deposit and a withdrawal are the same call, and
-what tells them apart is the balance constraint of the account on the debit side
+There is one verb. A payment, a deposit and a withdrawal are the same call. The
+balance constraint of the account on the debit side is what tells them apart
 (ADR-0025).
 
 It takes one `amount`, which is anything that converts into an
@@ -112,8 +114,8 @@ ledger.transfer(debit, credit, ("50.00", &usd), "order-91").await?;
 ```
 
 The reference is not optional here. A transfer id is the hash of its content,
-and a debit account that permits overdraft consumes nothing, so two calls of the
-same amount between the same pair of accounts are one transfer and the second
+and a debit account that permits overdraft consumes nothing. So two calls of the
+same amount between the same pair of accounts are one transfer, and the second
 commit reports a replay. See [Identity](#identity-and-the-reference) below. Use
 `TransferBuilder` and `ledger.commit` for a book, a value date, or more than one
 movement in one atomic entry.
@@ -230,8 +232,8 @@ payments of the same amount to the same account are two transfers, and the
 caller does nothing to make that true.
 
 A transfer that consumes nothing cannot distinguish itself. A debit account
-that permits overdraft mints its posting instead of spending one, so two
-transfers of the same amount out of it into the same account are byte-identical.
+that permits overdraft mints its posting and spends none. So two transfers of
+the same amount out of it into the same account are byte-identical.
 The ledger discards the second one as a replay. That covers every deposit and
 every issuance.
 
@@ -370,7 +372,7 @@ difference between the two.
 | Journal entries | one | one per transfer |
 | Legs | simultaneous | sequential |
 | Id, value date, book, reference | one of each | one per transfer |
-| A leg may spend an earlier leg's output | no | yes |
+| A leg can spend an earlier leg's output | no | yes |
 | Store transactions | one | one |
 | Reversible per leg | no | yes |
 
@@ -383,15 +385,15 @@ names a posting that is committed.
 Reach for one transfer unless an account that forbids overdraft must pay an
 asset it does not already hold. A currency exchange between two parties never
 needs more, fees included, because each side pays in the currency it holds and
-receives the other one. A batch is for the shape that does need more, for a leg
-that needs its own value date or its own reversal, and for the cost: one commit
-is one store transaction.
+receives the other one. A batch is for the shape that does need more, and for a
+leg that needs its own value date or its own reversal. It is also for the cost:
+one commit is one store transaction.
 
 A rejected leg discards the whole batch, the legs before it included.
 `LedgerError::BatchRejected` names the position of the leg at fault and carries
 the error it would have produced on its own. A leg that breaches the balance
-floor part way through is refused as well, even when a later leg would put the
-account back above it, because every leg is its own journal entry.
+floor part way through is refused as well. That holds even when a later leg
+would put the account back above it, because every leg is its own journal entry.
 
 `MAX_BATCH_TRANSFERS` caps the length of one batch. `workflow::run_transfers`
 stays for a longer sequence, and for the case where the progress of the earlier

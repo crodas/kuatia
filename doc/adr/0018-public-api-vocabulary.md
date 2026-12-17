@@ -63,7 +63,7 @@ Write the distinctions down rather than remove them.
 * Bad, because documentation that explains an avoidable choice is a cost on
   every read.
 
-#### Rename `Envelope` to `Transfer` throughout, collapsing the pair
+#### Rename `Envelope` to `Transfer` throughout, and collapse the pair
 
 Give the resolved form and the intent one shared word.
 
@@ -90,7 +90,7 @@ One way to ask for a balance.
 * Bad, because the commit path must read the authoritative sum to enforce the
   overdraft floor. It must never read the cache (ADR-0013, item 6).
 
-#### Fix the four separately, keeping every distinction that is real (chosen)
+#### Fix the four separately, and keep every distinction that is real (chosen)
 
 ## Decision Outcome
 

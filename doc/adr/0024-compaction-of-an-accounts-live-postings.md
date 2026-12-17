@@ -10,18 +10,18 @@
 
 An account that permits overdraft accumulates live postings that nothing ever consumes.
 
-A deposit is two movements, `movement(external, external, -X)` and `movement(external, to, X)`. The net debit on the boundary account is zero, so pass 2 of resolve never visits it, and the offset posting is created directly in pass 1. A withdrawal creates a positive posting on the same account. Selection consumes positive postings alone, so a negative posting is never a candidate. The live set of that account therefore grows by one row per deposit and one row per withdrawal, and the two signs never cancel.
+A deposit is two movements, `movement(external, external, -X)` and `movement(external, to, X)`. The net debit on the boundary account is zero, so pass 2 of resolve never visits it. Pass 1 creates the offset posting directly. A withdrawal creates a positive posting on the same account. Selection consumes positive postings alone, so a negative posting is never a candidate. The live set of that account therefore grows by one row per deposit and one row per withdrawal, and the two signs never cancel.
 
 Every read that sums or lists that set pays for the growth. `live_balance` is one aggregate over all of it, `resolve` loads all of it for an account it debits, and the dashboard draws all of it. The set is also unreadable: an account that received and paid a thousand times states its position in a thousand rows.
 
-the signed-posting model accepted posting selection and change making as the cost of signed postings, and item 6 of the future-ADR list in `README.md` records that nobody had decided what to do about the growth or the dust.
+the signed-posting model accepted posting selection and change making as the cost of signed postings. Item 6 of the future-ADR list in `README.md` records that nobody had decided what to do about the growth or the dust.
 
 ## Decision Drivers
 
 * A boundary account is the hottest account in a ledger. A deposit must not become slower or more likely to fail.
 * The money must not move. A fold that changed a balance would be a bug no audit could forgive.
 * `commit_envelope` is the only posting write (ADR-0017). A fold must go through it, not around it.
-* Every read stays account scoped (ADR-0023), so nothing here may scan for the accounts that need work.
+* Every read stays account scoped (ADR-0023), so nothing here can scan for the accounts that need work.
 * Exact arithmetic (ADR-0016). A fold sums money, so it sums with checked addition in Rust.
 
 ## Considered Options
@@ -37,13 +37,13 @@ Whenever an envelope creates a posting for an account that holds live negative p
 
 **Cons:**
 
-* Bad, because every transfer that credits a boundary account would consume the same rows. Two concurrent deposits would then race on the double-spend guard, one would be rejected, and an application that deposits in parallel would have to retry a transfer that works today.
+* Bad, because every transfer that credits a boundary account would consume the same rows. Two concurrent deposits would then race on the double-spend guard, and one would be rejected. An application that deposits in parallel would have to retry a transfer that works today.
 * Bad, because the contention lands on the one account a ledger can least afford to serialize.
 * Bad, because a credit's created posting merges into the net, so the movement it came from loses the posting that recorded it.
 
 #### Option 2: Compaction as its own entry, run explicitly and lazily
 
-Consume the live set of one `(account, asset)` and create one posting of its net sum, as an ordinary journal entry through the one commit path. A caller runs it, and so does the background task the balance projection already spawns from a read, once the live set is past a threshold.
+Consume the live set of one `(account, asset)` and create one posting of its net sum, as an ordinary journal entry through the one commit path. A caller runs it. So does the background task the balance projection already spawns from a read, once the live set is past a threshold.
 
 **Pros:**
 
@@ -56,7 +56,7 @@ Consume the live set of one `(account, asset)` and create one posting of its net
 **Cons:**
 
 * Bad, because an account with nothing to fold still answers a `COUNT(*)` when the background task runs.
-* Bad, because the netted posting has no payer and either sign, so it reads as neither change nor an offset position without the marker on its entry.
+* Bad, because the netted posting has no payer and either sign. Without the marker on its entry it reads as neither change nor an offset position.
 * Bad, because the live set is bounded only by how often compaction runs, and not by the model.
 
 #### Option 3: A maintenance sweep over the accounts that need it
@@ -74,12 +74,12 @@ A background job finds the fragmented accounts and folds them.
 
 ## Decision Outcome
 
-Chosen option: "Option 2", because it is the only one that leaves the commit path append-only, and the concurrency of a boundary account is worth more than an invariant on the number of its postings.
+Chosen option: "Option 2", because it is the only one that leaves the commit path append-only. The concurrency of a boundary account is worth more than an invariant on the number of its postings.
 
 Concretely:
 
-1. **The fold is pure.** `plan_compaction(live, book, limit)` in `kuatia-core::compaction` returns the envelope, or nothing when there are fewer than two postings to fold. A net of zero creates no posting, which leaves an envelope that only consumes. The rows are taken in posting-id order, and `limit` caps one envelope, so a neglected account converges over several runs rather than building one unbounded transaction.
-2. **The entry is ordinary.** `Ledger::compact(account, asset)` reads the live set and commits the envelope through `commit_envelope`. So a compaction is content addressed, it is in the journal and the event stream, the freeze and close guards apply to it, and `reverse` undoes it like anything else.
+1. **The fold is pure.** `plan_compaction(live, book, limit)` in `kuatia-core::compaction` returns the envelope, or nothing when there are fewer than two postings to fold. A net of zero creates no posting, which leaves an envelope that only consumes. The rows are taken in posting-id order, and `limit` caps one envelope. So a neglected account converges over several runs, and no run builds one unbounded transaction.
+2. **The entry is ordinary.** `Ledger::compact(account, asset)` reads the live set and commits the envelope through `commit_envelope`. So a compaction is content addressed, and it is in the journal and the event stream. The freeze and close guards apply to it, and `reverse` undoes it like anything else.
 3. **The trigger is the cache's own.** `ProjectionConfig` gains `compaction_threshold` and `compaction_limit`. The background task that a balance read already spawns appends its cache point and then folds, when `live_posting_count` is at the threshold. A threshold of zero leaves compaction to the caller.
 4. **The count is a count.** `PostingStore::live_posting_count` is one `COUNT(*)` over the live index. It counts rows and not money, which ADR-0016 permits.
 5. **The marker is reserved.** `COMPACTION_KEY` on the envelope metadata says the entry is the ledger's own. The dashboard reads it and labels that posting netted.
@@ -101,6 +101,6 @@ Concretely:
 
 * Refines the signed-posting model: posting selection breaks a balance into postings, and this is how they come back together.
 * Amends [ADR-0013](0013-cached-balance-projection.md): the background task a read spawns also compacts.
-* Follows [ADR-0017](0017-one-live-set-no-reservations.md): the fold writes through the atomic commit, so a partial void is a spend and a reissue, and `Live | Spent` still holds nothing between the two.
+* Follows [ADR-0017](0017-one-live-set-no-reservations.md). The fold writes through the atomic commit, so a partial void is a spend and a reissue. `Live | Spent` still holds nothing between the two.
 * Follows [ADR-0023](0023-every-read-is-account-scoped.md): compaction names one account and one asset.
 * Closes item 6 of the future-ADR list in [README.md](README.md).

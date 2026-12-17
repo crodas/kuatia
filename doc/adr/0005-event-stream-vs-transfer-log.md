@@ -29,7 +29,8 @@ what are its delivery and idempotency semantics?
   (the signed-posting model). A notification feed must not become a second authority that
   competes with it.
 * **Plays with saga recovery**: a committed transfer can be re-driven by
-  recovery (the dumb-storage saga recovery), so the event emitted for it must not duplicate on replay.
+  recovery (the dumb-storage saga recovery). So the event emitted for it must
+  not duplicate on replay.
 * **Fits dumb storage, mostly**: append must be a simple primitive. Any
   deviation from "return a count" (the dumb-storage saga recovery) must be deliberate and justified.
 

@@ -605,8 +605,8 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
 
 /// An envelope that consumes a whole live set and creates one posting folds
 /// that set, and one that creates nothing empties it. A compaction of an
-/// account whose postings net to zero is the second shape (ADR-0024), and the
-/// store has to apply it like any other commit: the consumed rows leave the
+/// account whose postings net to zero is the second shape (ADR-0024). The
+/// store has to apply it like any other commit, so the consumed rows leave the
 /// live index and stay in the immutable one.
 pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'static)) {
     let account = AccountId::new(72);
@@ -781,7 +781,7 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
 }
 
 /// The set read answers in input order, and it agrees with the per-key read at
-/// every key, a key with no live posting included: a grouped aggregate returns
+/// every key, a key with no live posting included. A grouped aggregate returns
 /// no row for an empty group, and that key is zero and not missing.
 pub async fn live_balances_agree_with_the_single_read(store: &(impl Store + 'static)) {
     for id in [1, 2] {
@@ -1457,10 +1457,10 @@ pub async fn commit_atomic_lets_value_pass_through_a_clearing_account(
 
 /// Dropping a handle without a commit puts back everything it changed.
 ///
-/// The sequence rejects a transfer part way through and relies on exactly this:
-/// a rejection leaves nothing behind. A store with no rollback of its own has
-/// to make that true some other way, so the contract is tested here and not
-/// left to the backend.
+/// The sequence rejects a transfer part way through and relies on exactly
+/// this: a rejection leaves nothing behind. A store with no rollback of its
+/// own has to make that true some other way. So the contract is tested here,
+/// and not left to the backend.
 pub async fn tx_rolls_back_on_drop(store: &(impl Store + 'static)) {
     store
         .create_account(seed_account(AccountId::new(1)))
@@ -1505,9 +1505,9 @@ pub async fn tx_commit_persists_its_writes(store: &(impl Store + 'static)) {
     assert_eq!(state_of(store, created.id).await, PostingState::Live);
 }
 
-/// A spend reports the rows it actually took, and nothing else. That set is the
-/// single-winner claim the sequence reads a double spend from, so an id that
-/// was never live must be absent from it rather than silently counted.
+/// A spend reports the rows it actually took, and nothing else. That set is
+/// the single-winner claim the sequence reads a double spend from. An id that
+/// was never live must be absent from it, and never counted in silence.
 pub async fn tx_spend_live_reports_only_what_it_took(store: &(impl Store + 'static)) {
     store
         .create_account(seed_account(AccountId::new(1)))
@@ -1530,7 +1530,7 @@ pub async fn tx_spend_live_reports_only_what_it_took(store: &(impl Store + 'stat
 
 /// A balance read inside the transaction sees the writes of that same
 /// transaction. The sequence checks the floor after it applies the spends and
-/// the creates, so a backend that reported the committed balance instead would
+/// the creates. A backend that reported the committed balance instead would
 /// approve an overdraft.
 pub async fn tx_live_balance_sees_its_own_writes(store: &(impl Store + 'static)) {
     store
@@ -1576,8 +1576,9 @@ pub async fn tx_lock_account_reports_the_head(store: &(impl Store + 'static)) {
     assert!(absent.is_none(), "an unknown account must not resolve");
 }
 
-/// The set form answers in input order, with a hole where an account is absent,
-/// so the sequence can name the id that is missing rather than guess at it.
+/// The set form answers in input order, with a hole where an account is
+/// absent. So the sequence can name the id that is missing, and it guesses at
+/// none.
 pub async fn tx_lock_accounts_answers_in_input_order(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
@@ -1601,10 +1602,11 @@ pub async fn tx_lock_accounts_answers_in_input_order(store: &(impl Store + 'stat
     assert!(first.forbids_overdraft());
 }
 
-/// The set form inside the transaction sees that transaction's own writes, like
-/// the single read, and reports zero for a key with no live posting. The
-/// sequence reads every bounded key through it after it applies the postings, so
-/// a backend that answered from the committed state would approve an overdraft.
+/// The set form inside the transaction sees that transaction's own writes,
+/// like the single read, and reports zero for a key with no live posting. The
+/// sequence reads every bounded key through it after it applies the postings.
+/// A backend that answered from the committed state would approve an
+/// overdraft.
 pub async fn tx_live_balances_see_their_own_writes(store: &(impl Store + 'static)) {
     store
         .create_account(seed_account(AccountId::new(1)))
@@ -1632,11 +1634,11 @@ pub async fn tx_live_balances_see_their_own_writes(store: &(impl Store + 'static
 // CommitStore (atomic batch) tests
 // ---------------------------------------------------------------------------
 
-/// The owned parts a [`CommitRequest`] borrows from, so a test can hold a whole
-/// batch of requests alive at once.
+/// The owned parts a [`CommitRequest`] borrows from, so a test can hold a
+/// whole batch of requests alive at once.
 ///
-/// `involved` covers the owners of the consumed postings as well as the created
-/// ones, because that set is what the freeze, close and balance guards walk.
+/// `involved` covers the owners of the consumed postings as well as the
+/// created ones. That set is what the freeze, close and balance guards walk.
 struct BatchLeg {
     transfer_id: TransferId,
     consume: Vec<PostingId>,

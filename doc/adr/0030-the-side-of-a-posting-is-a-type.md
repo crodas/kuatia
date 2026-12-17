@@ -58,9 +58,9 @@ The side of an entry was one bit inside an integer. An arithmetic slip could inv
 
 ## Decision Outcome
 
-Chosen option: a `Side` beside a non-negative magnitude. It gives the side a constructor without disturbing the arithmetic that a balance needs, and it leaves the content address and the amount columns alone.
+Chosen option: a `Side` beside a non-negative magnitude. It gives the side a constructor and disturbs none of the arithmetic that a balance needs. It also leaves the content address and the amount columns alone.
 
-`Cent::saturating_neg` was added for it. `signed()` must be total, because the `ToBytes` of the preimage returns bytes and not a `Result`, and a magnitude is non-negative by construction, so the saturation point is unreachable.
+`Cent::saturating_neg` was added for it. `signed()` must be total, because the `ToBytes` of the preimage returns bytes and not a `Result`. A magnitude is non-negative by construction, so the saturation point is unreachable.
 
 ### Positive Consequences
 
@@ -71,7 +71,7 @@ Chosen option: a `Side` beside a non-negative magnitude. It gives the side a con
 ### Negative Consequences
 
 * Every sign-dependent call site had to be read and decided. There were sixty.
-* The per-envelope check did not get stronger. A consumed posting is a deleted credit leg and a change posting is a credit leg with no business counterpart, so conservation stays `Σ consumed == Σ created` with the tag standing in for the sign. The claim this record makes is the global live identity and nothing more.
+* The per-envelope check did not get stronger. A consumed posting is a deleted credit leg, and a change posting is a credit leg with no business counterpart. So conservation stays `Σ consumed == Σ created`, and the tag stands in for the sign. The claim this record makes is the global live identity and nothing more.
 * `Side` names a leg and never a normal side of an account. Without a second statement a reader takes it for one, so [ADR-0031](0031-an-account-declares-its-normal-side.md) ships beside it.
 
 ## Links

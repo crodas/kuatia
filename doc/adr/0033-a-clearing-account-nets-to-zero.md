@@ -10,13 +10,13 @@
 
 [ADR-0012](0012-single-debit-must-not-exceed-credit-flag.md) gave an account a floor at zero and [ADR-0027](0027-a-balance-ceiling.md) gave it a ceiling. Each bounds the balance on one side and permits a range on the other.
 
-An account that value only passes through has no bound to set. A clearing or a suspense account must hold nothing at rest: every credit it takes must be matched by a debit and every debit by a credit. The floor permits any positive balance and the ceiling permits any negative one, so neither says it.
+An account that value only passes through has no bound to set. A clearing or a suspense account must hold nothing at rest. A debit must match every credit it takes, and a credit must match every debit. The floor permits any positive balance and the ceiling permits any negative one, so neither says it.
 
 The gap was recorded in [ADR-0027](0027-a-balance-ceiling.md) and left open.
 
 ## Decision Drivers
 
-* A bound on a balance needs the authoritative balance inside the commit transaction, so it cannot be reproduced by an application that reads and then commits.
+* A bound on a balance needs the authoritative balance inside the commit transaction. An application that reads and then commits cannot reproduce it.
 * The rule must not forbid a posting. Value has to pass through the account, which means the account takes legs of both sides.
 * It must not be confused with the two existing bounds, which permit a range.
 
@@ -28,8 +28,8 @@ The gap was recorded in [ADR-0027](0027-a-balance-ceiling.md) and left open.
 
 **Pros:**
 
-* It is the only one of the four changes in this series that adds a rule rather than a read, a label or a representation, so it is the only one an application cannot reproduce.
-* It bounds the balance and never a posting, so a credit in and a debit out of the same entry net to zero and both are written together.
+* It is the only one of the four changes in this series that adds a rule, and not a read, a label or a representation. So it is the only one an application cannot reproduce.
+* It bounds the balance and never a posting. A credit in and a debit out of the same entry net to zero, and one entry writes both.
 * No column and no migration. Bit 6 was reserved and every account written before this leaves it clear.
 
 **Cons:**
@@ -46,7 +46,7 @@ Set the floor and the ceiling together and let the intersection be the point.
 
 **Cons:**
 
-* `create_account` already refuses the pair, and for a good reason: the floor forbids a debit leg as well as a negative balance, so the pair leaves an account unable to hold a posting of either side. Reversing that refusal to reach the clearing rule would reintroduce exactly the account the refusal exists to prevent.
+* `create_account` already refuses the pair, and for a good reason. The floor forbids a debit leg as well as a negative balance. So the pair leaves an account unable to hold a posting of either side. A reversal of that refusal, to reach the clearing rule, would reintroduce exactly the account the refusal exists to prevent.
 
 #### Leave it to the application
 
@@ -58,13 +58,13 @@ Read the balance after each entry and refuse the next one.
 
 **Cons:**
 
-* A concurrent entry can settle value between the read and the commit, so the rule would hold only when nothing else is writing. A bound that holds under no concurrency is not a bound.
+* A concurrent entry can settle value between the read and the commit, so the rule would hold only while nothing else writes. A bound that holds under no concurrency is not a bound.
 
 ## Decision Outcome
 
 Chosen option: a flag that bounds the balance at exactly zero, on bit 6.
 
-`create_account` refuses it beside either balance constraint. The pair is not contradictory, it is redundant: each constraint permits a range on one side where the clearing rule permits one point, so the constraint could never reject anything a clearing rule admits, and a reader would still take it for a live rule. The rejection is `LedgerError::RedundantBalanceConstraint`, which is a different fault from `ConflictingBalanceConstraints` and says so.
+`create_account` refuses it beside either balance constraint. The pair is redundant, and not contradictory. Each constraint permits a range on one side where the clearing rule permits one point. So the constraint could never reject anything a clearing rule admits, and a reader would still take it for a live rule. The rejection is `LedgerError::RedundantBalanceConstraint`, which is a different fault from `ConflictingBalanceConstraints` and says so.
 
 ### Positive Consequences
 
@@ -74,8 +74,8 @@ Chosen option: a flag that bounds the balance at exactly zero, on bit 6.
 
 ### Negative Consequences
 
-* It forced the turnover fold of [ADR-0032](0032-the-turnover-of-an-account.md) to change. Netting each entry per account reads a pass-through as no flow at all, because the two legs cancel inside the account, and a clearing account is the one where the flow is the whole point.
-* A single-movement transfer into a clearing account is always refused. Value reaches it only through a transfer that also takes the value out, which is a real constraint on how a caller writes the entry, and it is the rule rather than a defect.
+* It forced the turnover fold of [ADR-0032](0032-the-turnover-of-an-account.md) to change. A net per account per entry reads a pass-through as no flow at all, because the two legs cancel inside the account. A clearing account is the one where the flow is the whole point.
+* A single-movement transfer into a clearing account is always refused. Value reaches it only through a transfer that also takes the value out. That is a real constraint on how a caller writes the entry, and it is the rule and not a defect.
 * Bit 7 is the last reserved system bit.
 
 ## Links

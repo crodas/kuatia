@@ -95,11 +95,11 @@ impl LedgerTx for SqlTx<'_> {
         }
     }
 
-    /// The delete is the claim, so `RETURNING` names the rows it took in the same
-    /// statement and no locking read runs in front of it. Its list can only name
-    /// columns of the target table, which is why this reports a key and not a
-    /// whole posting: the asset registry is not joinable here.
-    /// One statement per chunk, ordered by id so the locks are taken ascending
+    /// The delete is the claim, so `RETURNING` names the rows it took in the
+    /// same statement and no locking read runs in front of it. Its list can
+    /// only name columns of the target table, which is why this reports a key
+    /// and not a whole posting. The asset registry is not joinable here. One
+    /// statement per chunk, ordered by id so the locks are taken ascending
     /// however the caller ordered `ids`. Two commits over the same accounts
     /// would otherwise be free to take them in opposite orders and deadlock.
     async fn lock_accounts(
@@ -187,8 +187,8 @@ impl LedgerTx for SqlTx<'_> {
         Ok(())
     }
 
-    /// The database does the addition, in one row rather than one row per
-    /// posting, and it is exact either way: PostgreSQL sums arbitrary-precision
+    /// The database does the addition, in one row and not one row per posting,
+    /// and it is exact either way. PostgreSQL sums arbitrary-precision
     /// `NUMERIC`, and SQLite folds with `i128::checked_add` and raises on
     /// overflow (ADR-0016).
     ///

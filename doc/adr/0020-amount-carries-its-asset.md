@@ -75,7 +75,7 @@ copied in at construction.
   ADR-0004. It also duplicates registry state into every amount.
 * Bad, because two amounts of one asset could disagree about its precision.
 
-#### An amount carrying `Arc<Asset>`, with a registry in the ledger
+#### An amount that carries `Arc<Asset>`, with a registry in the ledger
 
 **Pros:**
 

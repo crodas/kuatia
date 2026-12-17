@@ -49,12 +49,12 @@ pub enum LedgerError {
     AccountAlreadyExists(AccountId),
     /// An account named both balance constraints. The floor forbids a negative
     /// posting as well as a negative balance, and the ceiling forbids a
-    /// positive balance, so such an account could hold no posting of either
-    /// sign and could take part in no transfer.
+    /// positive balance. So such an account could hold no posting of either
+    /// sign, and it could take part in no transfer.
     ConflictingBalanceConstraints(AccountId),
     /// An account named the clearing rule beside a balance constraint. The
     /// clearing rule permits one balance where a constraint permits a range on
-    /// one side, so the constraint could never reject anything and a reader
+    /// one side. So the constraint could never reject anything, and a reader
     /// would still take it for a live rule.
     RedundantBalanceConstraint(AccountId),
     /// An account-version append did not land. The head was not at
@@ -131,11 +131,11 @@ pub enum LedgerError {
     /// A batch carried no transfer. A batch is an atomic unit of work, and an
     /// empty one names none.
     EmptyBatch,
-    /// A batch carried more transfers than one transaction may hold.
+    /// A batch carried more transfers than one transaction can hold.
     BatchTooLarge {
         /// Transfers the caller passed.
         len: usize,
-        /// The most one batch may carry.
+        /// The most one batch can carry.
         max: usize,
     },
     /// One transfer of a batch was refused, so the whole batch applied nothing.
@@ -323,7 +323,7 @@ impl From<ParseAccountIdError> for LedgerError {
     }
 }
 
-/// Flat rather than nested, so a caller matches an amount failure the same way
+/// Flat and not nested. A caller matches an amount failure the same way,
 /// whether it came from a builder verb or from an amount it built itself.
 impl From<TransferError> for LedgerError {
     fn from(e: TransferError) -> Self {
@@ -336,7 +336,7 @@ impl From<TransferError> for LedgerError {
 }
 
 /// Lets an account that needs no parse satisfy a bound that accepts one that
-/// does, so a bare id and an account code reach the same method.
+/// does. So a bare id and an account code reach the same method.
 impl From<Infallible> for LedgerError {
     fn from(never: Infallible) -> Self {
         match never {}

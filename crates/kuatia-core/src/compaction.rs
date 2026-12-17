@@ -2,14 +2,14 @@
 //! single posting of their net sum.
 //!
 //! An account that permits overdraft takes a debit posting every time value
-//! crosses the ledger boundary through it, and selection only ever consumes
-//! credit postings
+//! crosses the ledger boundary through it. Selection only ever consumes credit
+//! postings
 //! ([`resolve_envelope`](crate::posting_resolution::resolve_envelope)), so its
 //! live set grows and the two signs never cancel. Compaction consumes that set
 //! and creates the net. The money is unchanged, so no balance read moves.
 //!
-//! The async ledger loads the live set and commits; this module decides. Here a
-//! test reaches every branch with no store at all.
+//! The async ledger loads the live set and commits; this module decides. Here
+//! a test reaches every branch with no store at all.
 
 use std::sync::Arc;
 
@@ -65,8 +65,8 @@ pub fn plan_compaction(
     ))
 }
 
-/// True when this envelope is a compaction and not a business entry, which a
-/// reader needs because its one created posting is neither change nor an offset
+/// True when this envelope is a compaction and not a business entry. A reader
+/// needs that, because its one created posting is neither change nor an offset
 /// position.
 pub fn is_compaction(envelope: &Envelope) -> bool {
     envelope.metadata().contains_key(COMPACTION_KEY)

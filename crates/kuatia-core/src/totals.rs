@@ -2,15 +2,15 @@
 //! and credit per asset.
 //!
 //! The two sides of an envelope do not name the two sides of the book. A
-//! consumed posting is a deleted credit leg and a change posting is a credit
-//! leg with no business counterpart, so `Σ consumed` and `Σ created` are not a
+//! consumed posting is a deleted credit leg, and a change posting is a credit
+//! leg with no business counterpart. So `Σ consumed` and `Σ created` are not a
 //! trial balance. The gross legs come from the per-account delta instead: an
 //! account whose balance falls by 30 took a debit of 30, whichever postings
 //! carried it.
 //!
 //! That is what makes the two figures agree for both kinds of debit account. A
-//! floored payer that spends a posting of 100 to pay 30 reports a debit of 30
-//! and not of 100, because the change of 70 never left the account.
+//! floored payer that spends a posting of 100 to pay 30 reports a debit of 30,
+//! and not of 100. The change of 70 never left the account.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub fn account_deltas(
 /// Fold per-account deltas into the gross debit and credit of each asset.
 ///
 /// A deposit reports 500 against 500 here, where the two sides of its envelope
-/// are zero against zero: it consumes nothing, and it creates a debit of 500
+/// are zero against zero. It consumes nothing, and it creates a debit of 500
 /// beside a credit of 500.
 pub fn gross_totals(
     deltas: &HashMap<(AccountId, AssetId), Amount>,

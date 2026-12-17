@@ -245,9 +245,10 @@ async fn read_appends_cache_point_after_interval() {
 ///
 /// Without a row there is nothing for the storage debounce to key on, so every
 /// read folds the whole history again. An account that never crosses the
-/// interval would do that for as long as it is read, and the fold spans the
-/// account's transfers in every asset, not just the one being read. One row
-/// closes that, and the interval still governs every append after it.
+/// interval would do that for as long as it is read. The fold spans the
+/// account's transfers in every asset, and not only the one a caller asked
+/// for. One row closes that, and the interval still governs every append after
+/// it.
 #[tokio::test]
 async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
@@ -756,10 +757,10 @@ async fn balance_as_of_outside_the_committed_history() {
     );
 }
 
-/// The lazy compaction rides the cache-point trigger: a read spawns the same
-/// background task, and once the live set is past `compaction_threshold` that
-/// task folds it. The balance is the same before and after, which is the whole
-/// safety argument for doing this off a read (ADR-0024).
+/// The lazy compaction rides the cache-point trigger. A read spawns the same
+/// background task, and that task folds the live set once it is past
+/// `compaction_threshold`. The balance is the same before and after, which is
+/// the whole safety argument for doing this off a read (ADR-0024).
 #[tokio::test]
 async fn a_read_compacts_a_fragmented_live_set() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(

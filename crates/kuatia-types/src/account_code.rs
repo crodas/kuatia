@@ -317,7 +317,7 @@ impl FromStr for AccountId {
     }
 }
 
-/// A code is the form an account arrives in from outside the process, so the
+/// A code is the form an account arrives in from outside the process. The
 /// fallible conversions let it reach a call that already returns a `Result`.
 impl TryFrom<&str> for AccountId {
     type Error = ParseAccountIdError;

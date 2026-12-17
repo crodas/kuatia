@@ -161,9 +161,9 @@ pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> Req
 /// subset of the keys it names.
 ///
 /// Only an account with a floor, a ceiling or the clearing rule has a bound to
-/// check, so a balance loaded for any other owner is dropped unread. That matters on an account
-/// with neither: its live set can be the largest in the ledger, and an
-/// aggregate over it costs the same whether or not anything reads the answer.
+/// check. A balance loaded for any other owner is dropped unread. That matters
+/// on an account with neither. Its live set can be the largest in the ledger,
+/// and an aggregate over it costs the same when nothing reads the answer.
 ///
 /// The loader and its under-fetch guard both filter through here, and the
 /// balance check below reads the same flags, so the three cannot drift. An
@@ -217,8 +217,8 @@ pub enum ValidationError {
         /// Signed total of the created postings of this asset.
         created_sum: Cent,
         /// Gross debit of this asset, from the per-account deltas. The two
-        /// sides of an envelope are not the two sides of the book, so this pair
-        /// is what a reader needs to see the entry as a journal entry.
+        /// sides of an envelope are not the two sides of the book. So this
+        /// pair is what a reader needs to see the entry as a journal entry.
         debit_total: Cent,
         /// Gross credit of this asset, from the same deltas.
         credit_total: Cent,
@@ -267,8 +267,8 @@ pub enum ValidationError {
         actual: [u8; 32],
     },
     /// A debit leg targets an account that forbids overdraft. Such an account
-    /// must prove it holds what it owes, so it pays through its own credit
-    /// postings and never takes a debit leg of its own.
+    /// must prove it holds what it owes. So it pays through its own credit
+    /// postings, and it never takes a debit leg of its own.
     DebitLegForbidden {
         /// The account that would take the debit leg.
         account: AccountId,
@@ -1483,8 +1483,8 @@ mod tests {
         .unwrap();
     }
 
-    /// The key set names a clearing account, or the balance check would read an
-    /// absent key as zero and pass an entry that leaves value behind.
+    /// The key set names a clearing account. Otherwise the balance check would
+    /// read an absent key as zero, and pass an entry that leaves value behind.
     #[test]
     fn the_constrained_key_set_names_a_clearing_account() {
         let accounts = accounts_map(vec![make_account(

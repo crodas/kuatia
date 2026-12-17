@@ -1,19 +1,18 @@
 //! A Bitcoin exchange desk, in two trees.
 //!
-//! An exchange has to answer two questions about the same coin, and they are not
-//! the same question:
+//! An exchange has to answer two questions about the same coin, and they are
+//! not the same question:
 //!
-//! - **Where does the value sit?** In the bank, posted to a liquidity provider,
-//!   in the hot wallet, in cold storage.
+//! - **Where does the value sit?** In the bank, posted to a liquidity
+//!   provider, in the hot wallet, in cold storage.
 //! - **Who is owed it?** A client balance is a claim on the exchange, and it
 //!   moves when clients trade even though no coin does.
 //!
 //! So the accounts form two trees. The **custody** tree tracks where value is:
-//! `fiat_vault`, `lp_fiat`, `hot_wallet`, `cold_wallet`, `pending_deposits`. The
-//! **claims** tree
-//! tracks what the exchange owes: `alice`, `bob`. Every one of them is funded
-//! from a boundary account, which is an account that is allowed to go negative
-//! and therefore carries the mirror of what the ledger holds.
+//! `fiat_vault`, `lp_fiat`, `hot_wallet`, `cold_wallet`, `pending_deposits`.
+//! The **claims** tree tracks what the exchange owes: `alice`, `bob`. Every
+//! one of them is funded from a boundary account. A boundary account is
+//! allowed to go negative, so it carries the mirror of what the ledger holds.
 //!
 //! That is why a client deposit is one entry with two movements. The coin
 //! arrives in custody *and* the exchange takes on an obligation. Both of those
@@ -21,8 +20,8 @@
 //! boundary. A single transfer cannot express it, and a compound one can.
 //!
 //! The payoff is the last report. Summing the custody tree against the claims
-//! tree is a solvency check: every coin a client is owed is a coin the exchange
-//! actually holds.
+//! tree is a solvency check: every coin a client is owed is a coin the
+//! exchange actually holds.
 //!
 //! BTC is priced at $60,000 throughout, so every figure is checkable by eye.
 //!

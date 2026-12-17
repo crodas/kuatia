@@ -123,7 +123,7 @@ fn predicate_with(prefix: &str, count: usize, start: u32) -> String {
 }
 
 /// Maximum rows written by a single multi-row `INSERT`. This is a bind budget
-/// and not a row count: the widest insert binds six parameters a row, so `100`
+/// and not a row count. The widest insert binds six parameters a row, so `100`
 /// stays far under the parameter limits (SQLite 32766, PostgreSQL 65535). A
 /// `VALUES` list is flat, so the expression-depth limit that caps
 /// [`MAX_IDS_PER_QUERY`] does not apply here. Callers chunk.
@@ -286,8 +286,9 @@ impl PostingStore for SqlStore {
 
     /// One grouped aggregate for the sums, then one registry read per distinct
     /// asset, instead of both per key. The registry cannot be joined for the
-    /// same reason it cannot in [`PostingStore::live_balance`]: the aggregate
-    /// collapses the rows, and a zero balance has no row to take an asset from.
+    /// same reason it cannot in [`PostingStore::live_balance`]. The aggregate
+    /// collapses the rows, and a zero balance has no row to take an asset
+    /// from.
     async fn live_balances(
         &self,
         keys: &[(AccountId, AssetId)],

@@ -189,10 +189,10 @@ pub struct ResolveInput<'a> {
 ///
 /// Selection exists to prove that an account holds what it owes. An account
 /// that permits overdraft has nothing to prove, so it mints the negative
-/// counterpart of the whole debit and consumes nothing, and the envelope then
+/// counterpart of the whole debit and consumes nothing. The envelope then
 /// conserves value as zero against zero. An account that forbids overdraft
-/// selects its credit postings largest-first and takes back the change, and
-/// it fails with [`InsufficientFunds`] when they do not cover the debit.
+/// selects its credit postings largest-first and takes back the change. It
+/// fails with [`InsufficientFunds`] when they do not cover the debit.
 ///
 /// The floor itself is enforced later, in validation and again inside the
 /// commit transaction. Returns the concrete envelope with no account snapshots

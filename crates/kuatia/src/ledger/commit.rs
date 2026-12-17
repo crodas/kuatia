@@ -61,9 +61,10 @@ impl Ledger {
     /// Load validation state, with what a batch has already planned folded in.
     ///
     /// Two things differ from a single commit. A consumed posting the batch
-    /// created is not in the store, so it comes from the overlay. And a balance
-    /// must carry the batch's own movement, or the spend that an earlier request
-    /// funded reads a stored balance that is too low and is refused.
+    /// created is not in the store, so it comes from the overlay. And a
+    /// balance must carry the batch's own movement. Otherwise the spend that
+    /// an earlier request funded reads a stored balance that is too low, and
+    /// it is refused.
     async fn load_over(
         &self,
         envelope: &Envelope,
@@ -155,15 +156,15 @@ impl Ledger {
     ///
     /// The decision is pure ([`kuatia_core::draft_movements`] plus
     /// [`kuatia_core::resolve_envelope`]), and this method loads the state
-    /// those functions need and nothing else. Pass 1 aggregates net debits, and
-    /// it names the accounts to load. Pass 2 mints the offset posting for a
-    /// debit account that permits overdraft, and selects postings for one that
-    /// forbids it.
+    /// those functions need and nothing else. Pass 1 aggregates net debits,
+    /// and it names the accounts to load. Pass 2 mints the offset posting for
+    /// a debit account that permits overdraft, and selects postings for one
+    /// that forbids it.
     ///
     /// So only an account that forbids overdraft has its live postings read.
-    /// That matters at the boundary of the ledger, where value enters: such an
-    /// account permits overdraft and holds the largest live set there is, and
-    /// reading it on every deposit would be the dominant cost of a deposit.
+    /// That matters at the boundary of the ledger, where value enters. Such an
+    /// account permits overdraft and holds the largest live set there is. A
+    /// read of it on every deposit would be the dominant cost of a deposit.
     #[instrument(skip(self, transfer), name = "ledger.resolve")]
     pub async fn resolve(&self, transfer: &Transfer) -> Result<Envelope, LedgerError> {
         self.resolve_over(transfer, None).await
@@ -173,8 +174,8 @@ impl Ledger {
     /// already planned.
     ///
     /// `overlay` is `None` for a single commit. In a batch it is what lets a
-    /// debit select a posting that an earlier request in the same batch created,
-    /// which the store does not hold yet.
+    /// debit select a posting that an earlier request in the same batch
+    /// created. The store does not hold that posting yet.
     async fn resolve_over(
         &self,
         transfer: &Transfer,
@@ -232,16 +233,17 @@ impl Ledger {
     /// `reference`.
     ///
     /// This is the whole API for the common case. A payment, a deposit and a
-    /// withdrawal are this one call, and what tells them apart is the balance
-    /// constraint of the account on the debit side. Reach for
-    /// [`TransferBuilder`] and [`commit`](Self::commit) for a book, a value
-    /// date, or more than one movement in one atomic entry.
+    /// withdrawal are this one call. The balance constraint of the account on
+    /// the debit side is what tells them apart. Reach for [`TransferBuilder`]
+    /// and [`commit`](Self::commit) for a book, a value date, or more than one
+    /// movement in one atomic entry.
     ///
-    /// The reference is not optional. A transfer id is the hash of its content,
-    /// and a debit account that permits overdraft consumes nothing, so two
-    /// calls of the same amount between the same pair of accounts would be one
-    /// transfer and the second commit would report a replay. Give each one its
-    /// own reference, and repeat a reference to make a retry idempotent.
+    /// The reference is not optional. A transfer id is the hash of its
+    /// content, and a debit account that permits overdraft consumes nothing.
+    /// So two calls of the same amount between the same pair of accounts would
+    /// be one transfer, and the second commit would report a replay. Give each
+    /// one its own reference, and repeat a reference to make a retry
+    /// idempotent.
     pub async fn transfer<A>(
         &self,
         debit: impl TryInto<AccountId, Error: Into<TransferError>>,
@@ -356,29 +358,29 @@ impl Ledger {
     /// Commit several transfers as one atomic unit, applied in order.
     ///
     /// The movements of one transfer are simultaneous, so none of them can
-    /// spend what another creates: a consumed posting always names a posting
+    /// spend what another creates. A consumed posting always names a posting
     /// that is already committed. The transfers of a batch are sequential
     /// instead. Transfer `k` resolves against the state transfers `0` to `k-1`
     /// produce, and the store applies them in that order inside one
-    /// transaction, so a transfer may spend what an earlier one delivered and
+    /// transaction. So a transfer can spend what an earlier one delivered, and
     /// the rule above still holds. That is how an account is funded and spent
     /// from with no commit in between and no compensating unwind.
     ///
     /// Each transfer keeps its own content address, value date, book and
     /// reference, and stays reversible on its own.
     ///
-    /// A resolved batch is not a retry token. Resolution reads the live set, so
-    /// calling this a second time with the same intents resolves against the
-    /// state the first call produced, exactly as a second
-    /// [`commit`](Self::commit) of the same intent does. Idempotency lives in
-    /// the content address: a batch whose transfers all resolve to ids that are
-    /// already committed moves no value and returns the stored receipts.
+    /// A resolved batch is not a retry token. Resolution reads the live set.
+    /// So a second call with the same intents resolves against the state the
+    /// first call produced. A second [`commit`](Self::commit) of the same
+    /// intent does exactly that too. Idempotency lives in the content address.
+    /// A batch whose transfers all resolve to ids that are already committed
+    /// moves no value, and it returns the stored receipts.
     ///
     /// # Errors
     ///
     /// [`LedgerError::BatchRejected`] names the position of the transfer at
-    /// fault and carries the error it would have produced on its own. Nothing is
-    /// applied, the transfers before it included.
+    /// fault and carries the error it would have produced on its own. Nothing
+    /// is applied, the transfers before it included.
     #[instrument(skip(self, transfers), fields(len = transfers.len()), name = "ledger.commit_all")]
     pub async fn commit_all(&self, transfers: &[Transfer]) -> Result<Vec<Receipt>, LedgerError> {
         if transfers.is_empty() {
@@ -532,11 +534,11 @@ impl Ledger {
     }
 }
 
-/// The most transfers one batch may carry.
+/// The most transfers one batch can carry.
 ///
-/// A batch is one transaction holding the account-head locks of every request
-/// in it, so its length is how long a concurrent writer can be held behind it.
-/// The cap bounds that wait.
+/// A batch is one transaction, and it holds the account-head locks of every
+/// request in it. So its length is how long a concurrent writer waits behind
+/// it. The cap bounds that wait.
 pub const MAX_BATCH_TRANSFERS: usize = 128;
 
 /// The owned parts of one planned request, so a whole batch of
@@ -714,7 +716,7 @@ mod tests {
 
     /// The loader reads a balance only where there is a floor to check. A
     /// boundary account permits overdraft and carries the largest live set in
-    /// the ledger, so an aggregate over it on every deposit was paid for and
+    /// the ledger. So an aggregate over it on every deposit was paid for and
     /// then dropped.
     #[tokio::test]
     async fn load_reads_no_balance_for_an_overdraft_permitting_owner() -> Result<(), LedgerError> {

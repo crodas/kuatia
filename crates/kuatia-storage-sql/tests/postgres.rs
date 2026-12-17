@@ -92,7 +92,9 @@ async fn amount_columns_are_numeric() {
     seed_live(&store, 0x3f, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
-    assert_eq!(got[0].amount.minor_units(), -4321);
+    assert_eq!(got[0].side, Side::Debit);
+    assert_eq!(got[0].amount.minor_units(), 4321);
+    assert_eq!(got[0].signed().minor_units(), -4321);
     assert_eq!(
         store
             .live_balance(&AccountId::new(1), &AssetId::new(1))

@@ -39,7 +39,7 @@ let banking_book = BookBuilder::new("banking")
     .allow_flags(WAREHOUSE | BANK)
     .build();
 
-// Accounts — start from a constructor, then set flags where needed.
+// Accounts: start from a constructor, then set flags where needed.
 // issuance source: mints product tokens on receipt (overdraft allowed)
 let world = Account::new(AccountId::default());
 

@@ -1,4 +1,4 @@
-# Atomic storage commit, retiring the write-ahead saga and `legend`
+# Atomic storage commit, and the end of the write-ahead saga and `legend`
 
 * Status: accepted
 * Authors: Cesar Rodas
@@ -93,8 +93,9 @@ stateful guards inside itself:
 
 * Bad, because crash-safety now rests on a transaction inside one backend. It
   composes across neither a shard nor a second database. That closes the
-  cross-shard UTXO ambition that the saga commit pipeline and the dumb-storage saga recovery kept open, and this
-  record accepts that trade for a single-database library.
+  cross-shard UTXO ambition that the saga commit pipeline and the dumb-storage
+  saga recovery kept open. This record accepts that trade for a single-database
+  library.
 * Bad, because `pool.begin()` on SQLite is a deferred transaction. The
   delete-affected-count stays the backstop against a double-spend, which is the
   same property the earlier design depended on.

@@ -45,8 +45,8 @@ async fn new_store() -> SqlStore {
 ///
 /// This is the claim the migration rests on: an amount column always held the
 /// signed value, so no row needs converting. A posting stored as -250 comes
-/// back as a debit leg of 250 and one stored as 400 as a credit leg of 400,
-/// and the balance over them is unchanged.
+/// back as a debit leg of 250, and one stored as 400 as a credit leg of 400.
+/// The balance over them is unchanged.
 #[tokio::test]
 async fn a_pre_tag_database_reads_its_negative_rows_as_debit_legs() {
     let pool = new_pool().await;
@@ -99,11 +99,11 @@ async fn a_pre_tag_database_reads_its_negative_rows_as_debit_legs() {
 
 /// Migration 017 adds the turnover pair and empties the cache points.
 ///
-/// A posting needs no conversion of its own: an amount column already holds the
-/// signed value, so a row stored negative comes back as a debit leg with its
-/// magnitude. Only the projection changes shape, and its rows go because the
-/// pair is `NOT NULL` and a zero would assert a turnover of zero at a watermark
-/// where the real figure is unknown.
+/// A posting needs no conversion of its own. An amount column already holds
+/// the signed value, so a row stored negative comes back as a debit leg with
+/// its magnitude. Only the projection changes shape, and its rows go because
+/// the pair is `NOT NULL`. A zero would assert a turnover of zero at a
+/// watermark where the real figure is unknown.
 #[tokio::test]
 async fn migration_017_adds_the_turnover_and_drops_the_cache_points() {
     let pool = new_pool().await;

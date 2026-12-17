@@ -234,8 +234,8 @@ impl Cent {
 
     /// Negate a value, with the minimum of the backing held at the minimum
     /// instead of wrapping. A posting magnitude is non-negative by
-    /// construction, so a caller that negates one never reaches the minimum;
-    /// this exists so the signed form of a posting needs no `Result` on the
+    /// construction, so a caller that negates one never reaches the minimum.
+    /// This exists so the signed form of a posting needs no `Result` on the
     /// hash preimage path, which returns bytes.
     pub fn saturating_neg(self) -> Self {
         Cent(self.0.saturating_neg())

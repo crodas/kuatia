@@ -24,7 +24,7 @@ on it.
 | `Envelope` | The resolved form: the postings to consume and to create |
 | `Account` | Versioned entity with flags, book and metadata |
 | `AccountFlags` | Lifecycle, the three balance bounds, the declared normal side, and user bits |
-| `Book` / `BookId` | Transfer policy scope, which gates the accounts and assets that may participate |
+| `Book` / `BookId` | Transfer policy scope, which gates the accounts and assets that can take part |
 | `PostingState` | Derived from live-index membership: `Live`, `Spent`, `Missing` |
 | `ValueDate` | The calendar day an entry takes effect, apart from the day it was committed |
 

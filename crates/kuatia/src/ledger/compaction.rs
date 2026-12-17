@@ -1,12 +1,12 @@
 //! Compaction: fold the live postings of one `(account, asset)` into one.
 //!
-//! An account that permits overdraft accumulates postings nothing consumes: a
-//! deposit nets to zero on the boundary account, so selection never visits it,
-//! and selection ignores a debit posting anyway. Its live set therefore only
+//! An account that permits overdraft accumulates postings nothing consumes. A
+//! deposit nets to zero on the boundary account, so selection never visits it.
+//! Selection ignores a debit posting anyway. Its live set therefore only
 //! grows, and every read that sums or lists it pays for the growth.
 //!
 //! The fold itself is pure (`kuatia_core::compaction`). Here the ledger reads
-//! the live set and commits the envelope through the one commit path, so a
+//! the live set and commits the envelope through the one commit path. So a
 //! compaction is an ordinary journal entry with a content address, and the
 //! double-spend guard protects it like any other.
 
@@ -62,12 +62,12 @@ impl Ledger {
         Ok(Some(self.commit_envelope(envelope).await?))
     }
 
-    /// Compact when the live set has grown past
-    /// [`ProjectionConfig::compaction_threshold`](crate::ledger::ProjectionConfig::compaction_threshold),
-    /// counting rows before reading any.
+    /// Compact when the live set grows past
+    /// [`ProjectionConfig::compaction_threshold`](crate::ledger::ProjectionConfig::compaction_threshold).
+    /// It counts the rows before it reads any.
     ///
-    /// The count is one `COUNT(*)`, and the threshold is what keeps this off an
-    /// account that has nothing to fold.
+    /// The count is one `COUNT(*)`, and the threshold is what keeps this off
+    /// an account that has nothing to fold.
     pub(super) async fn compact_if_fragmented(
         &self,
         account: &AccountId,

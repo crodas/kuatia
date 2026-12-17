@@ -2,7 +2,7 @@
 //!
 //! `AccountFlags::BALANCE_MUST_NET_TO_ZERO` bounds a balance at exactly zero.
 //! A clearing or suspense account must hold nothing at rest, which neither the
-//! floor nor the ceiling can say: each of those permits a range on one side.
+//! floor nor the ceiling can say. Each of those permits a range on one side.
 //!
 //! The rule bounds the balance and never a posting, which is what lets one
 //! transfer credit the account and debit it at once. An entry that would leave

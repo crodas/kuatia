@@ -8,14 +8,13 @@
 
 ## Context and Problem Statement
 
-[Describe the context and problem statement, e.g., in free form using two
-to three sentences. You may want to articulate the problem in form of a
-question.]
+[Describe the context and problem statement, e.g., in free form with two
+or three sentences. You can state the problem as a question.]
 
 ## Decision Drivers <!-- optional -->
 
-* [driver 1, e.g., a force, facing concern, …]
-* [driver 2, e.g., a force, facing concern, …]
+* [driver 1, e.g., a force, a concern, …]
+* [driver 2, e.g., a force, a concern, …]
 * … <!-- numbers of drivers can vary -->
 
 ## Considered Options <!-- numbers of options can vary -->
@@ -52,7 +51,7 @@ which meets k.o. criterion decision driver | which resolves force force | …
 
 ### Negative Consequences <!-- optional -->
 
-* [e.g., compromising quality attribute, follow-up decisions required, …]
+* [e.g., a quality attribute that suffers, a follow-up decision, …]
 * …
 
 ## Links <!-- optional -->

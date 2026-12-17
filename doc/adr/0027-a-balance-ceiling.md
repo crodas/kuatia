@@ -10,7 +10,7 @@
 ## Context and Problem Statement
 
 [ADR-0012](0012-single-debit-must-not-exceed-credit-flag.md) left one gap in
-its own negative consequences: the model holds no mirror constraint, which
+its own negative consequences. The model holds no mirror constraint, which
 would be a balance ceiling where credits must not exceed debits. A balance rule
 was a floor alone, and that floor was zero.
 
@@ -23,7 +23,7 @@ or zero. A positive balance there means the ledger handed out more value than
 entered it, and nothing refused that.
 
 TigerBeetle carries both flags, `debits_must_not_exceed_credits` and
-`credits_must_not_exceed_debits`, and it needs two because it holds no sign: the
+`credits_must_not_exceed_debits`, and it needs two because it holds no sign. The
 flag is how it learns which side the balance of an account stays on. Here the
 sign already fixes that, so a second flag is a second rule and not a second
 spelling of the first.
@@ -88,18 +88,18 @@ Chosen option: **Option 3**.
 
 The ceiling is a rule on the balance alone, and not on a posting. The floor
 forbids a negative posting as well as a negative balance, because such a
-posting is the overdraft itself. There is no mirror of that: a positive posting
+posting is the overdraft itself. There is no mirror of that. A positive posting
 is what every credit creates, so an account that could hold none could never
 receive value at all.
 
 Both flags together are refused, by `Ledger::create_account`. The reason is not
 TigerBeetle's, which reads the flag to learn the normal side of an account and
-is left undecided by two. Here the asymmetry does it: the floor forbids a
+is left undecided by two. Here the asymmetry does it. The floor forbids a
 negative posting as well as a negative balance, and the ceiling forbids a
-positive balance, so an account with both could hold no posting of either sign
-and could take part in no transfer. A balance pinned at zero sounds like a
+positive balance. So an account with both could hold no posting of either sign,
+and it could take part in no transfer. A balance pinned at zero sounds like a
 clearing account, and it is an inert account. `LedgerError::ConflictingBalanceConstraints`
-says so at creation rather than letting every later transfer fail.
+says so at creation, and does not let every later transfer fail.
 
 Enforcement follows [ADR-0015](0015-atomic-storage-commit.md) and sits beside
 the floor:
@@ -127,7 +127,7 @@ clear. So `CANONICAL_VERSION` does not move and no stored hash changes.
 ### Negative Consequences
 
 * An account that carries the ceiling costs one exact aggregate over its live
-  set inside the commit transaction, and the cached projection must not serve it
+  set inside the commit transaction. The cached projection must not serve it
   ([ADR-0013](0013-cached-balance-projection.md), item 6). On a boundary account
   that set is the largest in the ledger, and
   [ADR-0026](0026-mint-the-offset-for-an-unfloored-account.md) makes it grow
@@ -137,8 +137,8 @@ clear. So `CANONICAL_VERSION` does not move and no stored hash changes.
   balance. The public API moves lifecycle bits alone, and a transition that
   added this one would leave an account in breach of its own rule.
 * A reader now has two flags to learn where one stood, and the asymmetry
-  between them is real: one bounds a posting and a balance, the other bounds a
-  balance. That asymmetry is also why the pair is refused, which is a rule a
+  between them is real. One bounds a posting and a balance, and the other
+  bounds a balance. That asymmetry is also why the pair is refused, which is a rule a
   reader has to learn rather than derive.
 * A clearing account whose balance must net to zero in every entry is still not
   expressible. It would need a floor that bounds the balance and not the

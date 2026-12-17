@@ -8,7 +8,7 @@
 
 ## Context and Problem Statement
 
-A balance says where an account stands. It cannot say how much passed through it. An account that took in 10000 and paid out 10000 stands at zero and is not idle, and the only way to tell those apart was to replay the whole transfer log for that account.
+A balance says where an account stands. It cannot say how much passed through it. An account that took in 10000 and paid out 10000 stands at zero, and it is not idle. The only way to tell those apart was a replay of the whole transfer log for that account.
 
 A cache point already snapshots the balance of one `(account, asset)` at a watermark ([ADR-0013](0013-cached-balance-projection.md)). A gross pair can ride in the same row and be read the same way.
 
@@ -16,7 +16,7 @@ A cache point already snapshots the balance of one `(account, asset)` at a water
 
 * The figure must be bounded by one account, or [ADR-0023](0023-every-read-is-account-scoped.md) forbids it.
 * It must be monotonic. A turnover that falls is not a turnover.
-* It must describe what the account transacted and not which postings carried it. The posting mechanics are an implementation of a movement, and a report that counts them is reporting the implementation.
+* It must describe what the account transacted and not which postings carried it. The posting mechanics are an implementation of a movement, and a report that counts them reports the implementation.
 * It must cost no more than the balance read already costs.
 
 ## Considered Options
@@ -52,11 +52,11 @@ Fold an entry to its own net for the account, and let that net land on a single 
 
 #### Count the legs that face a counterparty, and derive the other side (chosen)
 
-The credit side counts a created credit leg that carries a `payer`, which is what marks it as the destination of a movement rather than change or a fold, and a consumed debit leg, because removing a debit returns value. The debit side is `credit - delta`: an account's balance can only rise by a credit, so whatever the credits do not account for went out. A compaction is skipped entirely.
+The credit side counts two legs. One is a created credit leg that carries a `payer`, which marks it as the destination of a movement and not change or a fold. The other is a consumed debit leg, because the removal of a debit returns value. The debit side is `credit - delta`: an account's balance can only rise by a credit, so whatever the credits do not account for went out. A compaction is skipped entirely.
 
 **Pros:**
 
-* Right on every shape that was checked: a deposit, a payment from a floored payer, a payment from an unfloored one, a pass-through, a compaction and a reversal.
+* Right on every shape that was checked. Those are a deposit, a payment from a floored payer, a payment from an unfloored one, a pass-through, a compaction and a reversal.
 * The two totals face each other across the ledger. Every debit of 30 has a credit of 30 against it.
 
 **Cons:**
@@ -77,9 +77,9 @@ Chosen option: count the legs that face a counterparty, and derive the other sid
 
 ### Negative Consequences
 
-* `payer` now carries a reported figure. [ADR-0030](0030-the-side-of-a-posting-is-a-type.md) and the type's own doc comment call it provenance, and it is deliberately outside the content address, so two envelopes that differ only in a payer annotation share a `TransferId`. A turnover is therefore a function of the stored record and not of the transfer id. That is acceptable, and it is written here so a later reader does not take the annotation for free text.
+* `payer` now carries a reported figure. [ADR-0030](0030-the-side-of-a-posting-is-a-type.md) and the type's own doc comment call it provenance, and it is deliberately outside the content address. So two envelopes that differ only in a payer annotation share a `TransferId`. A turnover is therefore a function of the stored record and not of the transfer id. That is acceptable, and it is written here so a later reader does not take the annotation for free text.
 * A compaction is skipped by a metadata marker, so the fold reads the entry kind. [ADR-0024](0024-compaction-of-an-accounts-live-postings.md) already made that marker the way a reader tells a fold from a business entry.
-* Every cache point written before this one lacks the pair, so migration 017 adds the two columns and then empties `balance_projection`. A zero on an old row would assert a turnover of zero at a watermark where the real figure is unknown, and the pair is monotonic, so that understatement would never be corrected. Emptying the table costs nothing that matters: [ADR-0013](0013-cached-balance-projection.md) calls a cache point a disposable, rebuildable accelerator and never the source of truth, so the next balance read folds from zero and appends a fresh one. No balance changes, and no posting is touched: an amount column already holds the signed value, so a row stored negative comes back as a debit leg with its magnitude.
+* Every cache point written before this one lacks the pair, so migration 017 adds the two columns and then empties `balance_projection`. A zero on an old row would assert a turnover of zero at a watermark where the real figure is unknown. The pair is monotonic, so that understatement would never be corrected. An empty table costs nothing that matters. [ADR-0013](0013-cached-balance-projection.md) calls a cache point a disposable, rebuildable accelerator and never the source of truth. So the next balance read folds from zero, and it appends a fresh one. No balance changes, and no posting is touched. An amount column already holds the signed value, so a row stored negative comes back as a debit leg with its magnitude.
 
 ## Links
 

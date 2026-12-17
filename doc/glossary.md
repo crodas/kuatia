@@ -20,9 +20,9 @@ never negative, and the `side` carries the direction.
 - **Debit leg**: value that left. An issuance, an external flow, a boundary or
   system balance, or an overdraft. Any account that permits overdraft can hold
   one, which is an account without the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An
-  account that forbids overdraft must not hold one: resolve mints a debit leg
-  for the whole debit of an account that permits one, rather than selecting its
-  credit postings (ADR-0026).
+  account that forbids overdraft must not hold one. Resolve mints a debit leg for
+  the whole debit of an account that permits one, and it selects no credit
+  posting (ADR-0026).
 
 State: `Live` (unspent) → `Spent` (consumed by a committed transfer). The ledger
 derives the state from live-index membership and does not store it. **Balance**
@@ -47,8 +47,8 @@ The side an account normally stands on, declared by
 `AccountFlags::CREDIT_NORMAL` and enforcing nothing (ADR-0031). Debit normal is
 the default, which is the flag unset.
 
-A signed balance in this ledger is a net credit position, which is the
-arithmetic a bound and a conservation sum need and not how a report reads.
+A signed balance in this ledger is a net credit position. That is the arithmetic
+a bound and a conservation sum need, and not how a report reads.
 `Ledger::balance_in_normal_side` orients it, so an account states a positive
 figure on its own side, and a figure that comes back negative is a contra
 balance.
@@ -57,8 +57,8 @@ balance.
 
 The gross debit and the gross credit of one `(account, asset)` over its whole
 history, from `Ledger::turnover` (ADR-0032). A balance says where an account
-stands and a turnover says how much passed through it: an account that took in
-10000 and paid out 10000 stands at zero and is not idle. Both totals are
+stands, and a turnover says how much passed through it. An account that took in
+10000 and paid out 10000 stands at zero, and it is not idle. Both totals are
 magnitudes and neither ever falls.
 
 It counts what the account transacted and not which postings carried it. Change
@@ -101,10 +101,10 @@ independent balances live under one owner, and a caller can address, drain and
 close each one on its own.
 
 An aggregate read takes a base `id` plus an optional subaccount filter. An exact
-entity operation names one account, and takes it in whatever form the caller
-holds: the id, an `Account` row, a base `i64`, an `(id, sub)` pair, or the
-account code. Subaccounts let one account hold
-many concurrent inflights, because a hold is a subaccount of its destination.
+entity operation names one account. The caller passes it in any form: the id,
+an `Account` row, a base `i64`, an `(id, sub)` pair, or the account code.
+Subaccounts let one account hold many concurrent inflights, because a hold is a
+subaccount of its destination.
 
 `AccountId` also has an IBAN-style string view through `Display` and `FromStr`.
 It is a fixed 20 characters: an 18-character base-36 body of the packed legs,
@@ -183,6 +183,12 @@ The resolved, concrete form of a transfer: which postings to consume and which
 to create. The resolve step inside `commit` produces one. A caller can also
 build one directly and commit it with `commit_envelope(envelope)`.
 
+Resolve takes one of two paths per debit account. An account that forbids
+overdraft selects its live credit postings and returns any change, so value
+that exists moves. An account that permits overdraft gets one debit leg for the
+whole debit and consumes nothing. The code calls that a mint, or the offset
+(ADR-0026).
+
 ### Atomic commit
 
 The design where a whole transfer commits in one store transaction, through
@@ -226,12 +232,15 @@ An empty policy has no restrictions and allows any account and any asset.
 
 For every transfer, for each asset: `sum(consumed) == sum(created)`. This is the
 double-entry-style safety invariant, the UTXO-model equivalent of
-`Σ debits = Σ credits`. The type level enforces it. Nothing creates value and
-nothing destroys value. Value only moves.
+`Σ debits = Σ credits`. The type level enforces it. The check proves that an
+entry created no value out of nothing. It does not prove that nothing was
+created at all. A mint consumes nothing and creates a debit leg beside the
+credit legs it funds. That satisfies the check as zero against zero, and it is
+how value enters and leaves the ledger.
 
 ### Compaction
 
-One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because resolve never selects for an account that permits overdraft, so such an account mints a posting on every debit and gathers postings nothing would ever take. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md).
+One entry that consumes the live postings of a single `(account, asset)` and creates one posting of their net sum. It moves no money, so a balance read gives the same answer before and after it. `ledger.compact(account, asset)` runs one, and a balance read runs one in the background once the live set is past `compaction_threshold`. It exists because resolve never selects for an account that permits overdraft. Such an account mints a posting on every debit, and it gathers postings that nothing would ever take. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md).
 
 ### AutoId
 
@@ -266,13 +275,13 @@ programs](examples/runnable.md).
   together. It does not isolate one tenant from another: see [books are not a
   tenancy boundary](#books-are-not-a-tenancy-boundary).
 
-### Book scoping rules
+### Book scope rules
 
 | Field | Empty | Non-empty |
 |-------|-------|-----------|
 | `allowed_assets` | Any asset allowed | Only listed assets |
 | `allowed_flags` | Flag check skipped | Accounts with ANY matching flag pass |
-| `allowed_accounts` | Account check skipped | Listed accounts always pass (even without matching flags) |
+| `allowed_accounts` | Account check skipped | Listed accounts always pass, even with no flag in common |
 
 An account passes the book check if:
 1. It matches `allowed_flags` (any flag in common), OR

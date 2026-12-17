@@ -2,8 +2,8 @@
 //!
 //! An account with no flag is unbounded in both directions. It proves nothing,
 //! so it mints a debit leg for whatever it owes. An account that forbids
-//! overdraft must cover its debit from its own credit postings, and one that
-//! forbids a surplus must not end up holding value.
+//! overdraft must cover its debit from its own credit postings. One that
+//! forbids a surplus must hold no value at the end.
 //!
 //! The third bound is the clearing rule, which pins a balance at exactly zero.
 //! See the `clearing_account` example for it.
@@ -107,8 +107,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Prints each posting with its side and its lifecycle state. The side is what
-/// tells a minted debit leg from the credit posting that funded the account, and
-/// an amount is a magnitude, so neither is legible without it.
+/// tells a minted debit leg from the credit posting that funded the account.
+/// An amount is a magnitude, so neither one is legible with no side beside it.
 async fn print_postings(
     ledger: &Ledger,
     account: impl Into<AccountId>,

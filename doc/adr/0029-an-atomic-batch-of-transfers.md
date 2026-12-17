@@ -20,7 +20,7 @@ pay nothing, whatever else the same entry delivers to it.
 
 That is the rule of the posting model: a consumed posting names a posting that
 is already committed. The rule is worth keeping. A posting id carries the id of
-the transfer that created it, and that id is the hash of the envelope, so a
+the transfer that created it, and that id is the hash of the envelope. So a
 transfer that consumed its own output would need its own id before it could
 compute it.
 
@@ -80,7 +80,7 @@ born spent, which keeps the gross flow.
   the net debit per `(account, asset)` that `draft_movements` already folds.
 * Bad, because one entry still carries one value date, one book and one
   reference. A trade that settles at T+2 with a fee that books today is two
-  value dates, and a fee that reverses without the trade is two reversal units.
+  value dates. A fee that reverses without the trade is two reversal units.
   So the hop would be expressible and the rest of the need would not.
 * Bad, because it touches the preimage, the validation of a consumed posting,
   the reversal path and both stores. The surface is wide and the content address
@@ -140,7 +140,7 @@ its candidate set as an argument. The overlay belongs in the caller, and the
 pure core keeps its shape.
 
 The maps of the overlay are ordered and not hashed. Candidate order decides
-which postings a selection consumes, and that decides the content address, so a
+which postings a selection consumes, and that decides the content address. So a
 hashed iteration would make a transfer id depend on the memory layout.
 
 ### The semantics are sequential and the effect is atomic
@@ -148,8 +148,8 @@ hashed iteration would make a transfer id depend on the memory layout.
 Envelope `k` validates against the state that envelopes `0` to `k-1` produce,
 which is how a caller reads a list. The batch is not netted and the net is not
 committed. A `TransferRecord` stores the `Envelope` and not the movements, so
-the postings are the only record of what moved, and a net would erase the gross
-flow through every account in the middle. A net would also pass a floor breach
+the postings are the only record of what moved. A net would erase the gross flow
+through every account in the middle. A net would also pass a floor breach
 in the middle of the batch, and each leg is its own journal entry.
 
 For the same reason the balance guard stays per request inside the transaction.
@@ -172,7 +172,7 @@ so a replay is decided per request. Every request already committed returns the
 stored receipts and applies nothing, which is the retry after a lost response.
 No request already committed applies the batch. Some but not all is refused as
 `BatchOutcome::PartialReplay`, because an atomic batch cannot reach that state
-itself: one of those transfers was committed on its own, and a guess about which
+itself. One of those transfers was committed on its own, and a guess about which
 state the caller wanted is worse than a refusal.
 
 `Ledger::commit_all` takes intents, and resolution reads the live set. So a
@@ -184,15 +184,15 @@ new rule.
 
 A compound entry is not a batch, and the reverse holds too. One entry is right
 whenever no account must pay an asset it does not already hold. A currency
-exchange between two parties never fails that test, fees included, because each
-side pays in the currency it holds and receives the other one. The batch exists
+exchange between two parties never fails that test, fees included. Each side
+pays in the currency it holds, and receives the other one. The batch exists
 for the shape that does fail it, and for the leg that needs a record of its own.
 
 `workflow::run_transfers` stays, and its old justification was wrong. The
 roadmap kept it for the case where each transfer must stay separately
-reversible, and a transfer in a batch is separately reversible. What is left to
-it is a leg count above `MAX_BATCH_TRANSFERS`, and the case where the caller
-wants the progress of the earlier legs to survive a later failure.
+reversible, and a transfer in a batch is separately reversible. Two cases are
+left to it. One is a leg count above `MAX_BATCH_TRANSFERS`. The other is a
+caller that wants the progress of the earlier legs to survive a later failure.
 
 ### Positive Consequences
 

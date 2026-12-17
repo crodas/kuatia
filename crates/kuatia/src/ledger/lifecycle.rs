@@ -32,15 +32,15 @@ impl Ledger {
     /// refused rather than created.
     ///
     /// Both balance constraints at once leave an account that can take part in
-    /// no transfer at all. The floor forbids a debit leg as well as a
-    /// negative balance, and the ceiling forbids a positive balance, so such an
-    /// account can hold no posting of either sign.
+    /// no transfer at all. The floor forbids a debit leg as well as a negative
+    /// balance, and the ceiling forbids a positive balance. So such an account
+    /// can hold no posting of either sign.
     ///
     /// [`AccountFlags::BALANCE_MUST_NET_TO_ZERO`] beside either of them is
-    /// refused for a different reason. It is not contradictory, it is
-    /// redundant: each constraint permits a range on one side where the
-    /// clearing rule permits one point, so the looser of the two could never
-    /// reject anything and a reader would still take it for a live rule.
+    /// refused for a different reason. It is redundant and not contradictory.
+    /// Each constraint permits a range on one side where the clearing rule
+    /// permits one point. So the looser of the two could never reject
+    /// anything, and a reader would still take it for a live rule.
     pub async fn create_account(&self, account: Account) -> Result<(), LedgerError> {
         let id = account.id;
         if account.forbids_overdraft() && account.forbids_surplus() {

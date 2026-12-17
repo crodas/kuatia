@@ -274,8 +274,8 @@ pub struct BalanceProjection {
 /// The value a cache point holds, before a store mints its id.
 ///
 /// The three amounts are all in the asset of the cache point. They are grouped
-/// because an append takes all three and one asset: three bare [`Amount`]
-/// parameters of the same type would let a caller swap two without a word from
+/// because an append takes all three and one asset. Three bare [`Amount`]
+/// parameters of the same type would let a caller swap two, with no word from
 /// the compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BalanceCachePoint {
@@ -475,11 +475,11 @@ pub trait CommitStore: Send + Sync {
     /// Open one transaction over the store.
     ///
     /// This is the only method of the commit path a backend has to write. The
-    /// three methods below are the sequence, and they are the same sequence for
-    /// every backend, so each one is provided here rather than copied into each
+    /// three methods below are the sequence, and they are the same sequence
+    /// for every backend. So each one is provided here, and copied into no
     /// implementation. A backend with a cheaper way to apply a whole transfer,
-    /// a sharded one for instance, may still override them (ADR-0015 keeps that
-    /// route open).
+    /// a sharded one for instance, can still override them (ADR-0015 keeps
+    /// that route open).
     async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>, StoreError>;
 
     /// Commit a validated transfer atomically. It spends `consume`, inserts and
@@ -504,13 +504,13 @@ pub trait CommitStore: Send + Sync {
     /// given, in one transaction.
     ///
     /// The order is the point. Request `k` sees what requests `0` to `k-1`
-    /// wrote, so it may consume a posting an earlier request created, and the
-    /// consumed posting still names a row the transaction has written by then.
-    /// That is how a caller funds an account and spends from it without two
-    /// commits and without a compensating unwind.
+    /// wrote, so it can consume a posting an earlier request created. The
+    /// consumed posting still names a row the transaction wrote first. That is
+    /// how a caller funds an account and spends from it without two commits
+    /// and without a compensating unwind.
     ///
     /// Every guard stays per request, because each request is its own journal
-    /// entry and one balance read at the end would pass a breach in the middle.
+    /// entry. One balance read at the end would pass a breach in the middle.
     /// The transaction is committed only when every request applies, so a
     /// refused request leaves nothing behind, the requests before it included.
     async fn commit_batch(&self, reqs: Vec<CommitRequest<'_>>) -> Result<BatchOutcome, StoreError> {
@@ -527,7 +527,7 @@ pub trait CommitStore: Send + Sync {
     /// transaction. It also guards the version chain and a closed account.
     ///
     /// An already-applied transition still commits, because it appends the
-    /// event that a lost response may have dropped.
+    /// event that a lost response can drop.
     async fn commit_transition(
         &self,
         next: Account,

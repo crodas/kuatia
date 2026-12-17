@@ -1,8 +1,8 @@
 # A Bitcoin exchange
 
-A desk that takes dollars and coin from clients, posts fiat to a liquidity
-provider, keeps coin split between a hot wallet and cold storage, and pays both
-back out again.
+A desk that takes dollars and coin from clients. It posts fiat to a liquidity
+provider, and it keeps coin split between a hot wallet and cold storage. It pays
+both back out again.
 
 [How double entry works](../double-entry.md) explains the rule this chapter
 applies, and tabulates every flow an exchange runs.
@@ -105,9 +105,9 @@ prints.
 11. **Top the hot wallet up.** `cold_wallet -> hot_wallet`, 0.05 BTC.
 12. **The same withdrawal commits.** `bob -> claims` and `hot_wallet -> chain`,
     0.05 BTC.
-13. **Read the books.** Custody per account, claims per client, each boundary on
-    its own side, and the turnover of the hot wallet: it rests at 0.02 BTC, it
-    took in 0.15 BTC, and it paid out 0.13 BTC.
+13. **Read the books.** Custody per account, claims per client, and each
+    boundary on its own side. The turnover of the hot wallet comes last: it
+    rests at 0.02 BTC, it took in 0.15 BTC, and it paid out 0.13 BTC.
 14. **Compare the trees, then sum every account.** BTC held equals BTC owed. USD
     held is 104,500.00 against 4,500.00 owed, and the difference is the capital
     of step 2. Each asset sums to zero across every account, because each entry
@@ -156,9 +156,9 @@ let bob_in = TransferBuilder::new()
     .build()?;
 ```
 
-The status of that deposit is the balance of the pending account, which is the
-general rule of [pending states](../pending-states.md): the ledger has one state,
-so a workflow state is value parked in an account you control.
+The status of that deposit is the balance of the pending account. That is the
+general rule of [pending states](../pending-states.md). The ledger has one
+state, so a workflow state is value parked in an account you control.
 
 ## A custody move touches no claim
 
@@ -188,9 +188,9 @@ let trade = TransferBuilder::new()
 ```
 
 Not one satoshi leaves the hot wallet. The exchange holds the coin either way,
-and only the name against it changed. Alice is debited twice in USD, and resolve
+and only the name against it changed. Alice is debited twice in USD. Resolve
 aggregates that into one net debit of 2,412.00 before it selects a posting, so
-the fee costs one selection pass rather than two.
+the fee costs one selection pass and not two.
 
 ## A withdrawal is the deposit in reverse
 
@@ -228,14 +228,14 @@ Solvency, custody against claims:
 
 Every coin a client is owed is a coin the exchange holds. The fiat surplus is the
 working capital the exchange put in itself, which nobody is owed. A desk that was
-short would show custody below claims, and the program asserts the coin side
-rather than printing it, so a modelling mistake fails the run.
+short would show custody below claims. The program asserts the coin side and
+does not print it, so a modelling mistake fails the run.
 
-The ledger will not answer either figure. A sum across accounts has no shard key
-and its cost grows with the ledger, so every read the library offers is bounded
-by one account ([ADR-0023](../adr/0023-every-read-is-account-scoped.md)). The
-program adds the per-account reads itself, which is where a figure like this
-belongs: in the application, or in a read model built off the event stream.
+The ledger will not answer either figure. A sum across accounts has no shard
+key, and its cost grows with the ledger. So every read the library offers is
+bounded by one account ([ADR-0023](../adr/0023-every-read-is-account-scoped.md)).
+The program adds the per-account reads itself. A figure like this belongs there:
+in the application, or in a read model built off the event stream.
 
 ## The program
 
@@ -243,13 +243,13 @@ belongs: in the application, or in a read model built off the event stream.
 {{#include ../../crates/kuatia/examples/exchange.rs}}
 ```
 
-## Scoping the flows with books
+## Scope the flows with a book
 
-The program puts every entry in the default book. A real desk often wants the
-deposit and withdrawal flow kept apart from the trading flow, so a bug in one
+The program puts every entry in the default book. A real desk often keeps the
+deposit and withdrawal flow apart from the trading flow. A bug in one then
 cannot reach the accounts of the other. That is what a
-[`Book`](../glossary.md#book) is for: it gates which accounts and which assets may
-take part in a transfer.
+[`Book`](../glossary.md#book) is for: it gates which accounts and which assets
+can take part in a transfer.
 
 ```rust
 let deposits = BookBuilder::new("deposits")

@@ -10,7 +10,7 @@ per asset: nothing is consumed, and the created pair sums to zero.
 
 An account from `Account::debit_must_not_exceed_credit` carries
 `AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT`. It cannot take a debit leg, so it
-must cover the debit from its own credit postings, and selection fails with
+must cover the debit from its own credit postings. Selection fails with
 `InsufficientFunds` when they do not.
 
 An account from `Account::credit_must_not_exceed_debit` carries the mirror flag,

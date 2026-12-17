@@ -1,10 +1,10 @@
 //! What a batch of transfers accumulates between its requests.
 //!
-//! Resolve and validate are read-only and run before the commit transaction, so
-//! neither sees the effects of the batch it belongs to. Without an overlay a
+//! Resolve and validate are read-only and run before the commit transaction,
+//! so neither sees the effects of the batch it belongs to. With no overlay, a
 //! transfer that funds an account and a later transfer that spends from it
-//! cannot be one batch: the spend would resolve against the committed live set,
-//! which does not hold the funding posting yet.
+//! cannot be one batch. The spend would resolve against the committed live
+//! set, which does not hold the funding posting yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -19,10 +19,10 @@ use crate::validate::Plan;
 /// Why a fold into a [`BatchOverlay`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOverlayError {
-    /// A plan named a consumed posting that neither the caller supplied nor the
-    /// batch created. The net change of an account needs the value that the
-    /// account spent, and a plan carries ids alone, so this fails rather than
-    /// drop the debit and report a balance that is too high.
+    /// A plan named a consumed posting that neither the caller supplied nor
+    /// the batch created. The net change of an account needs the value that
+    /// the account spent, and a plan carries ids alone. So this fails, and it
+    /// never drops the debit and reports a balance that is too high.
     ConsumedPostingMissing(PostingId),
     /// Monetary arithmetic overflowed while folding a net change.
     Overflow,
@@ -50,14 +50,15 @@ impl From<OverflowError> for BatchOverlayError {
 /// The effects of the requests a batch has already planned.
 ///
 /// One instance is folded forward across a batch, so request `k` resolves and
-/// validates against the state that requests `0` to `k-1` produce. That is what
-/// a caller means by a list, and it is what lets a leg spend what an earlier leg
-/// delivered while every consumed posting still names a posting the commit
-/// transaction has by then written.
+/// validates against the state that requests `0` to `k-1` produce. That is
+/// what a caller means by a list. It is also what lets a leg spend what an
+/// earlier leg delivered. Every consumed posting still names a posting the
+/// commit transaction wrote first.
 ///
-/// The maps are ordered rather than hashed because a transfer id is the hash of
-/// its envelope. Candidate order decides which postings a selection consumes, so
-/// an unordered iteration would make the id depend on the memory layout.
+/// The maps are ordered rather than hashed because a transfer id is the hash
+/// of its envelope. Candidate order decides which postings a selection
+/// consumes, so an unordered iteration would make the id depend on the memory
+/// layout.
 #[derive(Debug, Clone, Default)]
 pub struct BatchOverlay {
     created: BTreeMap<PostingId, Posting>,
@@ -105,13 +106,13 @@ impl BatchOverlay {
     /// holds, less what the batch already spent, plus what the batch already
     /// created and has not spent.
     ///
-    /// The stored postings keep their given order and the batch's own follow in
-    /// posting-id order, so two runs over the same batch select the same
+    /// The stored postings keep their given order, and the batch's own follow
+    /// in posting-id order. So two runs over the same batch select the same
     /// postings and mint the same transfer id.
     ///
     /// A posting that `stored` already holds is offered once. Both sides can
-    /// name it when the store has an earlier request of this batch committed
-    /// already, and a candidate that appeared twice could be selected twice.
+    /// name it when the store already has an earlier request of this batch
+    /// committed. A candidate that appeared twice could be selected twice.
     pub fn candidates(
         &self,
         account: AccountId,
@@ -256,8 +257,9 @@ mod tests {
         );
     }
 
-    /// The funding case: request 1 creates a posting and request 2 spends it,
-    /// so by the end of the batch it is neither a candidate nor double counted.
+    /// The funding case. Request 1 creates a posting and request 2 spends it,
+    /// so at the end of the batch it is neither a candidate nor double
+    /// counted.
     #[test]
     fn a_posting_created_then_consumed_is_spent_and_nets_to_zero() {
         let funded = posting(1, 0, 7, 100);
@@ -336,7 +338,7 @@ mod tests {
     }
 
     /// Candidate order decides which postings a selection consumes, and that
-    /// decides the transfer id, so the batch's own postings must come back in
+    /// decides the transfer id. So the batch's own postings must come back in
     /// one fixed order.
     #[test]
     fn candidate_order_is_deterministic() {

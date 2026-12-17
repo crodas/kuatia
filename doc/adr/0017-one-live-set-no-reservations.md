@@ -111,7 +111,7 @@ referenced it.
 
 The `kuatia::saga` module becomes `kuatia::workflow`, and `run_movements`
 becomes `run_transfers`, which takes the transfers themselves. The unwind it
-performs across transfers, in last-in-first-out order, is real behaviour.
+does across transfers, in last-in-first-out order, is real behaviour.
 Atomicity of one transfer does not give that. So only the name and the inputs
 change.
 

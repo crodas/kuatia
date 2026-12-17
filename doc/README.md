@@ -5,8 +5,7 @@
 An append-only, auditable, multi-asset UTXO-style ledger library in Rust.
 
 Kuatia models value as **postings**: quantities of one asset on one side of the book, where exactly
-one account owns each posting. A transfer atomically consumes the postings that
-exist and creates new ones. Per-asset conservation holds over every transfer:
+one account owns each posting. Per-asset conservation holds over every transfer:
 `sum(consumed) == sum(created)`. Double-entry bookkeeping gives the same safety
 guarantee as `Σ debits = Σ credits`, and Kuatia states it over the signed form of each posting leg.
 There is no mutable balance field, so an account's balance is always the sum of
@@ -17,6 +16,23 @@ compound entry: one balanced event that touches many accounts. It can also touch
 many assets, because each asset balances on its own. The append-only transfer
 log is the accounting journal. A replay of that log reconstructs every balance,
 so the ledger is auditable by construction.
+
+## Two ways value moves
+
+A transfer resolves one of two ways, and the balance constraint of the debit
+account decides which.
+
+| What resolve does | The debit account | The postings |
+|---|---|---|
+| Moves postings that exist | forbids overdraft | Selects its live credit postings largest-first, consumes them, and returns any change |
+| Creates a debit and credit pair | permits overdraft | Creates one debit leg for the whole debit, and consumes none |
+
+Per-asset conservation holds either way. A created pair satisfies it as zero
+against zero, because it consumes nothing and the two new legs cancel. The code
+and the records call the second path a mint, or the offset
+([ADR-0026](adr/0026-mint-the-offset-for-an-unfloored-account.md)).
+[How double entry works](double-entry.md) takes it from there, and the
+[balance bounds example](examples/overdraft.md) runs both paths.
 
 ## How this book is laid out
 

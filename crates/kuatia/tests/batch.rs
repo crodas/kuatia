@@ -248,7 +248,7 @@ async fn a_partly_committed_batch_is_refused() {
     assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 0);
 }
 
-/// A batch of transfers that all mint their own offset replays cleanly: no leg
+/// A batch of transfers that all mint their own offset replays cleanly. No leg
 /// selects a posting, so each one resolves to the same content address and the
 /// store reports the whole batch as already committed.
 #[tokio::test]

@@ -118,9 +118,9 @@ more than one row:
 | `balance`, `balance_exact`, `balance_as_of`, `balances`, `holdings` | yes | Each is bounded by one account. `holdings` loops the asset registry, which is small and bounded, for one account. |
 | `live_balance(account, asset)` | yes | The one aggregate in the store, bounded by an account and seeking its index. |
 | An aggregate keyed by asset, book, flag or time | no | No shard key, and the cost grows with the ledger. |
-| `list_accounts`, `query_transfers` with `account: None` | yes, as they are | They enumerate rows without folding value, and the transfer query is paginated. Pre-existing; this ADR does not widen them. |
+| `list_accounts`, `query_transfers` with `account: None` | yes, as they are | They enumerate rows and fold no value, and the transfer query is paginated. Pre-existing; this ADR does not widen them. |
 | `list_assets`, `list_books`, `get_asset_by_code` | yes | Definitions, not value. |
-| `expire_due(now)` | yes | It walks holds the ledger created as subaccounts of their destinations (ADR-0009), settling each through `void`. It reads no aggregate. |
+| `expire_due(now)` | yes | It walks holds the ledger created as subaccounts of their destinations (ADR-0009), and it settles each one through `void`. It reads no aggregate. |
 
 A test still checks per-asset conservation. It reads per account, over the
 accounts that the test creates. That is the same invariant, and it fails the

@@ -4,7 +4,7 @@
 * Authors: Cesar Rodas
 * Date: 2026-09-08
 * Targeted modules: `kuatia-money`, `kuatia-storage`, `kuatia-storage-sql`
-* Associated tickets/PRs: —
+* Associated tickets/PRs: none
 
 ## Context and Problem Statement
 
@@ -43,7 +43,7 @@ leaks into the API. The other is money arithmetic that is inexact or that wraps.
 
 ## Considered Options
 
-#### Option 1: Keep TEXT, keep summing in Rust
+#### Option 1: Keep TEXT, and keep the sum in Rust
 
 Change nothing.
 
@@ -60,7 +60,7 @@ Change nothing.
   (the signed-posting model, [ADR-0001](0001-intent-api-movements-vs-envelopes.md)) into
   SQL.
 
-#### Option 2: Native columns, keeping `sqlx::Any`, with casts at the dialect seam
+#### Option 2: Native columns, `sqlx::Any` kept, and casts at the dialect seam
 
 `NUMERIC(39,0)` on PostgreSQL, a fixed 16-byte `BLOB` on SQLite. Amounts cross
 the `Any` boundary as `String` (Postgres) or `Vec<u8>` (SQLite), and the SQL on

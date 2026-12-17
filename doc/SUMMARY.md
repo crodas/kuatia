@@ -59,7 +59,7 @@
     points](adr/0013-cached-balance-projection.md)
   - [0014: The commit-safety invariant and where each part is
     enforced](adr/0014-commit-safety-map.md)
-  - [0015: Atomic storage commit, retiring the write-ahead saga and
+  - [0015: Atomic storage commit, and the end of the write-ahead saga and
     `legend`](adr/0015-atomic-storage-commit.md)
   - [0016: Native money columns, and exact summation in the
     database](adr/0016-native-money-columns.md)
@@ -80,8 +80,8 @@
   - [0024: Compaction: fold an account's live postings into
     one](adr/0024-compaction-of-an-accounts-live-postings.md)
   - [0025: One verb for a transfer](adr/0025-one-transfer-verb.md)
-  - [0026: An account with no floor mints its offset instead of selecting
-    postings](adr/0026-mint-the-offset-for-an-unfloored-account.md)
+  - [0026: An account with no floor mints its offset and selects no
+    posting](adr/0026-mint-the-offset-for-an-unfloored-account.md)
   - [0027: A balance ceiling: credits must not exceed
     debits](adr/0027-a-balance-ceiling.md)
   - [0028: One commit sequence over a store

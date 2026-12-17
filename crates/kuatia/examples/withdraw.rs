@@ -1,9 +1,9 @@
 //! Fund an account from the boundary, then move value back out of the ledger.
 //!
 //! Both calls are the same verb. The boundary account permits overdraft, so it
-//! mints a debit leg for the funding, and it holds the mirror of whatever value
-//! sits inside the ledger. The amounts are in the written form,
-//! parsed at the two decimals of the asset itself.
+//! mints a debit leg for the funding. It holds the mirror of whatever value
+//! sits inside the ledger. The amounts are in the written form, parsed at the
+//! two decimals of the asset itself.
 //!
 //! Run with:
 //! ```sh

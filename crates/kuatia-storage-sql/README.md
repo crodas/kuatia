@@ -22,14 +22,14 @@ tracked in a `_migrations` table, so `migrate()` is idempotent. Upserts use
 portable `ON CONFLICT … DO UPDATE`, and all ids are generated in Rust (no
 `AUTOINCREMENT`/`SERIAL`).
 
-Identifier and payload columns are text, so any row is readable in a plain SQL
-client for auditing: content-addressed ids as lower-case hex `TEXT`, structured
-payloads as their JSON `TEXT` serialization (never queried into). Amounts are
+Identifier and payload columns are text, so a plain SQL client can read any row
+for an audit. A content-addressed id is lower-case hex `TEXT`, and a structured
+payload is its JSON `TEXT` serialization, which no query reads into. Amounts are
 the exception, stored natively so the database can sum and order them:
 `NUMERIC(39,0)` on PostgreSQL, a 16-byte order-preserving `BLOB` on SQLite. A
 SQLite amount reads back as a decimal string through `kuatia_i128_to_text(value)`
-in any process that called `install_drivers()`; a plain `sqlite3` CLI has no such
-function and sees the blob. See ADR-0016.
+in any process that called `install_drivers()`. A plain `sqlite3` CLI has no such
+function, so it sees the blob. See ADR-0016.
 
 ## Usage
 
@@ -46,8 +46,8 @@ let store = SqlStore::connect("sqlite::memory:").await?;
 `connect` installs the drivers, caps the pool at one connection and applies the
 schema. Supply your own pool to size it differently, and then two things are
 yours to get right. `install_drivers()` replaces
-`sqlx::any::install_default_drivers()` and must run **before** the pool
-connects: it registers the SQLite money functions as an auto-extension, so a
+`sqlx::any::install_default_drivers()`, and it must run **before** the pool
+connects. It registers the SQLite money functions as an auto-extension, so a
 connection opened earlier would not have them. And `sqlite::memory:` gives each
 connection its own separate database, so a pool wider than one connection
 splits the ledger into a copy per connection.

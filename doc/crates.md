@@ -42,11 +42,11 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `REFERENCE_KEY` | Reserved metadata key for a caller's transfer reference, set via `TransferBuilder::reference` |
 | `Envelope::reference()` | The caller's reference bytes from the reserved key, or `None`. Bytes, not a string: a caller writing the metadata map directly is not held to UTF-8 |
 | `ValueDate` | The day an entry takes effect, as days since 1970-01-01. A calendar day rather than an instant, so no timezone shifts it. `ValueDate::new(y, m, d)` rejects a date that does not exist |
-| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions; `debit_must_not_exceed_credit(id)` forbids a negative balance, `credit_must_not_exceed_debit(id)` a positive one, and `balance_must_net_to_zero(id)` bounds it at exactly zero; `credit_normal(id)` declares the normal side and bounds nothing. `forbids_overdraft()`, `forbids_surplus()`, `must_net_to_zero()` and `is_credit_normal()` query them |
-| `AccountFlags` | Bitflags: `FROZEN`, `CLOSED`, `INFLIGHT`, `DEBIT_MUST_NOT_EXCEED_CREDIT` (the balance stays `>= 0` and the account takes no debit leg), `CREDIT_MUST_NOT_EXCEED_DEBIT` (the balance stays `<= 0`), `BALANCE_MUST_NET_TO_ZERO` (the balance is exactly `0`) and `CREDIT_NORMAL` (the declared normal side, enforcing nothing). The floor with the ceiling, and the clearing rule with either bound, are refused at `create_account` |
+| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions. `debit_must_not_exceed_credit(id)` forbids a negative balance, and `credit_must_not_exceed_debit(id)` a positive one. `balance_must_net_to_zero(id)` bounds it at exactly zero, and `credit_normal(id)` declares the normal side and bounds nothing. `forbids_overdraft()`, `forbids_surplus()`, `must_net_to_zero()` and `is_credit_normal()` query them |
+| `AccountFlags` | Bitflags. `FROZEN`, `CLOSED` and `INFLIGHT` are the lifecycle flags. `DEBIT_MUST_NOT_EXCEED_CREDIT` keeps the balance `>= 0` and takes no debit leg. `CREDIT_MUST_NOT_EXCEED_DEBIT` keeps it `<= 0`, and `BALANCE_MUST_NET_TO_ZERO` keeps it exactly `0`. `CREDIT_NORMAL` declares the normal side and enforces nothing. The floor with the ceiling, and the clearing rule with either bound, are refused at `create_account` |
 | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form key-value data |
 | `Receipt` | Confirmation of a committed transfer (contains `transfer_id`) |
-| `AutoId` | Snowflake-inspired i64 ID generator: `[0][40-bit ms][23-bit CRC32 or counter]`. The ms field counts from `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), giving ~34.8 years forward. Lives in `kuatia-types::autoid` |
+| `AutoId` | Snowflake-inspired i64 ID generator: `[0][40-bit ms][23-bit CRC32 or counter]`. The ms field counts from `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), which is about 34.8 years forward. Lives in `kuatia-types::autoid` |
 
 ### Validation Invariants
 
@@ -79,13 +79,13 @@ graph TD
 6. **Book policy**: when a book is loaded, referenced assets/accounts/flags must
    be allowed by the book
 7. **Per-asset conservation**: `sum(consumed) == sum(created)` for each asset
-8. **Magnitude and side**: a created magnitude is never negative, and a debit
-   leg is forbidden only on an account that forbids overdraft, which is an
-   account with the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that permits
+8. **Magnitude and side**: a created magnitude is never negative. A debit leg is
+   forbidden only on an account that forbids overdraft, which is an account
+   with the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that permits
    overdraft can take one
-9. **Balance-bound enforcement**: for an account that forbids overdraft the
-   projected balance stays `>= 0`, for one that forbids a surplus it stays
-   `<= 0`, and for a clearing account it is exactly `0`
+9. **Balance-bound enforcement**: the projected balance stays `>= 0` for an
+   account that forbids overdraft, and `<= 0` for one that forbids a surplus.
+   For a clearing account it is exactly `0`
 
 The output is a `Plan`. It holds `transfer_id`, `postings_to_deactivate` and
 `postings_to_create`.
@@ -121,7 +121,7 @@ or a hand-written `Store` does not compile `sqlx`.
 | `prelude` | The domain types, the builders, `Ledger`, and the stores in one import |
 | `workflow` | `run_transfers`: multi-transfer LIFO composition over `commit`/`reverse` |
 
-### Opening a ledger
+### Open a ledger
 
 ```rust
 let ledger = Ledger::new(InMemoryStore::new());
@@ -185,7 +185,7 @@ transfer with no builder. The reference is mandatory there (ADR-0025).
 | `create_account(account)` | Create account and emit AccountCreated event |
 | `freeze(id)` | Set FROZEN flag, increment version, emit AccountFrozen event |
 | `unfreeze(id)` | Clear FROZEN flag, increment version, emit AccountUnfrozen event |
-| `close(id)` | Set CLOSED flag (requires zero active postings), emit AccountClosed event |
+| `close(id)` | Set CLOSED flag (needs zero active postings), emit AccountClosed event |
 
 #### Queries
 
@@ -237,9 +237,8 @@ graph TB
   `live_balances(keys) -> Vec<Amount>`,
   `live_posting_count(account, asset) -> u64`. The balance is the money read a
   backend can compute itself, because it can do so exactly (ADR-0016). Its set
-  form groups by `(account, asset)`, so it folds nothing across accounts;
-  the count counts rows, which is what compaction asks before it reads a live
-  set. These are all reads, because only `CommitStore` writes a posting
+  form groups by `(account, asset)`, so it folds nothing across accounts. The
+  count counts rows, which is what compaction asks before it reads a live set. These are all reads, because only `CommitStore` writes a posting
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
   `query_transfers`
 - **`CommitStore`**: `begin() -> LedgerTx`: the atomic write boundary
@@ -247,7 +246,7 @@ graph TB
   `commit_transition(next, event) -> TransitionOutcome` are provided over it,
   so a backend implements `begin` and the steps of `LedgerTx` and inherits the
   sequence (ADR-0028). A backend that can apply a whole transfer its own way
-  may override either one
+  can override either one
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`
 - **`AssetStore`**: `create_asset`, `get_asset`, `get_asset_by_code`,
@@ -259,12 +258,12 @@ of writes that each commit on their own. So crash-safety comes from the
 transaction rather than from write-ahead recovery. It is also the only way the
 ledger ever writes a posting.
 
-`LedgerTx` is that transaction, as the steps the sequence needs: read a
-transfer receipt, lock a set of account heads, spend live postings, create
-postings, sum a set of live balances, record a transfer, append an account
-version, append an event, commit. A step is set-oriented wherever the sequence
-knows the whole set up front, so a backend answers in one round trip and not one
-per row. Nothing on it decides anything, and dropping it rolls the
+`LedgerTx` is that transaction, as the steps the sequence needs. It reads a
+transfer receipt, locks a set of account heads, spends live postings and creates
+postings. It sums a set of live balances, records a transfer, appends an account
+version, appends an event, and commits. A step is set-oriented wherever the
+sequence knows the whole set up front. A backend then answers in one round trip,
+and not one per row. Nothing on it decides anything, and dropping it rolls the
 transaction back, which is how a refused commit leaves nothing behind.
 `apply_envelope` and `apply_transition` hold the order, once, for every
 backend.
@@ -298,8 +297,8 @@ asks the store for one exact aggregate, which is `PostingStore::live_balance`
 Cache maintenance sits apart, on `ledger.projection()`, and `ProjectionConfig`
 tunes it. Neither one affects what a balance says. They affect only the speed of
 the read (ADR-0013). `ProjectionConfig` also carries the compaction threshold
-and limit, because the background task a read spawns for the cache point is
-what folds a fragmented live set (ADR-0024).
+and limit. The background task a read spawns for the cache point is what folds
+a fragmented live set (ADR-0024).
 
 ### Error Hierarchy
 

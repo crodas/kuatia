@@ -42,10 +42,10 @@ Each page wraps its dynamic section in an htmx `hx-get`/`hx-trigger="every 3s"`
 element that polls a matching `/ui/*` route and swaps in the fresh fragment.
 
 `/transfers` and `/accounts/:id` draw each entry as its movements: one row per
-movement, debiting the payer and crediting the owner. `?details=all` draws every
+movement, which debits the payer and credits the owner. `?details=all` draws every
 posting instead, change and offset lines included, with the per-asset
 conservation totals. The mode is in the URL because the polled `hx-get` is fixed
-at page render, so anything held client-side would be wiped by the next swap.
+at page render. The next swap would wipe a value held client-side.
 
 ## REST API
 

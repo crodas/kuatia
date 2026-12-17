@@ -11,8 +11,8 @@ flow, every internal move, and every outbound flow. The runnable form is
 
 ## The one rule
 
-A transfer consumes some postings and creates some others. It is accepted only
-if this holds, per asset:
+A transfer creates some postings, and it consumes some others or none at all.
+The next section says which. It is accepted only if this holds, per asset:
 
 ```
 sum(consumed) == sum(created)
@@ -21,12 +21,36 @@ sum(consumed) == sum(created)
 A [posting](glossary.md#posting) is a quantity of one asset on one
 [side](glossary.md#side) of the book, owned by exactly one account. It carries a
 `Side`, which is `Debit` or `Credit`, and a magnitude that is never negative. The
-side says which way the entry goes and the stored sign is derived from it, so a
-credit of 500 stores as `+500` and a debit of 500 as `-500`.
+side says which way the entry goes, and the stored sign comes from it. So a
+credit of 500 stores as `+500`, and a debit of 500 as `-500`.
 
 A balance is the sum of the live postings of one account in one asset. No balance
 field exists, so none can drift, and the write path contains no `UPDATE` of a
 value. An account's balance is a question you ask.
+
+## Two ways value moves
+
+A transfer resolves one of two ways, and the balance constraint of the debit
+account decides which.
+
+| What resolve does | The debit account | The postings |
+|---|---|---|
+| Moves postings that exist | forbids overdraft | Selects its live credit postings largest-first, consumes them, and returns any change |
+| Creates a debit and credit pair | permits overdraft | Creates one debit leg for the whole debit, and consumes none |
+
+The first path is the UTXO mechanism. The account must prove it holds what it
+owes, so it pays from its own credit postings, and the remainder comes back as
+change.
+
+The second path is how value enters and leaves the building. An account that
+permits overdraft has nothing to prove, so resolve creates the debit leg and
+reads no postings at all. The code and the records call it a mint, or the
+offset ([ADR-0026](adr/0026-mint-the-offset-for-an-unfloored-account.md)).
+
+Per-asset conservation holds either way. A created pair satisfies it as zero
+against zero, because it consumes nothing and the two new legs cancel. That is
+the `A minted offset` row of the table below, and it is the whole reason the
+per-entry check is not a trial balance.
 
 ## Why that is double entry
 
@@ -68,7 +92,7 @@ figures are computed separately, from the per-account delta, by
 `kuatia_core::totals`, and they report that deposit as 500 against 500.
 `ConservationViolation` carries them, so a rejection names the figure it checked.
 
-## Modelling an exchange: two trees
+## Model an exchange in two trees
 
 A conservation ledger has one value dimension. An exchange has two questions
 about the same coin:
@@ -92,16 +116,16 @@ boundary.
 | Income | `fees` | none | What the desk earned |
 
 A [boundary account](glossary.md#account) is one allowed to go negative. Its
-balance is the mirror of what the ledger holds on that side, so a bank boundary
-at `-104,500.00` is not a debt: it is the only record that 104,500.00 came in
-from outside. Read it on its own side with `balance_in_normal_side` and it states
+balance is the mirror of what the ledger holds on that side. A bank boundary at
+`-104,500.00` is not a debt. It is the only record that 104,500.00 came in from
+outside. Read it on its own side with `balance_in_normal_side` and it states
 `104,500.00`.
 
 ## Every flow
 
-Each row is one entry. The tree column is what makes a flow safe to review: a
+Each row is one entry. The tree column is what makes a flow safe to review. A
 reviewer who knows the shape knows which accounts an entry has any business
-touching.
+with.
 
 The `Runs` column says whether the example program executes the flow or this
 page only describes it.
@@ -132,7 +156,7 @@ Three rules fall out of that table, and they are the whole model:
 
 ## A deposit needs two movements
 
-When a client wires $5,000, two things become true at once: the cash is in the
+When a client wires $5,000, two things become true at once. The cash is in the
 exchange's bank account, and the exchange owes the client $5,000. Both are
 credits, so both need a debit facing them, and each debit comes from its own
 boundary.
@@ -148,7 +172,7 @@ ledger.commit(alice_in).await?;
 
 Half of that entry is a lie in either direction. Record only the cash and the
 exchange has money it owes nobody. Record only the claim and it owes money it
-never received. One transfer cannot say both, and a compound one can: the legs
+never received. One transfer cannot say both, and a compound one can. The legs
 commit together or not at all, which is what a journal entry has always meant.
 
 A coin deposit has the same shape, in two steps, because coin arrives before it
@@ -175,7 +199,7 @@ ledger.commit(confirmed).await?;
 
 A reorg sends it back out with `pending_deposits -> chain`, and no client balance
 was ever touched. This is the general rule of [pending
-states](pending-states.md): the ledger has one state, which is committed, so a
+states](pending-states.md). The ledger has one state, which is committed, so a
 workflow state is value parked in an account you control. The status is the
 balance of that account, and a status that *is* the money cannot drift from it.
 
@@ -195,10 +219,10 @@ let trade = TransferBuilder::new()
 
 Not one satoshi leaves the hot wallet. Each asset conserves on its own, so the
 dollar legs balance against the dollar legs and the coin leg against the coin leg.
-Alice is debited twice in dollars, and resolve nets that to one debit of 2,412.00
+Alice is debited twice in dollars. Resolve nets that to one debit of 2,412.00
 before it selects a posting, so the fee costs one selection pass and not two.
 
-Scope that with a [`Book`](glossary.md#book) and the rule becomes mechanical: a
+Scope that with a [`Book`](glossary.md#book) and the rule becomes mechanical. A
 trading book that lists no custody account makes a trade physically unable to
 move coin.
 
@@ -213,9 +237,9 @@ refused: insufficient funds: available 0.02000000 BTC, requested 0.05000000 BTC
 ```
 
 The ledger caught that before anything was broadcast. A top-up from cold storage,
-and the same entry lands. The check is the account's own definition, and the
-commit transaction re-reads it over the rows that survive the spend, so it is
-strict rather than best effort.
+and the same entry lands. The check is the account's own definition. The commit
+transaction re-reads it over the rows that survive the spend, so the check is
+strict and not best effort.
 
 ## A reversal consumes what the original created
 
@@ -226,14 +250,14 @@ both legs together.
 It consumes the exact postings the original created, so it succeeds only while
 those postings are untouched. Once the client has traded, the posting that
 carried the deposit is spent, and the reversal is refused as a double spend. The
-correction then is a fresh compensating entry and not a reversal: debit the
+correction then is a fresh compensating entry and not a reversal. Debit the
 client to a write-off account, and take the loss where it belongs. Nothing is
 ever deleted or edited either way (see
 [ADR-0002](adr/0002-reversal-via-compensating-transfers.md)).
 
 ## What an account declares, and what it enforces
 
-Four flags, answering two kinds of question. Three bound the balance, and the
+Four flags answer two kinds of question. Three bound the balance, and the
 commit transaction enforces each one inside the transaction that writes the
 postings:
 
@@ -267,8 +291,8 @@ Every coin a client is owed is a coin the exchange holds. The fiat surplus is th
 working capital the exchange put in itself, which nobody is owed. A desk that was
 short shows custody below claims.
 
-The library answers neither figure. A sum across accounts has no shard key and
-its cost grows with the ledger, so every read it offers is bounded by one account
+The library answers neither figure. A sum across accounts has no shard key, and
+its cost grows with the ledger. So every read it offers is bounded by one account
 ([ADR-0023](adr/0023-every-read-is-account-scoped.md)). The application adds the
 per-account reads, or a read model does it off the event stream.
 
@@ -279,9 +303,9 @@ A hot wallet rests at a float by design. Over the example run it took in
 the float and says nothing about the 0.28 that moved.
 
 `turnover(account, asset)` returns the gross debit and the gross credit over the
-account's whole history. Both are magnitudes, neither ever falls, and it counts
-what the account transacted rather than which postings carried it: change counts
-on neither side, and a compaction counts as nothing.
+account's whole history. Both are magnitudes, and neither ever falls. It counts
+what the account transacted, and not which postings carried it, so change counts
+on neither side and a compaction counts as nothing.
 
 ## What you get, and what it costs
 
@@ -309,7 +333,8 @@ What it costs:
 
 That last one is the honest limit. Kuatia guarantees that an entry creates no
 value out of nothing. It cannot know that your deposit has two sides, and no
-conservation ledger can: that is modelling, and it is what the two trees are for.
+conservation ledger can. That part is yours to model, and the two trees are how
+you do it.
 
 ## Next
 

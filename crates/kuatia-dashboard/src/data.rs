@@ -308,7 +308,7 @@ fn metadata_pairs(envelope: &Envelope, reference_shown: bool) -> Vec<MetadataPai
 /// Classify a created posting from the shape the resolver gave it. A payer is
 /// set only for a movement output between two accounts. Change and offset
 /// differ by side alone, and a compaction's net posting can land on either
-/// side, so only the entry it belongs to can tell it apart from those two.
+/// side. So only the entry it belongs to can tell it apart from those two.
 fn created_kind(posting: &NewPosting, compaction: bool) -> EntryLineKind {
     match posting.payer {
         _ if compaction => EntryLineKind::Netted,

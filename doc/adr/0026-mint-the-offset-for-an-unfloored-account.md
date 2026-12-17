@@ -1,4 +1,4 @@
-# An account with no floor mints its offset instead of selecting postings
+# An account with no floor mints its offset and selects no posting
 
 * Status: accepted
 * Authors: Cesar Rodas
@@ -18,13 +18,13 @@ posting and took a negative posting for the remainder.
 Two costs came out of that.
 
 The read is the whole live set of the account. The account at the boundary of
-the ledger, where value enters, permits overdraft and holds the largest live set
+the ledger, where value enters, permits overdraft. It holds the largest live set
 there is, because nothing ever consumed its negative postings.
 
 The consume is a race.
-[ADR-0024](0024-compaction-of-an-accounts-live-postings.md) recorded it: every
+[ADR-0024](0024-compaction-of-an-accounts-live-postings.md) recorded it. Every
 transfer that debits a boundary account claims the same rows, so two concurrent
-deposits race on the double-spend guard and one is rejected.
+deposits race on the double-spend guard. One of them is rejected.
 
 `TransferBuilder::deposit` worked around both. It pushed a negative
 self-movement so the net debit on the boundary account came to zero, which
@@ -117,7 +117,7 @@ here: the one that exists already fires on the account this change makes grow.
 * The live set of an account with no floor only grows from its own debits, where
   selection used to net it. ADR-0024 called this out for the deposit path, and it
   now covers every debit of such an account. The read-triggered fold keeps up
-  only for an account something reads the balance of: one that is written and
+  only for an account something reads the balance of. One that is written and
   never read grows until a caller calls `compact`.
 * A funded account with no floor keeps its positive postings and takes a
   negative posting beside them. Its balance is the same either way, and a caller

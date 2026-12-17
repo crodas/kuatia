@@ -3,7 +3,7 @@
 Reference for the tables that `kuatia-storage-sql` creates. This is the composed
 end-state after a replay of every migration in
 `crates/kuatia-storage-sql/src/migrations/`, from `001_init` through
-`015_asset_code_unique`. It also covers the `_migrations` bookkeeping table,
+`017_turnover`. It also covers the `_migrations` bookkeeping table,
 which `crates/kuatia-storage-sql/src/migrate.rs` creates.
 
 This reference must stay current, so update it when a migration lands. For the
@@ -93,6 +93,7 @@ erDiagram
         TEXT transfer_id PK
         BIGINT account_id PK
         BIGINT subaccount PK
+        BIGINT created_at
     }
     books {
         BIGINT id PK
@@ -276,9 +277,11 @@ does no computation.
 | `transfer_id` | `TEXT` | PK | The transfer id (hex). |
 | `account_id` | `BIGINT` | PK | An involved base account id. |
 | `subaccount` | `BIGINT` | PK | The involved subaccount code. |
+| `created_at` | `BIGINT` | | A copy of `transfers.created_at`, written in the same transaction as the row and never updated. The tail read of the balance cache asks for one account's transfers since a watermark, and the account and the time lived in different tables, so no index could answer it (ADR-0019). |
 
 - **Primary key**: `(transfer_id, account_id, subaccount)`.
-- **Index**: `idx_xfer_acct (account_id, subaccount)`.
+- **Indexes**: `idx_xfer_acct (account_id, subaccount)`,
+  `idx_xfer_acct_time (account_id, subaccount, created_at)`.
 
 ## Ledger plumbing
 

@@ -27,15 +27,15 @@ can never silently round or overflow.
 A `Cent` has two fixed-width byte forms, both 128 bits wide whatever the
 backing, and they are deliberately different:
 
-- `to_canonical_bytes` / `from_canonical_bytes` — two's-complement big-endian.
+- `to_canonical_bytes` / `from_canonical_bytes`: two's-complement big-endian.
   The content-addressed hash preimage, frozen by `CANONICAL_VERSION`, so the
   same amount hashes identically under any backing.
-- `to_storage_bytes` / `from_storage_bytes` — the same bytes with the sign bit
-  flipped. What the SQLite backend stores: byte-wise comparison of two of these
-  matches the numeric ordering of the amounts, so an amount column can be
+- `to_storage_bytes` / `from_storage_bytes`: the same bytes with the sign bit
+  flipped. This is what the SQLite backend stores. A byte-wise comparison of two
+  of them matches the numeric order of the amounts, so an amount column can be
   ordered and range-filtered. See ADR-0016.
 
 ## Features
 
-- `i128` — swap the backing integer from `i64` to `i128` across the whole
+- `i128`: swap the backing integer from `i64` to `i128` across the whole
   dependency chain.

@@ -34,9 +34,9 @@ holds it in place there.
 
 ## Create accounts
 
-One account of every shape. Three flags bound the balance and the ledger
-enforces them: a floor at zero, a ceiling at zero, and the clearing rule that
-pins it at exactly zero. One flag declares the side the account is normally on
+One account of every shape. Three flags bound the balance, and the ledger
+enforces them: a floor at zero, a ceiling at zero, and the clearing rule. The
+clearing rule pins the balance at exactly zero. One flag declares the side the account is normally on
 and enforces nothing. The program also shows the two combinations
 `create_account` refuses, and why each refusal says a different thing.
 
@@ -57,9 +57,11 @@ transfer. Each asset conserves on its own, so a swap needs no special verb.
 
 Value leaves the ledger through the same verb that brings it in. The program
 also reads the boundary account three ways, because its balance of -70.00 is
-the one figure a newcomer misreads: `balance` gives the signed net,
-`balance_in_normal_side` states the same figure on the account's own side, and
-`turnover` gives the 100.00 out and the 30.00 back that the net hides.
+the one figure a newcomer misreads.
+
+- `balance` gives the signed net.
+- `balance_in_normal_side` states the same figure on the account's own side.
+- `turnover` gives the 100.00 out and the 30.00 back that the net hides.
 
 ```rust
 {{#include ../../crates/kuatia/examples/withdraw.rs}}
@@ -70,8 +72,8 @@ the one figure a newcomer misreads: `balance` gives the signed net,
 An account that permits overdraft mints a debit leg for its whole debit. An
 account that forbids overdraft must cover the debit from its own credit
 postings, and it fails with `InsufficientFunds` when it cannot. An account that
-forbids a surplus refuses the credit that would leave it holding value, and a
-clearing account refuses any entry that leaves value behind. The [balance
+forbids a surplus refuses the credit that would leave value in it. A clearing
+account refuses any entry that leaves value behind. The [balance
 bounds](overdraft.md) chapter describes them.
 
 ```rust
@@ -97,9 +99,8 @@ The [Pending states](../pending-states.md) chapter explains this one.
 
 ## Compaction
 
-An account that permits overdraft mints a debit leg rather than spending a
-credit one, and selection never consumes a debit leg, so its live set only
-grows. One entry folds the pile into its net; see
+An account that permits overdraft mints a debit leg and does not spend a credit
+one. Selection never consumes a debit leg, so its live set only grows. One entry folds the pile into its net; see
 [compaction](../architecture.md#compaction). The fold moves no money, so no
 balance read changes its answer and `turnover` records nothing for it.
 
@@ -132,9 +133,9 @@ an entry that would leave value behind is refused.
 ## A Bitcoin exchange
 
 A desk in two trees. Custody answers where the value sits, and claims answer who
-is owed it, so a client deposit credits one of each and needs two movements in
-one entry. Fiat goes to a liquidity provider, coin is swept to cold storage,
-trades move claims and no coin, and both assets are withdrawn again. The closing
+is owed it. So a client deposit credits one of each, and it needs two movements
+in one entry. Fiat goes to a liquidity provider, the desk sweeps coin to cold
+storage, trades move claims and no coin, and both assets leave again. The closing
 report compares the two trees, which is a solvency check. The
 [exchange](exchange.md) chapter walks through each entry shape.
 

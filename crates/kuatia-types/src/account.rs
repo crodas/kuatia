@@ -8,16 +8,16 @@ bitflags::bitflags! {
     /// Lifecycle and balance-constraint flags for an [`Account`].
     ///
     /// Bits 0 to 7 are the system range. Bits 0 to 2 are the lifecycle
-    /// (`FROZEN`, `CLOSED`, `INFLIGHT`), bits 3 and 4 are the two balance
+    /// (`FROZEN`, `CLOSED`, `INFLIGHT`). Bits 3 and 4 are the two balance
     /// constraints (`DEBIT_MUST_NOT_EXCEED_CREDIT`,
-    /// `CREDIT_MUST_NOT_EXCEED_DEBIT`), bit 5 declares the normal side
-    /// (`CREDIT_NORMAL`) and bit 6 is the clearing rule
+    /// `CREDIT_MUST_NOT_EXCEED_DEBIT`). Bit 5 declares the normal side
+    /// (`CREDIT_NORMAL`), and bit 6 is the clearing rule
     /// (`BALANCE_MUST_NET_TO_ZERO`). Bit 7 (`RESERVED_7`) is held for a future
     /// system flag.
     ///
     /// Bits 8 to 31 are the user range (`USER_0..USER_23`). Combine them with
-    /// [`BookPolicy::allowed_flags`](crate::BookPolicy::allowed_flags) to scope
-    /// which accounts can take part in a book.
+    /// [`BookPolicy::allowed_flags`](crate::BookPolicy::allowed_flags) to
+    /// scope which accounts can take part in a book.
     ///
     /// Every bit has a named constant so `from_bits_truncate` never discards a
     /// set bit on the storage read path.
@@ -39,23 +39,23 @@ bitflags::bitflags! {
         /// overdraw without bound. A minted debit leg covers the shortfall, and
         /// the ledger records the transfer if it conserves value per asset.
         const DEBIT_MUST_NOT_EXCEED_CREDIT = 1 << 3;
-        /// The credits of the account must never exceed its debits. Its balance
-        /// must not go positive, which is a ceiling at zero and the mirror of
-        /// the flag above.
+        /// The credits of the account must never exceed its debits. Its
+        /// balance must not go positive, which is a ceiling at zero and the
+        /// mirror of the flag above.
         ///
-        /// Set it on the account at the boundary of the ledger to say that the
-        /// ledger must never owe value to the outside world: no transfer can
-        /// take out more than went in. Never set both flags: the floor forbids
-        /// a debit leg as well as a negative balance, so an account with both
-        /// could hold no posting of either side, and `Ledger::create_account`
-        /// refuses one.
+        /// Set it on the account at the boundary of the ledger. It says that
+        /// the ledger must never owe value to the outside world, so no
+        /// transfer can take out more than went in. Never set both flags. The
+        /// floor forbids a debit leg as well as a negative balance, so an
+        /// account with both could hold no posting of either side.
+        /// `Ledger::create_account` refuses one.
         ///
         /// Unlike the floor, this is a rule on the balance alone and not on a
         /// posting. A credit leg is what every credit creates, so an account
         /// that could hold none could never receive value at all.
         const CREDIT_MUST_NOT_EXCEED_DEBIT = 1 << 4;
-        /// The normal side of this account is credit, so a liability, equity,
-        /// income or a boundary account states its balance as a positive figure
+        /// The normal side of this account is credit. So a liability, equity,
+        /// income or boundary account states its balance as a positive figure
         /// through [`Ledger::balance_in_normal_side`]. Debit-normal is the
         /// default, which is the flag unset.
         ///
@@ -64,27 +64,28 @@ bitflags::bitflags! {
         /// conflicts with neither of them, and it is the one flag a report
         /// reads rather than a guard.
         ///
-        /// [`Ledger::balance_in_normal_side`]: ../../kuatia/ledger/struct.Ledger.html#method.balance_in_normal_side
+        /// [`Ledger::balance_in_normal_side`]:
+        /// ../../kuatia/ledger/struct.Ledger.html#method.balance_in_normal_side
         const CREDIT_NORMAL = 1 << 5;
-        /// The balance of the account must net to zero, so every credit it
-        /// takes must be matched by a debit and every debit by a credit. It is
+        /// The balance of the account must net to zero. A debit must match
+        /// every credit it takes, and a credit must match every debit. It is
         /// the floor and the ceiling at once, which leaves exactly one
         /// permitted balance.
         ///
-        /// Set it on a clearing or suspense account, where value passes through
-        /// and must not settle. An entry that leaves value behind is refused,
-        /// so the account cannot quietly become a store of value.
+        /// Set it on a clearing or suspense account, where value passes
+        /// through and must not settle. An entry that leaves value behind is
+        /// refused, so the account cannot quietly become a store of value.
         ///
-        /// It bounds the balance and never a posting, so the account takes legs
-        /// of either side freely inside one transfer. That is what lets value
-        /// pass through it at all: a credit in and a debit out net to zero, and
-        /// both are written by the same entry.
+        /// It bounds the balance and never a posting, so the account takes
+        /// legs of either side freely inside one transfer. That is what lets
+        /// value pass through it at all. A credit in and a debit out net to
+        /// zero, and one entry writes both.
         ///
         /// It states the whole rule on its own, so it conflicts with either
         /// balance constraint. Each of those permits a range on one side where
-        /// this permits one point, so the pair would state two rules about one
-        /// balance and leave one of them dead. `Ledger::create_account` refuses
-        /// the combination.
+        /// this permits one point. So the pair would state two rules about one
+        /// balance, and leave one of them dead. `Ledger::create_account`
+        /// refuses the combination.
         const BALANCE_MUST_NET_TO_ZERO = 1 << 6;
         /// Reserved for a future system flag; not for user assignment.
         const RESERVED_7 = 1 << 7;
