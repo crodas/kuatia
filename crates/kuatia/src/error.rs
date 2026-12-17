@@ -24,6 +24,7 @@ use kuatia_storage::error::StoreError;
 ///
 /// [`OverdraftExceeded`]: ValidationError::OverdraftExceeded
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum LedgerError {
     /// A transfer invariant was violated.
     Validation(ValidationError),
@@ -116,6 +117,24 @@ pub enum LedgerError {
     },
     /// An inflight movement must move between two distinct accounts.
     InflightSelfMovement(AccountId),
+    /// The metadata of a holding account cannot be replaced. It carries the leg
+    /// table and the deadline the inflight layer reads back, so a replacement
+    /// would move a deadline the ledger states cannot drift.
+    InflightMetadataIsFixed(AccountId),
+    /// A supplied commit time falls at or below a balance cache point that this
+    /// account already holds. The row would sit behind the watermark, so no
+    /// balance read would ever fold it and the two balance reads would disagree
+    /// (ADR-0037).
+    CommitTimeBehindWatermark {
+        /// The account whose cache point the time falls behind.
+        account: AccountId,
+        /// The asset of that cache point.
+        asset: AssetId,
+        /// The commit time the caller supplied.
+        supplied: i64,
+        /// The watermark of the newest cache point, which the time must exceed.
+        watermark: i64,
+    },
     /// Monetary arithmetic overflow.
     Overflow,
     /// The loader under-fetched. A balance key `validate_and_plan` reads was
@@ -220,6 +239,19 @@ impl fmt::Display for LedgerError {
             Self::InflightSelfMovement(id) => {
                 write!(f, "inflight movement must have distinct from/to: {id:?}")
             }
+            Self::InflightMetadataIsFixed(id) => {
+                write!(f, "metadata of holding account {id:?} is create-only")
+            }
+            Self::CommitTimeBehindWatermark {
+                account,
+                asset,
+                supplied,
+                watermark,
+            } => write!(
+                f,
+                "commit time {supplied} is at or below the cache watermark {watermark} \
+                 of account {account:?} asset {asset:?}"
+            ),
             Self::Overflow => write!(f, "monetary amount overflow"),
             Self::UnderFetchedState { account, asset } => write!(
                 f,

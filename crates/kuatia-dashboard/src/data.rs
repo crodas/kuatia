@@ -490,6 +490,9 @@ fn event_dto(event: &LedgerEvent) -> EventDto {
         LedgerEventKind::AccountClosed { account_id, .. } => {
             ("AccountClosed", Some(*account_id), None)
         }
+        LedgerEventKind::AccountMetadataChanged { account_id, .. } => {
+            ("AccountMetadataChanged", Some(*account_id), None)
+        }
     };
     EventDto {
         seq: event.seq,

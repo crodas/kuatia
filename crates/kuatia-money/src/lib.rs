@@ -392,6 +392,7 @@ pub struct Scale {
 
 /// Error returned when a parse of an amount string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParseDecimalError {
     /// The input string is not a valid number.
     InvalidFormat(String),

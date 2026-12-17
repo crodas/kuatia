@@ -31,6 +31,7 @@ use kuatia_storage::store::{
     BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, TransferRecord,
 };
 
+use super::balance::guard_commit_time;
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
 
@@ -268,8 +269,9 @@ impl Ledger {
     /// partial state.
     #[instrument(skip(self, transfer), fields(book = transfer.book.0), name = "ledger.commit")]
     pub async fn commit(&self, transfer: Transfer) -> Result<Receipt, LedgerError> {
+        let at = transfer.created_at;
         let envelope = self.resolve(&transfer).await?;
-        self.commit_envelope(envelope).await
+        self.commit_envelope_at(envelope, at).await
     }
 
     /// Commit a pre-resolved [`Envelope`]. It validates the envelope against
@@ -285,7 +287,21 @@ impl Ledger {
     /// This is the single commit path. `commit()` and `reverse()` both funnel
     /// through it, and it is idempotent on the content-addressed transfer id.
     #[instrument(skip(self, envelope), name = "ledger.commit_envelope")]
-    pub async fn commit_envelope(&self, mut envelope: Envelope) -> Result<Receipt, LedgerError> {
+    pub async fn commit_envelope(&self, envelope: Envelope) -> Result<Receipt, LedgerError> {
+        self.commit_envelope_at(envelope, None).await
+    }
+
+    /// [`commit_envelope`](Self::commit_envelope) with the commit instant an
+    /// import supplies. `None` takes the clock.
+    ///
+    /// The instant is a parameter and not a field of the envelope, because the
+    /// envelope is what the content address covers. An entry imported with its
+    /// original movements therefore keeps the id it had.
+    async fn commit_envelope_at(
+        &self,
+        mut envelope: Envelope,
+        at: Option<i64>,
+    ) -> Result<Receipt, LedgerError> {
         if envelope.account_snapshots().is_empty() {
             let mut ids: Vec<AccountId> = envelope.creates().iter().map(|p| p.owner).collect();
             ids.sort();
@@ -317,7 +333,13 @@ impl Ledger {
         involved.sort();
         involved.dedup();
 
-        let ts = now_millis()?;
+        let ts = match at {
+            Some(at) => {
+                guard_commit_time(self.store.as_ref(), at, &balance_keys(&plan, &loaded)).await?;
+                at
+            }
+            None => now_millis()?,
+        };
         let receipt = Receipt {
             transfer_id: plan.transfer_id,
         };
@@ -426,7 +448,15 @@ impl Ledger {
             involved.sort();
             involved.dedup();
 
-            let ts = now_millis()?;
+            let ts = match transfer.created_at {
+                Some(supplied) => {
+                    guard_commit_time(self.store.as_ref(), supplied, &balance_keys(&plan, &loaded))
+                        .await
+                        .map_err(at)?;
+                    supplied
+                }
+                None => now_millis()?,
+            };
             let record = TransferRecord {
                 envelope,
                 receipt: Receipt {
@@ -465,6 +495,41 @@ impl Ledger {
                 Err(LedgerError::BatchPartialReplay { already })
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Commit each: independent transfers, one outcome each
+    // -----------------------------------------------------------------------
+
+    /// Commit several transfers independently, and report the outcome of each.
+    ///
+    /// The returned vector holds one entry per input, in input order and of the
+    /// same length. A refused transfer stops none of the others, which is the
+    /// whole reason this verb exists: a caller that sends unrelated payments
+    /// wants the ones that are good to apply.
+    ///
+    /// Reach for [`commit_all`](Self::commit_all) when the transfers belong to
+    /// one accounting event, and for
+    /// [`run_transfers`](crate::workflow::run_transfers) when a later failure
+    /// must undo the earlier legs. Neither of those keeps the successes and
+    /// names the failures, and this one does neither unwind nor discard.
+    ///
+    /// Each transfer is its own store transaction, so no cap applies. The cap
+    /// on `commit_all` bounds how long one transaction holds the account-head
+    /// locks, and that cost is not paid here.
+    ///
+    /// Nothing is returned outside the per-transfer entries, because no failure
+    /// is global. A store that stops answering reports itself on every entry,
+    /// and an empty slice commits nothing, which is an outcome and not a fault.
+    /// Write `.into_iter().collect::<Result<Vec<_>, _>>()` for the first error
+    /// instead of the whole report.
+    #[instrument(skip(self, transfers), fields(len = transfers.len()), name = "ledger.commit_each")]
+    pub async fn commit_each(&self, transfers: &[Transfer]) -> Vec<Result<Receipt, LedgerError>> {
+        let mut outcomes = Vec::with_capacity(transfers.len());
+        for transfer in transfers {
+            outcomes.push(self.commit(transfer.clone()).await);
+        }
+        outcomes
     }
 
     // -----------------------------------------------------------------------
@@ -543,6 +608,26 @@ pub const MAX_BATCH_TRANSFERS: usize = 128;
 
 /// The owned parts of one planned request, so a whole batch of
 /// [`CommitRequest`]s can borrow from them at the same time.
+/// The `(account, asset)` pairs this commit touches, which is the set whose
+/// cache points a supplied commit time must sit above. Both sides count: a
+/// consumed posting moves the balance of its owner as surely as a created one.
+fn balance_keys(plan: &Plan, loaded: &LoadedState) -> Vec<(AccountId, AssetId)> {
+    let mut keys: Vec<(AccountId, AssetId)> = plan
+        .postings_to_create
+        .iter()
+        .map(|p| (p.owner, p.asset()))
+        .chain(
+            loaded
+                .consumed_postings
+                .iter()
+                .map(|p| (p.owner, p.asset())),
+        )
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 struct PlannedRequest {
     plan: Plan,
     involved: Vec<AccountId>,

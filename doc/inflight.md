@@ -157,9 +157,13 @@ deadline on each holding account at creation, as unix milliseconds. `authorize`
 is the same call with no deadline.
 
 - **The deadline is on the hold and not in a timer.** The ledger writes it into
-  the metadata of the holding account, which is create-only. So it cannot drift
-  afterwards. `list_open_inflights` already returns exactly those accounts. A
-  sweep therefore reads no transfer body.
+  the metadata of the holding account, and that map cannot be replaced. So the
+  deadline cannot drift afterwards. `Ledger::set_metadata` changes the metadata
+  of an ordinary account ([ADR-0035](adr/0035-the-metadata-of-an-account-can-change.md))
+  and refuses an account that carries `AccountFlags::INFLIGHT`, as
+  `LedgerError::InflightMetadataIsFixed`, for exactly this reason.
+  `list_open_inflights` already returns exactly those accounts. A sweep
+  therefore reads no transfer body.
 - **Nothing expires on its own.** `expire_due(now)` is a method that a caller
   schedules. The balance projection refuses to own a timer for the same reason
   ([adr/0013-cached-balance-projection.md](adr/0013-cached-balance-projection.md)).

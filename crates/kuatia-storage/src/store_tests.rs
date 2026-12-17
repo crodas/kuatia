@@ -2124,6 +2124,51 @@ pub async fn commit_transition_version_conflict(store: &(impl Store + 'static)) 
     );
 }
 
+/// A version append carries the metadata of the account it writes, and the
+/// earlier version keeps its own. A backend that stored the metadata once per
+/// account rather than once per version would pass every flag test above and
+/// fail this one.
+pub async fn commit_transition_carries_metadata(store: &(impl Store + 'static)) {
+    let mut first = make_account(1, AccountFlags::empty());
+    first.metadata.insert("k".to_string(), b"v1".to_vec());
+    store.create_account(first).await.unwrap();
+
+    let mut next = make_account(1, AccountFlags::empty());
+    next.version = 2;
+    next.metadata.insert("k".to_string(), b"v2".to_vec());
+    assert_eq!(
+        store
+            .commit_transition(
+                next,
+                LedgerEvent {
+                    seq: 0,
+                    timestamp: 1000,
+                    kind: LedgerEventKind::AccountMetadataChanged {
+                        account_id: AccountId::new(1),
+                        version: 2,
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+        TransitionOutcome::Applied
+    );
+
+    let head = store.get_account(&AccountId::new(1)).await.unwrap();
+    assert_eq!(head.metadata.get("k").map(Vec::as_slice), Some(&b"v2"[..]));
+
+    let history = store.get_account_history(&AccountId::new(1)).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history[0].metadata.get("k").map(Vec::as_slice),
+        Some(&b"v1"[..])
+    );
+    assert_eq!(
+        history[1].metadata.get("k").map(Vec::as_slice),
+        Some(&b"v2"[..])
+    );
+}
+
 /// A transition on a closed account is rejected with `AlreadyClosed`.
 pub async fn commit_transition_rejects_closed(store: &(impl Store + 'static)) {
     store
@@ -2538,6 +2583,7 @@ macro_rules! store_tests {
             commit_transition_replay_keeps_stored_version,
             commit_transition_version_conflict,
             commit_transition_rejects_closed,
+            commit_transition_carries_metadata,
             // LedgerTx (the transaction a commit runs in)
             tx_rolls_back_on_drop,
             tx_commit_persists_its_writes,

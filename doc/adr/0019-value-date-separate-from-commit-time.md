@@ -1,6 +1,6 @@
 # Value date, separate from commit time and inside the content address
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0037](0037-a-caller-supplied-commit-time.md)
 * Authors: Cesar Rodas
 * Date: 2026-11-23
 * Targeted modules: `kuatia-types` (`value_date`, `transfer`, `envelope`,

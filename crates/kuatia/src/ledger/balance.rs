@@ -193,6 +193,41 @@ async fn fold_tail(
     fold_account_delta(store, account, asset, &records).await
 }
 
+/// Refuse a supplied commit time that falls at or below a cache point any of
+/// `keys` already holds.
+///
+/// ADR-0019 rejected a caller-set commit time for exactly one reason: such a
+/// row lands behind a watermark, so `balance` leaves it out while
+/// `balance_exact` counts it, and the two disagree with no error.
+/// [ADR-0037](../../../doc/adr/0037-a-caller-supplied-commit-time.md) answers
+/// that by making the case impossible instead of tolerable.
+///
+/// `i64::MAX` asks for the newest cache point, because the store has no clock
+/// and `get_closest_balance_projection` answers at or before what it is given.
+pub(super) async fn guard_commit_time(
+    store: &dyn Store,
+    supplied: i64,
+    keys: &[(AccountId, AssetId)],
+) -> Result<(), LedgerError> {
+    for (account, asset) in keys {
+        let Some(point) = store
+            .get_closest_balance_projection(account, asset, i64::MAX)
+            .await?
+        else {
+            continue;
+        };
+        if supplied <= point.point.watermark {
+            return Err(LedgerError::CommitTimeBehindWatermark {
+                account: *account,
+                asset: *asset,
+                supplied,
+                watermark: point.point.watermark,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Append a fresh cache point for `(account, asset)`. It folds the window from
 /// the watermark of the closest cache point up to `now − grace` onto that
 /// snapshot, then appends the result. It appends only when that window holds at

@@ -1,19 +1,19 @@
-//! Account lifecycle: create, freeze, unfreeze, close.
+//! Account lifecycle: create, freeze, unfreeze, close, and the metadata change.
 //!
 //! Accounts are append-only and versioned: each change appends a new version
 //! and edits nothing in place. The store re-checks the version chain and an
 //! already-closed account inside its own transaction (ADR-0015). The emptiness
 //! test that `close` adds runs before that transaction.
 //!
-//! Freeze, unfreeze and close are the same version-bump-plus-event shape, and
-//! they delegate it to [`Ledger::transition`](super::transition). That applies
-//! the version and its event as one atomic store write. Each method here
-//! supplies only the flag mutation, the lifecycle event, and any guard of its
-//! own.
+//! Freeze, unfreeze, close and `set_metadata` are the same
+//! version-bump-plus-event shape, and they delegate it to
+//! [`Ledger::transition`](super::transition). That applies the version and its
+//! event as one atomic store write. Each method here supplies only the
+//! mutation, the event, and any guard of its own.
 
 use tracing::instrument;
 
-use kuatia_core::{Account, AccountFlags, AccountId, PostingFilter};
+use kuatia_core::{Account, AccountFlags, AccountId, Metadata, PostingFilter};
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 
 use super::{Ledger, now_millis};
@@ -75,7 +75,7 @@ impl Ledger {
     async fn freeze_of(&self, id: &AccountId) -> Result<(), LedgerError> {
         self.transition(
             id,
-            |flags| *flags |= AccountFlags::FROZEN,
+            |account| account.flags |= AccountFlags::FROZEN,
             |account_id, version| LedgerEventKind::AccountFrozen {
                 account_id,
                 version,
@@ -96,7 +96,7 @@ impl Ledger {
     async fn unfreeze_of(&self, id: &AccountId) -> Result<(), LedgerError> {
         self.transition(
             id,
-            |flags| flags.remove(AccountFlags::FROZEN),
+            |account| account.flags.remove(AccountFlags::FROZEN),
             |account_id, version| LedgerEventKind::AccountUnfrozen {
                 account_id,
                 version,
@@ -124,11 +124,62 @@ impl Ledger {
         }
         self.transition(
             id,
-            |flags| {
-                *flags |= AccountFlags::CLOSED;
-                flags.remove(AccountFlags::FROZEN);
+            |account| {
+                account.flags |= AccountFlags::CLOSED;
+                account.flags.remove(AccountFlags::FROZEN);
             },
             |account_id, version| LedgerEventKind::AccountClosed {
+                account_id,
+                version,
+            },
+        )
+        .await
+    }
+
+    /// Replace the metadata of an account, as a new version.
+    ///
+    /// The whole map is replaced and not merged, so a caller that wants to add
+    /// one key reads the account first. An account keeps every version, so
+    /// [`account_history`](Self::account_history) still returns the map each
+    /// earlier version carried.
+    ///
+    /// The metadata is descriptive and the ledger never reads it, so this
+    /// changes no rule and no balance. A frozen account accepts it: a freeze
+    /// bars a transfer, and recording why the account was frozen is not one.
+    ///
+    /// # Errors
+    ///
+    /// A closed account is refused, because `CLOSED` is terminal.
+    ///
+    /// A holding account of an inflight transaction is refused as
+    /// [`LedgerError::InflightMetadataIsFixed`]. Its metadata carries the leg
+    /// table and the deadline of the hold, and the inflight layer reads the
+    /// deadline back to decide what has expired. A caller that replaced the map
+    /// would move a deadline that the ledger states cannot drift. That guard
+    /// runs before the version append, so a refused account records nothing.
+    pub async fn set_metadata(
+        &self,
+        id: impl TryInto<AccountId, Error: Into<LedgerError>>,
+        metadata: Metadata,
+    ) -> Result<(), LedgerError> {
+        self.set_metadata_of(&id.try_into().map_err(Into::into)?, metadata)
+            .await
+    }
+
+    #[instrument(skip(self, metadata), name = "ledger.set_metadata")]
+    async fn set_metadata_of(&self, id: &AccountId, metadata: Metadata) -> Result<(), LedgerError> {
+        let current = self
+            .store
+            .get_account(id)
+            .await
+            .map_err(|_| LedgerError::AccountNotFound(*id))?;
+        if current.flags.contains(AccountFlags::INFLIGHT) {
+            return Err(LedgerError::InflightMetadataIsFixed(*id));
+        }
+        self.transition(
+            id,
+            move |account| account.metadata = metadata,
+            |account_id, version| LedgerEventKind::AccountMetadataChanged {
                 account_id,
                 version,
             },

@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Transfer::created_at` and `TransferBuilder::created_at`, which record the
+  instant a source ledger committed an entry, so an existing history can be
+  imported and `balance_as_of` answers for the real dates. `None` takes the
+  clock, which is every native commit. The instant is outside the content
+  address, so an entry imported with its original movements, reference and
+  value date keeps the `TransferId` it had, and `CANONICAL_VERSION` holds at 6.
+  ADR-0019 rejected this feature and named the hazard: a row behind a cache
+  watermark that `balance` never folds while `balance_exact` counts it. The
+  ledger now refuses a supplied instant at or below the newest cache point of
+  any `(account, asset)` the commit touches, as
+  `LedgerError::CommitTimeBehindWatermark`, which makes that case unreachable.
+  An import therefore runs into a fresh ledger or before the reads that build
+  those points. The event stream still orders by `seq`, so imported history
+  reaches a subscriber as new (ADR-0037).
+- `Ledger::set_metadata`, which replaces the metadata of an account as a new
+  version. The metadata was create-only, so a correction needed a second
+  account and split one entity's history across two ids. The `accounts` row is
+  already keyed by version and the metadata is a column on it, so nothing
+  stored changes and no migration runs. The whole map is replaced and not
+  merged. A frozen account accepts the change, because a freeze bars a
+  transfer and not a record-keeping change. A closed account refuses it. A
+  holding account of an inflight transaction refuses it as
+  `LedgerError::InflightMetadataIsFixed`, because its map carries the deadline
+  that `expire_due` reads back (ADR-0035).
+- `LedgerEventKind::AccountMetadataChanged`, emitted by `set_metadata` and
+  keyed on `(account, version)` like the other account transitions.
+- `Ledger::commit_each`, which commits each transfer on its own and returns one
+  `Result` per input, in input order and of the same length. A refusal costs
+  that transfer alone, where `commit_all` discards the batch and
+  `workflow::run_transfers` reverses the successes. It is a loop over `commit`,
+  so it adds no commit sequence and inherits every guard. There is no outer
+  `Result`, because no failure of the call is global and an empty slice commits
+  nothing. No cap applies either: the cap on a batch bounds how long one
+  transaction holds the account-head locks, and this verb holds one
+  transaction at a time (ADR-0034).
 - `Side`, which is `Debit` or `Credit`. A `Posting` and a `NewPosting` now
   carry one beside an `Amount` that is a magnitude. A caller names the side,
   and the stored sign comes from it. Arithmetic can produce a wrong magnitude
@@ -46,6 +81,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Transfer` gained a `created_at` field, so a struct literal needs it. The
+  builder and `Default` are unaffected, and the field deserializes to `None`
+  when absent.
+- `#[non_exhaustive]` on seven error enums: `LedgerError`, `ValidationError`,
+  `StoreError`, `PostingError`, `AmountError`, `InvalidDate` and
+  `ParseDecimalError`. A `match` on any of them now needs a wildcard arm, and a
+  rejection added in a later release reaches that arm instead of breaking the
+  build. A caller rewrites its arms one time rather than once per release, which
+  is what the four variants added in this cycle cost it. `BatchOverlayError`,
+  `ResolveError` and `TransferError` stay open, because a caller matches the
+  `LedgerError` they convert into. The store outcome enums stay open as a
+  closed protocol, and `Side`, `PostingState`, `PostingFilter` and
+  `InflightState` stay open as closed domains (ADR-0036).
+- `LedgerEventKind` and `LedgerError` each gained a variant, so an exhaustive
+  match over either one needs a new arm. The event kind is
+  `AccountMetadataChanged` and the error is `InflightMetadataIsFixed`.
 - `ValidationError::NegativePostingOnNonSystemAccount` is
   `DebitLegForbidden`, and it carries a magnitude rather than a negative value.
   `NegativeMagnitude` and `NotCleared` are new. `LedgerError` gains `Posting`

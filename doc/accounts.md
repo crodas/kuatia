@@ -200,10 +200,25 @@ Created (v1) → Frozen (v2) → Unfrozen (v3) → Closed (v4)
 | `freeze(id)` | Not closed | Sets `FROZEN` flag, increments version |
 | `unfreeze(id)` | Frozen | Clears `FROZEN` flag, increments version |
 | `close(id)` | Zero live postings | Sets `CLOSED` flag, increments version |
+| `set_metadata(id, map)` | Not closed, not a hold | Replaces `metadata`, increments version |
 
 - A **frozen** account rejects every transfer, both a debit and a credit.
 - A **closed** account rejects every transfer, and nothing can reopen it.
 - A close needs zero live postings for every asset.
+
+A metadata change is the fourth operation of the same shape, and it is the one
+that changes no rule. The ledger stores the map and never reads it, so nothing
+about a balance or a guard moves. A frozen account accepts it, because a freeze
+bars a transfer and recording why the account was frozen is not one. A closed
+account refuses it, because `CLOSED` is terminal. A holding account of an
+inflight transaction refuses it as `LedgerError::InflightMetadataIsFixed`: its
+map carries the leg table and the deadline that `expire_due` reads back, so a
+replacement would move a deadline that cannot drift. See
+[ADR-0035](adr/0035-the-metadata-of-an-account-can-change.md).
+
+The whole map is replaced and not merged. A caller that wants to add one key
+reads the account first, which is what the version chain already asks of any
+caller.
 
 ## Append-Only Versioning
 
@@ -211,13 +226,16 @@ The ledger never modifies an account in place. Each mutation appends a new
 version:
 
 ```
-Version 1: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT }          ← created
-Version 2: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT | FROZEN } ← frozen
-Version 3: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT }          ← unfrozen
+Version 1: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT, metadata: {} }        ← created
+Version 2: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT | FROZEN, ... }        ← frozen
+Version 3: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT, ... }                 ← unfrozen
+Version 4: { flags: DEBIT_MUST_NOT_EXCEED_CREDIT, metadata: {owner} }   ← retagged
 ```
 
 The store enforces `version_new == version_current + 1`, which prevents a gap
-and prevents an overwrite. `account_history(id)` queries the full history.
+and prevents an overwrite. `account_history(id)` queries the full history, and
+each version carries the metadata it was written with. So a version number
+counts every change to the account and not the lifecycle changes alone.
 
 ## Snapshot Pinning
 

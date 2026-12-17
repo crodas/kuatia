@@ -828,6 +828,98 @@ async fn account_history_tracks_versions() {
     assert!(!history[2].is_frozen());
 }
 
+/// A metadata change is a version like any other, and every earlier version
+/// keeps the map it carried. The whole map is replaced and not merged.
+#[tokio::test]
+async fn set_metadata_appends_a_version_and_keeps_the_old_map() {
+    let ledger = setup_ledger().await;
+
+    let mut first = BTreeMap::new();
+    first.insert("owner".to_string(), b"alice".to_vec());
+    ledger.set_metadata(1, first).await.unwrap();
+
+    let account = ledger.get_account(1).await.unwrap();
+    assert_eq!(account.version, 2);
+    assert_eq!(
+        account.metadata.get("owner").map(Vec::as_slice),
+        Some(&b"alice"[..])
+    );
+
+    let mut second = BTreeMap::new();
+    second.insert("note".to_string(), b"moved".to_vec());
+    ledger.set_metadata(1, second).await.unwrap();
+
+    let history = ledger.account_history(1).await.unwrap();
+    assert_eq!(history.len(), 3);
+    assert!(history[0].metadata.is_empty(), "version 1 carried no map");
+    assert_eq!(
+        history[1].metadata.get("owner").map(Vec::as_slice),
+        Some(&b"alice"[..])
+    );
+    assert!(
+        !history[2].metadata.contains_key("owner"),
+        "the map is replaced, not merged"
+    );
+    assert_eq!(
+        history[2].metadata.get("note").map(Vec::as_slice),
+        Some(&b"moved"[..])
+    );
+}
+
+/// A freeze bars a transfer and not a record-keeping change, so a frozen
+/// account still takes a metadata change and stays frozen through it.
+#[tokio::test]
+async fn set_metadata_works_on_a_frozen_account() {
+    let ledger = setup_ledger().await;
+    ledger.freeze(1).await.unwrap();
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("reason".to_string(), b"under review".to_vec());
+    ledger.set_metadata(1, metadata).await.unwrap();
+
+    let account = ledger.get_account(1).await.unwrap();
+    assert!(account.is_frozen(), "the freeze survives the change");
+    assert_eq!(
+        account.metadata.get("reason").map(Vec::as_slice),
+        Some(&b"under review"[..])
+    );
+}
+
+/// `CLOSED` is terminal, so no version follows it.
+#[tokio::test]
+async fn set_metadata_on_a_closed_account_is_refused() {
+    let ledger = setup_ledger().await;
+    ledger.close(1).await.unwrap();
+
+    let err = ledger
+        .set_metadata(1, BTreeMap::new())
+        .await
+        .expect_err("a closed account takes no version");
+    assert!(
+        matches!(err, LedgerError::AccountAlreadyClosed(_)),
+        "got {err:?}"
+    );
+}
+
+/// The metadata of a holding account carries the leg table and the deadline the
+/// inflight layer reads back, so a replacement is refused and records nothing.
+#[tokio::test]
+async fn set_metadata_on_a_holding_account_is_refused() {
+    let ledger = setup_ledger().await;
+    let hold = make_account(500, AccountFlags::INFLIGHT);
+    ledger.create_account(hold).await.unwrap();
+
+    let err = ledger
+        .set_metadata(500, BTreeMap::new())
+        .await
+        .expect_err("a hold keeps the map it was created with");
+    assert!(
+        matches!(err, LedgerError::InflightMetadataIsFixed(_)),
+        "got {err:?}"
+    );
+    assert_eq!(ledger.get_account(500).await.unwrap().version, 1);
+}
+
 #[tokio::test]
 async fn store_never_compacts() {
     let ledger = setup_ledger().await;

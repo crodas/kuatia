@@ -47,6 +47,15 @@ pub enum LedgerEventKind {
         #[serde(default)]
         version: u64,
     },
+    /// The metadata of an account changed.
+    AccountMetadataChanged {
+        /// The id of the account whose metadata changed.
+        account_id: AccountId,
+        /// The account version this transition produced. Pins the event to one
+        /// version bump so a recovered transition re-appends idempotently.
+        #[serde(default)]
+        version: u64,
+    },
 }
 
 /// A ledger event with a sequence number and timestamp.
@@ -65,9 +74,10 @@ pub struct LedgerEvent {
 /// collapses onto the row that is already there, and inserts no duplicate.
 ///
 /// - A committed transfer keys on its content-addressed id (hex).
-/// - An account lifecycle *transition* (freeze/unfreeze/close) keys on the
-///   `(account, version)` it records. Each version bump happens exactly once,
-///   so the pair is a stable identity that recovery reproduces word for word.
+/// - An account *transition* (freeze/unfreeze/close, or a metadata change) keys
+///   on the `(account, version)` it records. One transition owns a version, so
+///   the pair stays a stable identity that recovery reproduces word for word
+///   even though the key does not name the kind.
 /// - `AccountCreated` has no version-transition identity and is not re-driven,
 ///   so it returns `None` and can recur.
 ///
@@ -86,6 +96,10 @@ pub fn event_dedup_key(kind: &LedgerEventKind) -> Option<String> {
             version,
         }
         | LedgerEventKind::AccountClosed {
+            account_id,
+            version,
+        }
+        | LedgerEventKind::AccountMetadataChanged {
             account_id,
             version,
         } => Some(format!(

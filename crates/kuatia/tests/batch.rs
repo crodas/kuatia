@@ -1,9 +1,13 @@
-//! `Ledger::commit_all`: several transfers as one atomic unit, applied in order.
+//! The two multi-transfer verbs: `Ledger::commit_all`, which applies several
+//! transfers as one atomic unit in order, and `Ledger::commit_each`, which
+//! applies them independently and reports one outcome each.
 //!
-//! The case these tests exist for is a transfer that funds an account and a
+//! The case `commit_all` exists for is a transfer that funds an account and a
 //! later transfer that spends from it. One transfer cannot express it, because
 //! its movements are simultaneous and a consumed posting must already be
-//! committed.
+//! committed. The case `commit_each` exists for is the opposite shape: the
+//! transfers have nothing to do with each other, so one refusal must not cost
+//! the rest.
 
 #![allow(missing_docs)]
 
@@ -262,4 +266,125 @@ async fn a_replayed_batch_of_deposits_moves_no_value() {
     assert_eq!(first, second);
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 100);
     assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 40);
+}
+
+// ---------------------------------------------------------------------------
+// `Ledger::commit_each`: independent transfers, one outcome each
+// ---------------------------------------------------------------------------
+
+/// The contrast with `a_refused_leg_discards_the_whole_batch`. The same refusal
+/// in the middle leaves the transfers around it committed, and the report names
+/// the one that failed.
+#[tokio::test]
+async fn a_refused_transfer_leaves_the_others_committed() {
+    let ledger = setup().await;
+
+    let outcomes = ledger
+        .commit_each(&[
+            transfer(99, 1, 100, "first"),
+            transfer(2, 3, 100, "overspend"),
+            transfer(99, 3, 40, "third"),
+        ])
+        .await;
+
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes[0].is_ok(), "got {:?}", outcomes[0]);
+    assert!(
+        matches!(
+            outcomes[1],
+            Err(LedgerError::Selection(InsufficientFunds { .. }))
+        ),
+        "expected InsufficientFunds, got {:?}",
+        outcomes[1]
+    );
+    assert!(outcomes[2].is_ok(), "got {:?}", outcomes[2]);
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 100);
+    assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 0);
+    assert_eq!(ledger.balance(3, &usd()).await.unwrap().minor_units(), 40);
+}
+
+/// Every transfer commits, and each one keeps its own content address.
+#[tokio::test]
+async fn every_transfer_of_a_report_can_commit() {
+    let ledger = setup().await;
+
+    let outcomes = ledger
+        .commit_each(&[transfer(99, 1, 100, "one"), transfer(99, 2, 40, "two")])
+        .await;
+
+    let receipts: Vec<Receipt> = outcomes
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("both transfers commit");
+    assert_ne!(receipts[0].transfer_id, receipts[1].transfer_id);
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 100);
+    assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 40);
+}
+
+/// A repeated transfer reports a receipt twice and moves value once. Each
+/// commit is idempotent on its own content address, so the second one finds the
+/// stored record. There is no partial-replay case to report, because no
+/// transfer here shares a transaction with another.
+#[tokio::test]
+async fn a_repeated_transfer_reports_twice_and_moves_once() {
+    let ledger = setup().await;
+
+    let legs = [transfer(99, 1, 100, "same"), transfer(99, 1, 100, "same")];
+    let outcomes = ledger.commit_each(&legs).await;
+
+    let receipts: Vec<Receipt> = outcomes
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("a replay is a receipt and not an error");
+    assert_eq!(receipts[0].transfer_id, receipts[1].transfer_id);
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 100);
+}
+
+/// An empty slice commits nothing and reports nothing. `commit_all` refuses one
+/// as `EmptyBatch`, because an atomic unit of no transfers names no state. An
+/// independent report of no transfers is simply empty.
+#[tokio::test]
+async fn an_empty_report_is_not_an_error() {
+    let ledger = setup().await;
+
+    assert!(ledger.commit_each(&[]).await.is_empty());
+}
+
+/// A transfer can spend what an earlier one delivered, as in a batch, but for a
+/// different reason. The funding is committed by the time the payment resolves,
+/// so the payment consumes a real posting and no overlay is involved.
+#[tokio::test]
+async fn a_transfer_spends_what_an_earlier_one_committed() {
+    let ledger = setup().await;
+
+    let outcomes = ledger
+        .commit_each(&[
+            transfer(99, 1, 100, "funding"),
+            transfer(1, 2, 100, "payment"),
+        ])
+        .await;
+
+    assert!(outcomes.iter().all(Result::is_ok), "got {outcomes:?}");
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
+    assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 100);
+}
+
+/// No cap applies, because each transfer is its own transaction. A slice longer
+/// than the batch cap is a report of that length and not a `BatchTooLarge`.
+#[tokio::test]
+async fn a_report_is_not_capped_by_the_batch_limit() {
+    let ledger = setup().await;
+
+    let legs: Vec<Transfer> = (0..MAX_BATCH_TRANSFERS + 1)
+        .map(|i| transfer(99, 1, 1, &format!("leg-{i}")))
+        .collect();
+    let outcomes = ledger.commit_each(&legs).await;
+
+    assert_eq!(outcomes.len(), MAX_BATCH_TRANSFERS + 1);
+    assert!(outcomes.iter().all(Result::is_ok), "every leg mints");
+    assert_eq!(
+        ledger.balance(1, &usd()).await.unwrap().minor_units(),
+        MAX_BATCH_TRANSFERS as i128 + 1
+    );
 }

@@ -186,6 +186,7 @@ pub fn constrained_balance_keys<'a>(
 
 /// An invariant violation detected during transfer validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationError {
     /// Transfer has no consumptions and no creations.
     EmptyTransfer,

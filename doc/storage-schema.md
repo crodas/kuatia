@@ -259,7 +259,7 @@ Committed envelope records and the account index that finds them. Owned by
 | `id` | `TEXT` | PK | Content-addressed envelope id (hex). |
 | `transfer` | `TEXT` | | The `Envelope` as JSON. |
 | `receipt` | `TEXT` | | The `Receipt` as JSON. |
-| `created_at` | `BIGINT` | | Unix millis when the ledger committed this entry (default `0`). Never caller-supplied: the balance cache folds its tail against it (ADR-0013). |
+| `created_at` | `BIGINT` | | Unix millis when this entry was committed (default `0`). The ledger's own clock, or the instant an import supplies for an entry its source ledger already recorded. The balance cache folds its tail against it (ADR-0013), so a supplied value at or below an existing cache point is refused (ADR-0037). |
 | `book` | `BIGINT` | | Owning book id (default `0`). |
 | `value_date` | `BIGINT` | | Days since 1970-01-01 for the day this entry takes effect; `NULL` means the day it was committed. A filterable projection of `Envelope.value_date`, written at commit and never read back (ADR-0019). |
 

@@ -103,6 +103,7 @@ impl fmt::Display for Side {
 
 /// Why a posting could not be built from a side and a magnitude.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PostingError {
     /// The magnitude is below zero. A side already says which way the entry
     /// goes, so a negative magnitude would state the direction twice and the

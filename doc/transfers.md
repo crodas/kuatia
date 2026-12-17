@@ -261,13 +261,47 @@ Two dates, and they answer different questions:
 
 | | Set by | Means | Query with |
 |---|---|---|---|
-| `created_at` | the ledger, at commit | the instant this entry was recorded | `from_ts` / `to_ts` |
+| `created_at` | the ledger at commit, or an import | the instant this entry was recorded | `from_ts` / `to_ts` |
 | `value_date` | the caller, optional | the day this entry takes effect | `from_value_date` / `to_value_date` |
 
-A caller cannot set `created_at`, and that is deliberate. It is the clock that
-the balance cache folds its tail against (ADR-0013). A backdated one would hide
-a transfer behind a cache point that exists, and the cached balance would then
-be silently wrong.
+`created_at` is the clock the balance cache folds its tail against (ADR-0013).
+A backdated one would hide a transfer behind a cache point that exists, and the
+cached balance would then be silently wrong. So a caller sets it for one
+purpose only, which is an import of a ledger that already recorded the entry,
+and the ledger refuses a value that would cause that failure.
+
+### Importing a history
+
+`TransferBuilder::created_at(ms)` records the instant the source ledger
+committed the entry:
+
+```rust
+let transfer = TransferBuilder::new()
+    .transfer(source, customer, ("500.00", &usd))
+    .reference("legacy-8841")
+    .created_at(1_700_000_000_000)
+    .build()?;
+ledger.commit(transfer).await?;
+```
+
+The commit instant is outside the content address, so an entry imported with
+its original movements, reference and value date keeps the `TransferId` it had.
+That is what makes a backfill reproducible.
+
+The ledger refuses an instant at or below the newest cache point of any
+`(account, asset)` the commit touches, as
+`LedgerError::CommitTimeBehindWatermark`. So an import runs into a fresh ledger,
+or before the reads that build those points. The refusal is per account and it
+is loud, which is the trade: the alternative is two balance reads that disagree
+with no error.
+
+One thing the guard does not cover. The event stream orders by `seq`, which is
+assigned at append, so an imported transfer reaches a subscriber as a new event
+whatever its commit instant. An import into a deployment with live subscribers
+must account for that (ADR-0005).
+
+See [ADR-0037](adr/0037-a-caller-supplied-commit-time.md), which amends
+[ADR-0019](adr/0019-value-date-separate-from-commit-time.md).
 
 Set a value date on an entry that belongs to a different day than the day the
 ledger booked it on. A correction, a late settlement and a future-dated order
@@ -367,14 +401,15 @@ The movements of one transfer are simultaneous. The transfers of a batch are
 sequential. A batch adds order to the atomic unit, and that is the whole
 difference between the two.
 
-| | One transfer, many movements | A batch of transfers |
-|---|---|---|
-| Journal entries | one | one per transfer |
-| Legs | simultaneous | sequential |
-| Id, value date, book, reference | one of each | one per transfer |
-| A leg can spend an earlier leg's output | no | yes |
-| Store transactions | one | one |
-| Reversible per leg | no | yes |
+| | One transfer, many movements | A batch of transfers | A report of independent commits |
+|---|---|---|---|
+| Journal entries | one | one per transfer | one per transfer |
+| Legs | simultaneous | sequential | sequential |
+| Id, value date, book, reference | one of each | one per transfer | one per transfer |
+| A leg can spend an earlier leg's output | no | yes | yes |
+| Store transactions | one | one | one per transfer |
+| Reversible per leg | no | yes | yes |
+| A refusal costs | the whole entry | the whole batch | that transfer alone |
 
 Order makes the hop above legal, and the posting model stays as it is. Transfer
 `k` resolves against the state transfers `0` to `k-1` produce, and the store
@@ -401,6 +436,55 @@ legs must survive a later failure. It commits one transfer at a time and
 reverses in LIFO order, which is compensation and not atomicity.
 
 See [ADR-0029](adr/0029-an-atomic-batch-of-transfers.md).
+
+### A report of independent commits
+
+`ledger.commit_each(&transfers)` commits each transfer on its own and returns
+one outcome per input:
+
+```rust
+let outcomes = ledger
+    .commit_each(&[
+        TransferBuilder::new().transfer(bank, alice, (1000, usd)).reference("a").build()?,
+        TransferBuilder::new().transfer(bank, bob, (2500, usd)).reference("b").build()?,
+    ])
+    .await;
+
+for (index, outcome) in outcomes.iter().enumerate() {
+    match outcome {
+        Ok(receipt) => println!("{index} committed as {:?}", receipt.transfer_id),
+        Err(err) => println!("{index} refused: {err}"),
+    }
+}
+```
+
+The vector holds one entry per input, in input order and of the same length. A
+refusal stops none of the others. Reach for this when the transfers share
+nothing, so that one account with no funds does not cost the rest.
+
+There is no outer `Result`, because no failure of the call is global. A store
+that stops answering reports itself on every entry. An empty slice commits
+nothing and reports nothing, where `commit_all` refuses one as `EmptyBatch`,
+because an atomic unit of no transfers names no state. Write
+`.into_iter().collect::<Result<Vec<_>, _>>()` for the first error instead of
+the whole report.
+
+No cap applies here. The cap on a batch bounds how long one transaction holds
+the account-head locks of every leg, and this verb holds one transaction at a
+time. That is also the cost: one `fsync` per transfer on SQLite, and one round
+trip per transfer on PostgreSQL.
+
+A transfer can still spend what an earlier one delivered, for a different
+reason than in a batch. The funding is committed by the time the payment
+resolves, so the payment consumes a posting that is really there and no overlay
+is involved.
+
+Three verbs now cover three shapes. One transfer is one event with simultaneous
+legs. `commit_all` is one event with ordered legs. `commit_each` is many events
+that share nothing. `workflow::run_transfers` is the fourth case: many events
+where a later failure must undo the earlier ones.
+
+See [ADR-0034](adr/0034-a-report-of-independent-commits.md).
 
 ### Compaction
 

@@ -96,4 +96,12 @@
     balance](adr/0032-the-turnover-of-an-account.md)
   - [0033: A clearing account nets to
     zero](adr/0033-a-clearing-account-nets-to-zero.md)
+  - [0034: A report of independent
+    commits](adr/0034-a-report-of-independent-commits.md)
+  - [0035: The metadata of an account can
+    change](adr/0035-the-metadata-of-an-account-can-change.md)
+  - [0036: The error enums are closed to exhaustive
+    matching](adr/0036-the-error-enums-are-closed.md)
+  - [0037: A caller-supplied commit time, for an
+    import](adr/0037-a-caller-supplied-commit-time.md)
   - [ADR template](adr/template.md)

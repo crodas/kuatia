@@ -14,6 +14,7 @@ use std::fmt;
 /// reports that the backend was never set up correctly, and no retry fixes
 /// that.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum StoreError {
     /// The entity the caller asked for was not found.
     NotFound(String),

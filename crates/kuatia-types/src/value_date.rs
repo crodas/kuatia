@@ -15,6 +15,7 @@ pub struct ValueDate(i64);
 
 /// Why a `(year, month, day)` is not a date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InvalidDate {
     /// The month was outside 1 through 12.
     Month(u32),

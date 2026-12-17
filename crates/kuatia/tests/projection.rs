@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use kuatia::error::LedgerError;
 use kuatia::ledger::{Ledger, ProjectionConfig};
 use kuatia::mem_store::InMemoryStore;
 use kuatia::store::BalanceCachePoint;
@@ -847,5 +848,259 @@ async fn a_read_below_the_threshold_compacts_nothing() {
             .await
             .unwrap(),
         3
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A caller-supplied commit time (ADR-0037, which amends ADR-0019)
+// ---------------------------------------------------------------------------
+
+/// An import commits at the instant the source ledger recorded, with no sleep
+/// and no clock. The projection invariant still holds, which is what ADR-0019
+/// feared a supplied time would break.
+#[tokio::test]
+async fn an_imported_transfer_commits_at_its_own_instant() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    let at = 1_700_000_000_000;
+    let transfer = TransferBuilder::new()
+        .transfer(99, 1, money(usd(), 1000))
+        .reference("import")
+        .created_at(at)
+        .build()
+        .unwrap();
+    let receipt = ledger.commit(transfer).await.unwrap();
+
+    let record = ledger
+        .store()
+        .get_transfer(&receipt.transfer_id)
+        .await
+        .unwrap()
+        .expect("the import is stored");
+    assert_eq!(record.created_at, at);
+    assert_projection_matches(&ledger, &[1]).await;
+}
+
+/// The commit instant is outside the content address, so an entry imported with
+/// its original movements, reference and value date keeps the id it had. That
+/// is the property that makes a backfill worth doing at all.
+#[tokio::test]
+async fn an_imported_transfer_keeps_the_id_it_had() {
+    let built = |at: Option<i64>| {
+        let mut b = TransferBuilder::new()
+            .transfer(99, 1, money(usd(), 1000))
+            .reference("same");
+        if let Some(at) = at {
+            b = b.created_at(at);
+        }
+        b.build().unwrap()
+    };
+
+    let native = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&native).await;
+    no_overdraft(&native, 1).await;
+    overdraft(&native, 99).await;
+    let original = native.commit(built(None)).await.unwrap();
+
+    let imported_into = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&imported_into).await;
+    no_overdraft(&imported_into, 1).await;
+    overdraft(&imported_into, 99).await;
+    let imported = imported_into
+        .commit(built(Some(1_700_000_000_000)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        original.transfer_id, imported.transfer_id,
+        "the commit instant must not reach the content address"
+    );
+}
+
+/// The guard ADR-0037 rests on. A time at or below an existing cache point
+/// would place the row behind the watermark, where `balance` would never fold
+/// it while `balance_exact` counted it. The commit is refused, and nothing is
+/// written.
+#[tokio::test]
+async fn a_commit_time_at_or_below_a_cache_point_is_refused() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    deposit(&ledger, 1, 1000).await;
+    let snapshot = ledger.balance_exact(1, &usd()).await.unwrap();
+    let watermark = unix_millis_now();
+    ledger
+        .store()
+        .append_balance_projection(&AccountId::new(1), pinned(snapshot, watermark))
+        .await
+        .unwrap();
+
+    for supplied in [watermark - 1, watermark] {
+        let transfer = TransferBuilder::new()
+            .transfer(99, 1, money(usd(), 500))
+            .reference(format!("behind-{supplied}"))
+            .created_at(supplied)
+            .build()
+            .unwrap();
+        let err = ledger
+            .commit(transfer)
+            .await
+            .expect_err("a row behind the watermark must be refused");
+        match err {
+            LedgerError::CommitTimeBehindWatermark {
+                account,
+                supplied: got,
+                watermark: against,
+                ..
+            } => {
+                assert_eq!(account, AccountId::new(1));
+                assert_eq!(got, supplied);
+                assert_eq!(against, watermark);
+            }
+            other => panic!("expected CommitTimeBehindWatermark, got {other:?}"),
+        }
+    }
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 1000);
+    assert_projection_matches(&ledger, &[1]).await;
+}
+
+/// Above the watermark the same import commits, and the cached read folds it
+/// like any other tail entry.
+#[tokio::test]
+async fn a_commit_time_above_a_cache_point_is_folded() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    deposit(&ledger, 1, 1000).await;
+    let snapshot = ledger.balance_exact(1, &usd()).await.unwrap();
+    let watermark = unix_millis_now();
+    ledger
+        .store()
+        .append_balance_projection(&AccountId::new(1), pinned(snapshot, watermark))
+        .await
+        .unwrap();
+
+    let transfer = TransferBuilder::new()
+        .transfer(99, 1, money(usd(), 500))
+        .reference("ahead")
+        .created_at(watermark + 1)
+        .build()
+        .unwrap();
+    ledger.commit(transfer).await.unwrap();
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 1500);
+    assert_projection_matches(&ledger, &[1]).await;
+}
+
+/// The guard covers the batch path too, and it names the leg at fault. The
+/// batch is atomic, so nothing of it applies.
+#[tokio::test]
+async fn a_batch_leg_behind_a_cache_point_is_refused() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    deposit(&ledger, 1, 1000).await;
+    let snapshot = ledger.balance_exact(1, &usd()).await.unwrap();
+    let watermark = unix_millis_now();
+    ledger
+        .store()
+        .append_balance_projection(&AccountId::new(1), pinned(snapshot, watermark))
+        .await
+        .unwrap();
+
+    let legs = [
+        TransferBuilder::new()
+            .transfer(99, 1, money(usd(), 100))
+            .reference("ahead")
+            .created_at(watermark + 10)
+            .build()
+            .unwrap(),
+        TransferBuilder::new()
+            .transfer(99, 1, money(usd(), 200))
+            .reference("behind")
+            .created_at(watermark - 10)
+            .build()
+            .unwrap(),
+    ];
+    let err = ledger.commit_all(&legs).await.unwrap_err();
+    match err {
+        LedgerError::BatchRejected { index, source } => {
+            assert_eq!(index, 1);
+            assert!(
+                matches!(*source, LedgerError::CommitTimeBehindWatermark { .. }),
+                "expected CommitTimeBehindWatermark, got {source:?}"
+            );
+        }
+        other => panic!("expected BatchRejected, got {other:?}"),
+    }
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 1000);
+}
+
+/// An account with no cache point has no watermark to sit behind, so an import
+/// into a fresh ledger takes any instant. That is the ordinary backfill.
+#[tokio::test]
+async fn an_import_into_a_fresh_ledger_takes_any_instant() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    for (i, amount) in [(0, 100), (1, 200), (2, 300)] {
+        let transfer = TransferBuilder::new()
+            .transfer(99, 1, money(usd(), amount))
+            .reference(format!("leg-{i}"))
+            .created_at(1_600_000_000_000 + i)
+            .build()
+            .unwrap();
+        ledger.commit(transfer).await.unwrap();
+    }
+
+    assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 600);
+    assert_projection_matches(&ledger, &[1]).await;
+}
+
+/// A transfer with no supplied instant still takes the clock, which is what
+/// every native commit does.
+#[tokio::test]
+async fn a_transfer_with_no_supplied_instant_takes_the_clock() {
+    let ledger = Arc::new(Ledger::new(InMemoryStore::new()));
+    register_assets(&ledger).await;
+    no_overdraft(&ledger, 1).await;
+    overdraft(&ledger, 99).await;
+
+    let before = unix_millis_now();
+    let receipt = ledger
+        .commit(
+            TransferBuilder::new()
+                .transfer(99, 1, money(usd(), 100))
+                .reference("native")
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after = unix_millis_now();
+
+    let record = ledger
+        .store()
+        .get_transfer(&receipt.transfer_id)
+        .await
+        .unwrap()
+        .expect("the commit is stored");
+    assert!(
+        (before..=after).contains(&record.created_at),
+        "{} is outside [{before}, {after}]",
+        record.created_at
     );
 }

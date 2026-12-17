@@ -153,12 +153,19 @@ graph LR
 
 A crash leaves no half-applied state, so there is no recovery step.
 
+`commit_all(transfers)` takes the same route through `store.commit_batch(..)`,
+which runs that per-envelope sequence once per transfer inside one transaction.
+`commit_each(transfers)` is a loop over `commit`, so it is one transaction per
+transfer and adds no sequence of its own.
+
 #### Convenience
 
 | Method | Description |
 |--------|-------------|
 | `commit(transfer)` | Resolve intent, validate, then one atomic store commit |
-| `commit_envelope(envelope)` | The one commit path: validate → atomic `store.commit_envelope`; for pre-built/FX envelopes |
+| `commit_envelope(envelope)` | The envelope commit path: validate → atomic `store.commit_envelope`; for pre-built/FX envelopes |
+| `commit_all(transfers)` | Several transfers as one atomic unit, applied in order over `store.commit_batch`, so a leg can spend what an earlier leg delivered. One refusal discards the batch, as `LedgerError::BatchRejected`. Capped at `MAX_BATCH_TRANSFERS` (ADR-0029) |
+| `commit_each(transfers)` | Each transfer on its own, with one `Result` per input in input order. A refusal costs that transfer alone. No outer `Result` and no cap, because no failure is global and each transfer is its own transaction (ADR-0034) |
 | `reverse(transfer_id)` | Builds a compensating envelope and runs `commit_envelope` |
 | `compact(account, asset)` | Folds the live postings of one `(account, asset)` into one posting of their net sum, through the same commit path. `None` when there are fewer than two to fold. Moves no money (ADR-0024) |
 
@@ -186,6 +193,7 @@ transfer with no builder. The reference is mandatory there (ADR-0025).
 | `freeze(id)` | Set FROZEN flag, increment version, emit AccountFrozen event |
 | `unfreeze(id)` | Clear FROZEN flag, increment version, emit AccountUnfrozen event |
 | `close(id)` | Set CLOSED flag (needs zero active postings), emit AccountClosed event |
+| `set_metadata(id, map)` | Replace `metadata` as a new version, emit AccountMetadataChanged event. The whole map, not a merge. A frozen account accepts it, a closed one and a hold refuse it (ADR-0035) |
 
 #### Queries
 
@@ -242,11 +250,14 @@ graph TB
 - **`TransferStore`**: `get_transfer`, `get_transfers_for_account`,
   `query_transfers`
 - **`CommitStore`**: `begin() -> LedgerTx`: the atomic write boundary
-  (ADR-0015). `commit_envelope(request) -> CommitOutcome` and
+  (ADR-0015). `commit_envelope(request) -> CommitOutcome`,
+  `commit_batch(requests) -> BatchOutcome` and
   `commit_transition(next, event) -> TransitionOutcome` are provided over it,
   so a backend implements `begin` and the steps of `LedgerTx` and inherits the
   sequence (ADR-0028). A backend that can apply a whole transfer its own way
-  can override either one
+  can override any of them. `commit_envelope` runs `tx::apply_envelope` once
+  and `commit_batch` runs it once per request in one transaction, so both reach
+  the same per-envelope sequence
 - **`EventStore`**: `append_event` (idempotent on a dedup key: a transfer's id,
   or a lifecycle transition's `(account, version)`), `get_events_since`
 - **`AssetStore`**: `create_asset`, `get_asset`, `get_asset_by_code`,
@@ -333,6 +344,17 @@ maps that value to a `LedgerError`.
 
 The other writes return a count, and those are `create_account` and
 `create_book`. The caller reads what the count says.
+
+Both trees above are abridged, and both enums are `#[non_exhaustive]`
+(ADR-0036). So a `match` on one needs a wildcard arm, and a new rejection in a
+later release reaches that arm rather than breaking the build.
+`PostingError`, `AmountError`, `InvalidDate` and `ParseDecimalError` carry the
+attribute for the same reason. `BatchOverlayError`, `ResolveError` and
+`TransferError` do not, because a caller matches the `LedgerError` they convert
+into. The store outcome enums (`CommitOutcome`, `BatchOutcome`,
+`CommitRejection`, `TransitionOutcome`, `TransitionRejection`) do not either:
+they are a closed protocol between the ledger and its store, and the ledger
+must handle every rejection its store can produce.
 
 ### Multi-Transfer Composition
 

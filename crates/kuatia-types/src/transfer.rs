@@ -49,6 +49,17 @@ pub struct Transfer {
     /// Day this entry takes effect, when that differs from the day it is
     /// committed. `None` means the two are the same.
     pub value_date: Option<ValueDate>,
+    /// Instant this entry was committed, in unix milliseconds, for an entry
+    /// imported from the ledger that already recorded it. `None` takes the
+    /// clock, which is what every native commit does.
+    ///
+    /// It is the real commit instant and never a chosen one: the ledger
+    /// refuses a value that falls at or below a balance cache point that
+    /// already exists, because such a row would never be folded (ADR-0037).
+    /// This is not [`value_date`](Self::value_date), which is the business day
+    /// an entry takes effect and bounds no read of the cache.
+    #[serde(default)]
+    pub created_at: Option<i64>,
     /// Free-form key-value metadata.
     pub metadata: Metadata,
 }
@@ -229,11 +240,29 @@ impl TransferBuilder {
     /// value is reversed and reposted, which is the trail an auditor expects
     /// anyway.
     ///
-    /// This does not change when the transfer commits. The commit instant stays
-    /// the ledger's own clock, because that is what balance reads are ordered
-    /// by.
+    /// This does not change when the transfer commits. The commit instant is
+    /// the ledger's own clock unless [`created_at`](Self::created_at) supplies
+    /// one, and it is what balance reads are ordered by.
     pub fn value_date(mut self, value_date: ValueDate) -> Self {
         self.transfer.value_date = Some(value_date);
+        self
+    }
+
+    /// Record the instant this entry was already committed, in unix
+    /// milliseconds, for an import from the ledger that holds it. Omit it for
+    /// every native commit, which then takes the clock.
+    ///
+    /// The content address does not cover the commit instant, so an entry
+    /// imported with its original movements, value date and metadata keeps the
+    /// [`TransferId`] it had.
+    ///
+    /// The ledger refuses a value that falls at or below a balance cache point
+    /// an involved account already holds, because such a row would sit behind
+    /// a watermark and no balance read would ever fold it (ADR-0037). So an
+    /// import runs before the reads that build those points, or into a fresh
+    /// ledger.
+    pub fn created_at(mut self, created_at: i64) -> Self {
+        self.transfer.created_at = Some(created_at);
         self
     }
 

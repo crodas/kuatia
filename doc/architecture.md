@@ -406,6 +406,12 @@ If the second transfer fails, the runner reverses the first one and returns the
 original error. A reversal that fails surfaces as
 `LedgerError::CompensationFailed`.
 
+`Ledger::commit_each` is the runner without the unwind. It commits each
+transfer on its own and returns one `Result` per input, so a refusal costs that
+transfer and nothing else. Use it when the transfers share nothing, and the
+runner when a later failure must undo the earlier legs. See
+[ADR-0034](adr/0034-a-report-of-independent-commits.md).
+
 ### Reversal
 
 `reverse()` creates a compensating transfer. It consumes the postings that the

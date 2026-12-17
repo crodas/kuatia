@@ -204,6 +204,7 @@ impl<'de> Deserialize<'de> for Amount {
 
 /// Why an amount could not be built or combined.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AmountError {
     /// Two amounts of different assets were combined. Each asset is its own
     /// conservation boundary, so there is no sum to give.
