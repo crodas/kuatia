@@ -51,6 +51,9 @@ criterion = { version = "0.5", default-features = false, features = ["cargo_benc
 name = "quickstart"
 
 [[example]]
+name = "split"
+
+[[example]]
 name = "create_accounts"
 required-features = ["sqlite"]
 

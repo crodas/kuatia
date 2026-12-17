@@ -116,4 +116,6 @@
     figure](adr/0041-every-cost-claim-carries-a-figure.md)
   - [0042: Fault injection, with the audit walk as the
     oracle](adr/0042-fault-injection-with-the-walk-as-the-oracle.md)
+  - [0043: An exact split by weight, in the pure
+    core](adr/0043-an-exact-split-by-weight.md)
   - [ADR template](adr/template.md)

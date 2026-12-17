@@ -357,6 +357,40 @@ spend what another movement of the same entry creates. A transfer that credited
 `alice` and then debited her for more than she already holds fails with
 `InsufficientFunds`. Reach for [a batch](#a-batch-of-transfers) for that.
 
+## Splitting one amount between parties
+
+A split of one amount between several parties is a compound entry, and the hard
+part is the remainder. One hundred minor units into three equal shares is
+thirty-three each and one left over. Drop it and the entry destroys value, give
+it to everyone and the entry creates value, and the conservation check refuses
+both.
+
+`kuatia_core::allocate` holds that rule, so a caller never writes it:
+
+```rust
+use kuatia_core::allocate;
+
+// 70 / 20 / 10, and the parts always sum to the fee exactly.
+let parts = allocate(&fee, &[70, 20, 10])?;
+
+let mut builder = TransferBuilder::new();
+for (account, part) in [alice, bob, carol].into_iter().zip(parts) {
+    builder = builder.transfer(payer, account, part);
+}
+let transfer = builder.reference("fee-split").build()?;
+```
+
+The rule is largest remainder: each party takes the floor of its share, and the
+minor units left over go one each to the parties whose dropped fraction was
+largest, ties broken by position. So the parts sum to the total exactly, each
+part is within one minor unit of its exact share, no part is ever negative, and
+the same input always gives the same split.
+
+There is no split verb. `transfer` stays the only one (ADR-0025), so the caller
+writes the loop above and the library owns the arithmetic. An empty weight list,
+a list of zeroes and an amount below zero are refused rather than answered. See
+[ADR-0043](adr/0043-an-exact-split-by-weight.md).
+
 ## Commit Path
 
 ```

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use kuatia_core::{
     Account, AccountId, Amount, Asset, AssetId, MovementDraft, NewPosting, Posting, PostingId,
-    ResolveError, ResolveInput, Side, Transfer, TransferBuilder, TransferId, draft_movements,
-    hash::envelope_id, internals, resolve_envelope, validate_and_plan,
+    ResolveError, ResolveInput, Side, Transfer, TransferBuilder, TransferId, allocate,
+    draft_movements, hash::envelope_id, internals, resolve_envelope, validate_and_plan,
 };
 use proptest::prelude::*;
 
@@ -275,4 +275,84 @@ fn a_draft_names_one_debit_per_movement() {
         draft_movements(&payment(10)).expect("a drafted movement converts");
     assert_eq!(creates.len(), 1);
     assert_eq!(debits.len(), 1);
+}
+
+proptest! {
+    /// The whole point of a split: the parts sum to the total, for any weights
+    /// and any amount. A rule that loses a minor unit destroys value, and a rule
+    /// that gains one creates it.
+    #[test]
+    fn a_split_always_sums_to_its_total(
+        total in 0i64..1_000_000_000,
+        weights in prop::collection::vec(0u64..1000, 1..32),
+    ) {
+        prop_assume!(weights.iter().any(|w| *w > 0));
+        let parts = allocate(&money(total), &weights).expect("a valid split succeeds");
+        prop_assert_eq!(parts.len(), weights.len());
+        let summed: i128 = parts.iter().map(|p| p.minor_units()).sum();
+        prop_assert_eq!(summed, total as i128);
+    }
+
+    /// No party ever receives a negative share. A split distributes value, so a
+    /// part below zero would be a claim against a party and not a payment.
+    #[test]
+    fn no_part_of_a_split_is_negative(
+        total in 0i64..1_000_000_000,
+        weights in prop::collection::vec(0u64..1000, 1..32),
+    ) {
+        prop_assume!(weights.iter().any(|w| *w > 0));
+        for part in allocate(&money(total), &weights).expect("a valid split succeeds") {
+            prop_assert!(part.minor_units() >= 0);
+        }
+    }
+
+    /// A party with no weight receives nothing, whatever the others hold.
+    #[test]
+    fn a_zero_weight_never_receives(
+        total in 0i64..1_000_000_000,
+        before in prop::collection::vec(1u64..1000, 1..8),
+        after in prop::collection::vec(1u64..1000, 1..8),
+    ) {
+        let at = before.len();
+        let mut weights = before;
+        weights.push(0);
+        weights.extend(after);
+        let parts = allocate(&money(total), &weights).expect("a valid split succeeds");
+        prop_assert_eq!(parts[at].minor_units(), 0);
+    }
+
+    /// Each part is within one minor unit of its exact share. That is what
+    /// makes largest remainder the fairest rule and not merely a total one.
+    #[test]
+    fn every_part_is_within_one_unit_of_its_exact_share(
+        total in 0i64..1_000_000,
+        weights in prop::collection::vec(1u64..100, 1..16),
+    ) {
+        let sum: i128 = weights.iter().map(|w| *w as i128).sum();
+        let parts = allocate(&money(total), &weights).expect("a valid split succeeds");
+        for (part, weight) in parts.iter().zip(&weights) {
+            let exact = total as i128 * *weight as i128;
+            let got = part.minor_units() * sum;
+            prop_assert!(
+                (got - exact).abs() < sum,
+                "a part is more than one unit from its share"
+            );
+        }
+    }
+
+    /// The same input always gives the same split, which is what lets two nodes
+    /// compute one allocation and agree.
+    #[test]
+    fn a_split_is_deterministic(
+        total in 0i64..1_000_000_000,
+        weights in prop::collection::vec(0u64..1000, 1..32),
+    ) {
+        prop_assume!(weights.iter().any(|w| *w > 0));
+        let left = allocate(&money(total), &weights).expect("a valid split succeeds");
+        let right = allocate(&money(total), &weights).expect("a valid split succeeds");
+        prop_assert_eq!(
+            left.iter().map(|p| p.minor_units()).collect::<Vec<_>>(),
+            right.iter().map(|p| p.minor_units()).collect::<Vec<_>>()
+        );
+    }
 }

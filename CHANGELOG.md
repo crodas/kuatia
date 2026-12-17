@@ -53,6 +53,16 @@ In this order, before the first commit against an upgraded database:
 
 ### Added
 
+- `kuatia_core::allocate(total, weights)`, which splits one amount into exact
+  parts. Dividing a payment between parties was the caller's arithmetic, so
+  every caller picked its own remainder rule and two callers in one application
+  picked two. An inexact split is not a rounding choice: conservation refuses it
+  and the refusal names the asset, not the mistake. The rule is largest
+  remainder, ties broken by position, so the parts sum to the total exactly,
+  each part is within one minor unit of its exact share, and the same input
+  always gives the same split. There is no split verb: the caller feeds each
+  part to `TransferBuilder::transfer`, which stays the only one (ADR-0043).
+- An example, `split`, which divides one dollar between three parties.
 - A deterministic fault injection in `crates/kuatia/tests/simulation.rs`. A
   store wrapper fails the nth step of a commit transaction, and `Ledger::verify`
   is the assertion, so the invariant is the library's own and not the test's.

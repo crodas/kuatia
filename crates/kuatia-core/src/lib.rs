@@ -4,6 +4,7 @@
 //! the auditable heart of the ledger can be tested with golden vectors,
 //! replayed deterministically, and embedded anywhere.
 
+pub mod allocate;
 pub mod batch;
 pub mod compaction;
 pub mod hash;
@@ -14,6 +15,7 @@ pub mod verify;
 
 pub use kuatia_types::*;
 
+pub use allocate::{AllocateError, allocate};
 pub use batch::{BatchOverlay, BatchOverlayError};
 pub use compaction::{is_compaction, plan_compaction};
 pub use hash::{
