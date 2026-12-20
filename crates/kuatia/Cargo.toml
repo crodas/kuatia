@@ -46,9 +46,24 @@ tokio = { workspace = true, features = ["full"] }
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 
 # Listed explicitly because the SQLite-backed ones need the feature that
-# re-exports the backend, and naming any example turns autodiscovery off.
+# re-exports the backend, so each one carries its own `required-features`.
 [[example]]
 name = "quickstart"
+
+[[example]]
+name = "fx_desk"
+
+[[example]]
+name = "exchange"
+
+[[example]]
+name = "credit_line"
+
+[[example]]
+name = "turnover"
+
+[[example]]
+name = "verify"
 
 [[example]]
 name = "split"
@@ -81,8 +96,9 @@ required-features = ["sqlite"]
 name = "compaction"
 required-features = ["sqlite"]
 
-# Every benchmark points at a cost claim a record makes (ADR-0041). The harness
-# is criterion's, so `harness = false` keeps libtest out of the way.
+# Every benchmark points at a cost claim a record makes, and `doc/performance.md`
+# carries the figures. The harness is criterion's, so `harness = false` keeps
+# libtest out of the way.
 [[bench]]
 name = "commit"
 harness = false

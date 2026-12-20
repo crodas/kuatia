@@ -12,7 +12,7 @@ name = "kuatia-dashboard"
 path = "src/main.rs"
 
 [dependencies]
-kuatia = { path = "../kuatia", version = "0.4.0", features = ["sqlite", "postgres"] }
+kuatia = { path = "../kuatia", version = "0.5.0", features = ["sqlite", "postgres"] }
 kuatia-core = { workspace = true }
 kuatia-storage = { workspace = true }
 
