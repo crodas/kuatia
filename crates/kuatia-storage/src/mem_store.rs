@@ -18,12 +18,13 @@ use kuatia_types::{
 
 use crate::error::StoreError;
 use crate::events::{EventStore, LedgerEvent, LedgerEventKind, event_dedup_key};
-use crate::query::{filter_transfers, paginate};
+use crate::query::{cover_order, filter_transfers, paginate};
 use crate::store::{
     AccountStore, AssetStore, BalanceCachePoint, BalanceProjection, BalanceProjectionStore,
-    BookStore, CommitStore, Page, PostingStore, TransferQuery, TransferRecord, TransferStore,
+    BookStore, CommitStore, Page, PostingScope, PostingStore, TransferQuery, TransferRecord,
+    TransferStore,
 };
-use crate::tx::{LedgerTx, SpentPosting};
+use crate::tx::LedgerTx;
 
 /// Postings held as an immutable record table plus a live index. The live index
 /// holds full row copies, so a live-set read never merges back to the immutable
@@ -36,8 +37,8 @@ struct PostingTables {
     live: HashMap<PostingId, Posting>,
     /// Live posting ids per owning account, and per base account id. Without
     /// them a per-account read filters the whole live map, so a commit against
-    /// one account pays for every live posting in the store (ADR-0041). The SQL
-    /// backend has the same two access paths as indexes.
+    /// one account pays for every live posting in the store. The SQL backend
+    /// has the same two access paths as indexes.
     live_by_owner: HashMap<AccountId, HashSet<PostingId>>,
     live_by_base: HashMap<i64, HashSet<PostingId>>,
 }
@@ -92,8 +93,7 @@ impl PostingTables {
 
 /// The event stream plus a dedup index. An append is idempotent on the dedup
 /// key, and finding that key by a scan formats a key per stored event, so an
-/// append was linear in the whole ledger. The commit benchmark measured it
-/// (ADR-0041).
+/// append was linear in the whole ledger. The commit benchmark measured it.
 #[derive(Default)]
 struct EventLog {
     entries: Vec<LedgerEvent>,
@@ -146,7 +146,7 @@ pub struct InMemoryStore {
     events: RwLock<EventLog>,
     assets: RwLock<HashMap<AssetId, Asset>>,
     books: RwLock<HashMap<BookId, Book>>,
-    /// Append-only balance cache points keyed by `(account, asset)` (ADR-0013).
+    /// Append-only balance cache points keyed by `(account, asset)` (ADR-0011).
     projections: RwLock<HashMap<(AccountId, AssetId), Vec<BalanceProjection>>>,
     autoid: AutoId,
 }
@@ -196,20 +196,26 @@ impl BalanceProjectionStore for InMemoryStore {
         Ok(())
     }
 
-    async fn get_closest_balance_projection(
+    async fn get_closest_balance_projections(
         &self,
-        account: &AccountId,
-        asset: &AssetId,
+        keys: &[(AccountId, AssetId)],
         as_of: i64,
-    ) -> Result<Option<BalanceProjection>, StoreError> {
+    ) -> Result<Vec<Option<BalanceProjection>>, StoreError> {
+        // One read guard for the whole set. A loop over an in-memory map is not
+        // a round trip, so the set form here buys the lock and not the lookup.
         let projections = self.projections.read().await;
-        Ok(projections.get(&(*account, *asset)).and_then(|points| {
-            points
-                .iter()
-                .filter(|p| p.point.watermark <= as_of)
-                .max_by_key(|p| (p.point.watermark, p.id))
-                .cloned()
-        }))
+        Ok(keys
+            .iter()
+            .map(|key| {
+                projections.get(key).and_then(|points| {
+                    points
+                        .iter()
+                        .filter(|p| p.point.watermark <= as_of)
+                        .max_by_key(|p| (p.point.watermark, p.id))
+                        .cloned()
+                })
+            })
+            .collect())
     }
 }
 
@@ -219,15 +225,6 @@ impl BalanceProjectionStore for InMemoryStore {
 
 #[async_trait]
 impl AccountStore for InMemoryStore {
-    async fn get_account(&self, id: &AccountId) -> Result<Account, StoreError> {
-        let accounts = self.accounts.read().await;
-        accounts
-            .get(id)
-            .and_then(|v| v.last())
-            .cloned()
-            .ok_or_else(|| StoreError::NotFound(format!("account {id:?}")))
-    }
-
     async fn get_accounts(&self, ids: &[AccountId]) -> Result<Vec<Account>, StoreError> {
         let accounts = self.accounts.read().await;
         let mut result = Vec::with_capacity(ids.len());
@@ -309,18 +306,23 @@ impl PostingStore for InMemoryStore {
         &self,
         id: i64,
         sub: Option<i64>,
-        asset: Option<&AssetId>,
-        filter: PostingFilter,
+        scope: PostingScope<'_>,
+        state: PostingFilter,
     ) -> Result<Vec<Posting>, StoreError> {
+        let asset = scope.asset();
+        let cover = scope.cover();
         let postings = self.postings.read().await;
         // Read the requested set directly, with no merge back to the immutable
         // record. The live side goes through the index; the immutable record has
         // none, because nothing on a request path reads the whole history.
-        let mut result: Vec<Posting> = match filter {
+        //
+        // Borrowed first and cloned after. A cover cuts the set down, so
+        // cloning before the cut would copy legs the answer never carries.
+        let found: Vec<&Posting> = match state {
             PostingFilter::Live => postings
-                .live_of(id, sub, asset)
+                .live_of(id, sub, asset.as_ref())
                 .into_iter()
-                .cloned()
+                .filter(|p| cover.is_none_or(|net| p.direction() == net.direction()))
                 .collect(),
             PostingFilter::All => postings
                 .immutable
@@ -328,15 +330,23 @@ impl PostingStore for InMemoryStore {
                 .filter(|p: &&Posting| {
                     p.owner.id == id
                         && sub.is_none_or(|s| p.owner.sub == s)
-                        && asset.is_none_or(|a| p.asset() == *a)
+                        && asset.is_none_or(|a| p.asset() == a)
+                        && cover.is_none_or(|net| p.direction() == net.direction())
                 })
-                .cloned()
                 .collect(),
         };
-        // Deterministic order by the posting id, matching the SQL backend and
-        // `query_postings`; the maps above iterate in an unspecified order.
-        result.sort_by_key(|p| p.id);
-        Ok(result)
+        let Some(cover) = cover else {
+            // Deterministic order by the posting id, matching the SQL backend
+            // and `query_postings`; the maps above iterate in an unspecified
+            // order.
+            let mut result: Vec<Posting> = found.into_iter().cloned().collect();
+            result.sort_by_key(|p| p.id);
+            return Ok(result);
+        };
+        Ok(cover_order(&found, cover)?
+            .into_iter()
+            .map(|at| found[at].clone())
+            .collect())
     }
 
     async fn live_posting_count(
@@ -350,29 +360,29 @@ impl PostingStore for InMemoryStore {
             .len() as u64)
     }
 
-    async fn live_balance(
+    async fn live_balances(
         &self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Amount, StoreError> {
-        let live = self
-            .get_postings_by_account(
-                account.id,
-                Some(account.sub),
-                Some(asset),
-                PostingFilter::Live,
-            )
-            .await?;
-        let sum = Cent::checked_sum(live.iter().map(|p| internals::cent(&p.signed())))
-            .map_err(|_| StoreError::Internal("balance overflow".into()))?;
-        // The asset comes from the registry rather than from a posting, so a
-        // zero balance answers in the same asset as a non-zero one.
+        keys: &[(AccountId, AssetId)],
+    ) -> Result<Vec<Amount>, StoreError> {
+        // One guard over the postings and one over the registry, for the whole
+        // set. A loop over an in-memory index is not a round trip, so what the
+        // set form buys here is taking each lock once instead of per key.
+        let postings = self.postings.read().await;
         let assets = self.assets.read().await;
-        let row = assets
-            .get(asset)
-            .cloned()
-            .ok_or_else(|| StoreError::NotFound(format!("asset {asset:?}")))?;
-        Ok(internals::amount(Arc::new(row), sum))
+        let mut out = Vec::with_capacity(keys.len());
+        for (account, asset) in keys {
+            let live = postings.live_of(account.id, Some(account.sub), Some(asset));
+            let sum = Cent::checked_sum(live.iter().map(|p| internals::signed(&p.amount)))
+                .map_err(|_| StoreError::Internal("balance overflow".into()))?;
+            // The asset comes from the registry rather than from a posting, so
+            // a zero balance answers in the same asset as a non-zero one.
+            let row = assets
+                .get(asset)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound(format!("asset {asset:?}")))?;
+            out.push(internals::from_signed(Arc::new(row), sum));
+        }
+        Ok(out)
     }
 
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
@@ -534,20 +544,23 @@ impl LedgerTx for MemTx<'_> {
         Ok(self.transfers.get(id).map(|record| record.receipt.clone()))
     }
 
-    async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError> {
-        // The write guard this handle already holds is the lock.
-        Ok(self.accounts.get(id).and_then(|v| v.last()).cloned())
+    async fn lock_accounts(
+        &mut self,
+        ids: &[AccountId],
+    ) -> Result<Vec<Option<Account>>, StoreError> {
+        // The write guard this handle already holds is the lock, for every id
+        // at once, so nothing here has to order them.
+        Ok(ids
+            .iter()
+            .map(|id| self.accounts.get(id).and_then(|v| v.last()).cloned())
+            .collect())
     }
 
-    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError> {
+    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<PostingId>, StoreError> {
         let mut spent = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(posting) = self.postings.remove_live(id) {
-                spent.push(SpentPosting {
-                    id: posting.id,
-                    owner: posting.owner,
-                    asset: posting.asset(),
-                });
+                spent.push(posting.id);
                 self.undo.live_removed.push(posting);
             }
         }
@@ -564,20 +577,6 @@ impl LedgerTx for MemTx<'_> {
             self.undo.live_inserted.push(p.id);
         }
         Ok(())
-    }
-
-    async fn live_balance(
-        &mut self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Cent, StoreError> {
-        Cent::checked_sum(
-            self.postings
-                .live_of(account.id, Some(account.sub), Some(asset))
-                .into_iter()
-                .map(|p| internals::cent(&p.signed())),
-        )
-        .map_err(|_| StoreError::Internal("commit: monetary overflow".to_string()))
     }
 
     async fn record_transfer(
@@ -693,12 +692,16 @@ impl AssetStore for InMemoryStore {
         Ok(1)
     }
 
-    async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError> {
+    async fn get_assets(&self, ids: &[AssetId]) -> Result<Vec<Asset>, StoreError> {
         let assets = self.assets.read().await;
-        assets
-            .get(id)
-            .cloned()
-            .ok_or_else(|| StoreError::NotFound(format!("asset {id:?}")))
+        ids.iter()
+            .map(|id| {
+                assets
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound(format!("asset {id:?}")))
+            })
+            .collect()
     }
 
     async fn get_asset_by_code(&self, code: &str) -> Result<Option<Asset>, StoreError> {

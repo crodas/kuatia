@@ -4,25 +4,25 @@
 //! walk, nothing checked the claim. Every architecture record asserts an
 //! invariant and each one was enforced at write time only, so a row edited in
 //! the database afterwards, or a hot index that drifted, had nothing to catch
-//! it (ADR-0038).
+//! it (ADR-0031).
 //!
 //! Five checks, each tied to the record whose claim it tests:
 //!
 //! 1. **Conservation**, per transfer and per asset. The core safety invariant.
 //! 2. **Tamper evidence**: the stored id is the hash of the stored bytes
-//!    (ADR-0018).
+//!    (ADR-0015).
 //! 3. **Live-index agreement**: a live row is a real posting that no committed
-//!    envelope consumed. ADR-0011 calls the hot index disposable, and this is
+//!    envelope consumed. ADR-0010 calls the hot index disposable, and this is
 //!    what makes that true.
 //! 4. **Cache-point agreement**: the newest cache point of each `(account,
-//!    asset)` equals the fold up to its watermark. ADR-0013 states that
+//!    asset)` equals the fold up to its watermark. ADR-0011 states that
 //!    correctness never depends on the cache.
 //! 5. **Account chains**: each version chain is contiguous, and every snapshot
 //!    pin a transfer recorded matches some version of that account.
 //!
-//! The walk crosses every account, which ADR-0023 forbids of a read on the
+//! The walk crosses every account, which ADR-0020 forbids of a read on the
 //! request path. It is an administrative operation whose cost the caller
-//! accepts, it folds no value across accounts, and it pages. ADR-0038 states
+//! accepts, it folds no value across accounts, and it pages. ADR-0031 states
 //! that exemption, so that the next reader does not take it for the kind of
 //! aggregate the rule removed.
 //!
@@ -338,12 +338,15 @@ impl Ledger {
     ) -> Result<(), LedgerError> {
         let mut sorted: Vec<(AccountId, AssetId)> = keys.iter().copied().collect();
         sorted.sort();
-        for (account, asset) in sorted {
-            let Some(point) = self
-                .store
-                .get_closest_balance_projection(&account, &asset, i64::MAX)
-                .await?
-            else {
+        // The whole key set in one read. The walk crosses every account, so
+        // this is the one place where that read is allowed to be large
+        // (ADR-0031).
+        let points = self
+            .store
+            .get_closest_balance_projections(&sorted, i64::MAX)
+            .await?;
+        for ((account, asset), point) in sorted.into_iter().zip(points) {
+            let Some(point) = point else {
                 continue;
             };
             report.cache_points_checked += 1;
@@ -357,13 +360,13 @@ impl Ledger {
                 Some(watermark.saturating_add(1)),
             )
             .await?;
-            if fold.delta != internals::cent(&point.point.balance) {
+            if fold.delta != internals::signed(&point.point.balance) {
                 let asset_def = self.asset_by_id(asset).await?;
                 report.findings.push(Finding::CachePointDrift {
                     account,
                     asset,
                     stored: point.point.balance.clone(),
-                    recomputed: internals::amount(asset_def, fold.delta),
+                    recomputed: internals::from_signed(asset_def, fold.delta),
                     watermark,
                 });
             }

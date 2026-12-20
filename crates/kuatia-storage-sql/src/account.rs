@@ -36,19 +36,6 @@ pub(crate) fn head_predicate(count: usize, start: u32) -> String {
 
 #[async_trait]
 impl AccountStore for SqlStore {
-    async fn get_account(&self, id: &AccountId) -> Result<Account, StoreError> {
-        let row = sqlx::query(&format!(
-            "{HEAD_JOIN} WHERE h.id = $1 AND h.subaccount = $2"
-        ))
-        .bind(id.id)
-        .bind(id.sub)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?
-        .ok_or_else(|| StoreError::NotFound(format!("account {id:?}")))?;
-        row_to_account(&row)
-    }
-
     /// One statement per chunk, not one per id, because the commit path loads
     /// every account a transfer names through here.
     async fn get_accounts(&self, ids: &[AccountId]) -> Result<Vec<Account>, StoreError> {

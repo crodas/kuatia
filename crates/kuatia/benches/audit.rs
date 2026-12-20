@@ -1,6 +1,6 @@
 //! What the audit walk costs against the size of the transfer log.
 //!
-//! ADR-0038 says the cost grows with the ledger and gives no figure. An operator
+//! ADR-0031 says the cost grows with the ledger and gives no figure. An operator
 //! who decides how often to run the walk needs that figure, because the walk is
 //! the one operation in the library whose cost is unbounded by design.
 
@@ -11,8 +11,8 @@ use criterion::{BenchmarkId, Criterion, Throughput};
 use kuatia::ledger::ProjectionConfig;
 use kuatia::prelude::*;
 
-/// The payer, which permits overdraft so it mints what it owes and reads no
-/// postings (ADR-0026).
+/// The payer, which permits overdraft so it mints whatever its own credit legs
+/// do not cover (ADR-0034).
 const EXTERNAL: i64 = 99;
 /// The account under measurement, which forbids overdraft so its live set is
 /// what selection reads.

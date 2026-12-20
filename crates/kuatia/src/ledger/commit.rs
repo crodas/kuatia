@@ -8,27 +8,24 @@
 //!
 //! The store applies them in one transaction, and re-checks the stateful guards
 //! inside it. So there is no half-applied state, and nothing to recover after a
-//! crash (ADR-0015, which supersedes the write-ahead saga of the dumb-storage saga recovery).
+//! crash (ADR-0012, which supersedes the write-ahead saga of the dumb-storage saga recovery).
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use tracing::instrument;
 
-use kuatia_core::internals;
-use kuatia_core::internals::Cent;
 use kuatia_core::{
-    Account, AccountId, AccountSnapshotId, AssetId, BatchOverlay, Book, CANONICAL_VERSION,
-    DEFAULT_BOOK, Envelope, EnvelopeBuilder, NewPosting, Plan, PlanInput, Posting, PostingFilter,
+    Account, AccountId, AssetId, BatchOverlay, Book, CANONICAL_VERSION, DEFAULT_BOOK, Envelope,
+    EnvelopeBuilder, Leg, MovementDraft, NewPosting, Plan, PlanInput, Posting, PostingFilter,
     PostingId, Receipt, ResolveInput, Transfer, TransferBuilder, TransferError, TransferId,
-    ValidationError, account_snapshot_id, constrained_balance_keys, draft_movements, envelope_id,
-    required_state, resolve_envelope, validate_and_plan,
+    ValidationError, account_snapshot_id, draft_movements, envelope_id, required_state,
+    resolve_envelope, reversal_metadata, side_to_consume, validate_and_plan,
 };
-use kuatia_types::Amount;
+use kuatia_types::{Amount, Direction};
 
 use kuatia_storage::error::StoreError;
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{
-    BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, TransferRecord,
+    BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, PostingScope, TransferRecord,
 };
 
 use super::balance::guard_commit_time;
@@ -41,8 +38,6 @@ struct LoadedState {
     consumed_postings: Vec<Posting>,
     /// The accounts the envelope refers to.
     accounts: HashMap<AccountId, Account>,
-    /// Current balances for every (account, asset) pair named.
-    balances: HashMap<(AccountId, AssetId), Cent>,
     /// The book that gates this transfer, if one is loaded. `None` is the
     /// unrestricted default.
     book: Option<Book>,
@@ -54,22 +49,30 @@ impl Ledger {
     // -----------------------------------------------------------------------
 
     /// Load every piece of state validation needs.
-    #[instrument(skip(self, envelope), name = "ledger.load")]
-    async fn load(&self, envelope: &Envelope) -> Result<LoadedState, LedgerError> {
-        self.load_over(envelope, None).await
+    #[instrument(skip(self, envelope, known), name = "ledger.load")]
+    async fn load(
+        &self,
+        envelope: &Envelope,
+        known: &HashMap<AccountId, Account>,
+    ) -> Result<LoadedState, LedgerError> {
+        self.load_over(envelope, None, known).await
     }
 
     /// Load validation state, with what a batch has already planned folded in.
     ///
-    /// Two things differ from a single commit. A consumed posting the batch
-    /// created is not in the store, so it comes from the overlay. And a
-    /// balance must carry the batch's own movement. Otherwise the spend that
-    /// an earlier request funded reads a stored balance that is too low, and
-    /// it is refused.
+    /// One thing differs from a single commit: a consumed posting the batch
+    /// created is not in the store, so it comes from the overlay.
+    ///
+    /// `known` holds the accounts a caller has already read. Resolution reads
+    /// every account this will ask for, so on that path `known` is the whole
+    /// answer and nothing is fetched here. It is a filter and not a fallback:
+    /// whatever is missing is fetched, so there is no second code path that
+    /// runs only when something has gone wrong.
     async fn load_over(
         &self,
         envelope: &Envelope,
         overlay: Option<&BatchOverlay>,
+        known: &HashMap<AccountId, Account>,
     ) -> Result<LoadedState, LedgerError> {
         let mut consumed_postings: Vec<Posting> = Vec::new();
         let mut from_store: Vec<PostingId> = Vec::new();
@@ -88,22 +91,25 @@ impl Ledger {
         // key defaults to zero and would flip an overdraft decision).
         let required = required_state(envelope, &consumed_postings);
 
-        let account_list = self.store.get_accounts(&required.accounts).await?;
-        let accounts: HashMap<AccountId, _> = account_list.into_iter().map(|a| (a.id, a)).collect();
-
-        // The authoritative live sums, taken from the store rather than through
-        // `balance_exact`, because a cache point is a fold of the history and a
-        // bound must be read against the live set itself.
-        let keys: Vec<(AccountId, AssetId)> =
-            constrained_balance_keys(&required.balances, &accounts).collect();
-        let mut balances = HashMap::with_capacity(keys.len());
-        for (key, bal) in keys.iter().zip(self.store.live_balances(&keys).await?) {
-            let stored = internals::cent(&bal);
-            let effective = match overlay {
-                Some(overlay) => overlay.balance(key.0, key.1, stored)?,
-                None => stored,
-            };
-            balances.insert(*key, effective);
+        let missing: Vec<AccountId> = required
+            .accounts
+            .iter()
+            .filter(|id| !known.contains_key(id))
+            .copied()
+            .collect();
+        let mut accounts: HashMap<AccountId, Account> = required
+            .accounts
+            .iter()
+            .filter_map(|id| known.get(id).map(|a| (*id, a.clone())))
+            .collect();
+        if !missing.is_empty() {
+            accounts.extend(
+                self.store
+                    .get_accounts(&missing)
+                    .await?
+                    .into_iter()
+                    .map(|a| (a.id, a)),
+            );
         }
 
         // Load the gating book. A missing named (non-default) book is an error;
@@ -119,31 +125,16 @@ impl Ledger {
         Ok(LoadedState {
             consumed_postings,
             accounts,
-            balances,
             book,
         })
     }
 
     /// Run pure validation over the loaded state and produce a plan.
     fn plan(&self, envelope: &Envelope, loaded: &LoadedState) -> Result<Plan, LedgerError> {
-        // The loader must have fetched every balance key validation reads. A gap
-        // means `load` under-fetched: validation would read the missing key as
-        // zero and could approve an overdraft, silently creating value. This
-        // crosses the async-loader / pure-core seam, so guard it in every build,
-        // not just debug.
-        let required = required_state(envelope, &loaded.consumed_postings);
-        if let Some((account, asset)) =
-            constrained_balance_keys(&required.balances, &loaded.accounts)
-                .find(|key| !loaded.balances.contains_key(key))
-        {
-            return Err(LedgerError::UnderFetchedState { account, asset });
-        }
-
         let input = PlanInput {
             envelope,
             consumed_postings: &loaded.consumed_postings,
             accounts: &loaded.accounts,
-            balances: &loaded.balances,
             book: loaded.book.as_ref(),
         };
         Ok(validate_and_plan(input)?)
@@ -157,59 +148,71 @@ impl Ledger {
     ///
     /// The decision is pure ([`kuatia_core::draft_movements`] plus
     /// [`kuatia_core::resolve_envelope`]), and this method loads the state
-    /// those functions need and nothing else. Pass 1 aggregates net debits,
-    /// and it names the accounts to load. Pass 2 mints the offset posting for
-    /// a debit account that permits overdraft, and selects postings for one
-    /// that forbids it.
+    /// those functions need and nothing else. Pass 1 nets each side per
+    /// (account, asset) and names the accounts to load. Pass 2 covers each net
+    /// from the legs its account already holds.
     ///
-    /// So only an account that forbids overdraft has its live postings read.
-    /// That matters at the boundary of the ledger, where value enters. Such an
-    /// account permits overdraft and holds the largest live set there is. A
-    /// read of it on every deposit would be the dominant cost of a deposit.
+    /// Every account that owes a net has its live set read, which is what lets
+    /// an entry prove its own correctness. The cost falls hardest at the
+    /// boundary of the ledger, where value enters: that account holds the
+    /// largest live set there is, and `compact` is what bounds it.
     #[instrument(skip(self, transfer), name = "ledger.resolve")]
     pub async fn resolve(&self, transfer: &Transfer) -> Result<Envelope, LedgerError> {
-        self.resolve_over(transfer, None).await
+        Ok(self.resolve_over(transfer, None).await?.0)
     }
 
     /// Resolve against the committed live set, adjusted by what a batch has
     /// already planned.
     ///
     /// `overlay` is `None` for a single commit. In a batch it is what lets a
-    /// debit select a posting that an earlier request in the same batch
-    /// created. The store does not hold that posting yet.
+    /// leg select a posting that an earlier request in the same batch created.
+    /// The store does not hold that posting yet.
+    /// Returns the envelope and the accounts it read, so the commit that
+    /// follows does not read them a second time.
     async fn resolve_over(
         &self,
         transfer: &Transfer,
         overlay: Option<&BatchOverlay>,
-    ) -> Result<Envelope, LedgerError> {
+    ) -> Result<(Envelope, HashMap<AccountId, Account>), LedgerError> {
         let draft = draft_movements(transfer)?;
 
+        // Every account the rest of this commit reads, in one call.
+        //
+        // The two drafts name the whole set. Every leg `resolve_envelope`
+        // builds belongs to a movement destination, which is exactly
+        // `draft.credits`, or to one of the accounts that owes a net. So this
+        // set covers the flags pass 2 reads, the snapshots pinned below, and
+        // the accounts validation reads after that.
+        let ids = draft_accounts(&draft);
+        let accounts: HashMap<AccountId, Account> = self
+            .store
+            .get_accounts(&ids)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect();
+
         let mut available: HashMap<(AccountId, AssetId), Vec<Posting>> = HashMap::new();
-        let mut accounts: HashMap<AccountId, Account> = HashMap::new();
+
+        // A net is covered by selection only when the account may not create
+        // the leg that would settle it. A ceiling account settles a debit by
+        // taking a debit leg, and every other account settles a credit by
+        // taking a credit leg, so neither reads a live set for that side.
         for debit in &draft.debits {
-            if let Entry::Vacant(e) = accounts.entry(debit.account) {
-                e.insert(self.store.get_account(&debit.account).await?);
-            }
-            if !accounts
-                .get(&debit.account)
-                .is_some_and(Account::forbids_overdraft)
-            {
+            let take = side_to_consume(&accounts, &debit.account);
+            if take == Direction::Debit {
                 continue;
             }
-            let stored = self
-                .store
-                .get_postings_by_account(
-                    debit.account.id,
-                    Some(debit.account.sub),
-                    Some(&debit.asset()),
-                    PostingFilter::Live,
-                )
+            self.load_available(debit, take, overlay, &mut available)
                 .await?;
-            let postings = match overlay {
-                Some(overlay) => overlay.candidates(debit.account, debit.asset(), &stored),
-                None => stored,
-            };
-            available.insert((debit.account, debit.asset()), postings);
+        }
+        for credit in &draft.credits {
+            let take = side_to_consume(&accounts, &credit.account);
+            if take == Direction::Credit {
+                continue;
+            }
+            self.load_available(credit, take, overlay, &mut available)
+                .await?;
         }
 
         let mut envelope = resolve_envelope(ResolveInput {
@@ -219,11 +222,19 @@ impl Ledger {
             accounts: &accounts,
         })?;
 
-        // Resolve account snapshots for optimistic concurrency
-        let ids = envelope.referenced_accounts();
-        envelope.set_account_snapshots(self.resolve_snapshots(&ids).await?);
+        // The snapshots come from the accounts already read, and the set and
+        // its order stay exactly what the envelope references. They are hashed
+        // into the content address, so a superset may be fetched above but a
+        // superset must never reach the envelope.
+        let referenced = envelope.referenced_accounts();
+        let mut snapshots = Vec::with_capacity(referenced.len());
+        for id in &referenced {
+            let account = accounts.get(id).ok_or(LedgerError::AccountNotFound(*id))?;
+            snapshots.push(account_snapshot_id(account));
+        }
+        envelope.set_account_snapshots(snapshots);
 
-        Ok(envelope)
+        Ok((envelope, accounts))
     }
 
     // -----------------------------------------------------------------------
@@ -270,8 +281,8 @@ impl Ledger {
     #[instrument(skip(self, transfer), fields(book = transfer.book.0), name = "ledger.commit")]
     pub async fn commit(&self, transfer: Transfer) -> Result<Receipt, LedgerError> {
         let at = transfer.created_at;
-        let envelope = self.resolve(&transfer).await?;
-        self.commit_envelope_at(envelope, at).await
+        let (envelope, accounts) = self.resolve_over(&transfer, None).await?;
+        self.commit_envelope_at(envelope, at, accounts).await
     }
 
     /// Commit a pre-resolved [`Envelope`]. It validates the envelope against
@@ -281,14 +292,15 @@ impl Ledger {
     ///
     /// That is one transaction. It spends the consumed postings, creates the
     /// new ones, stores the transfer, and appends the committed event. It also
-    /// re-checks double-spend, freeze/close, and the balance floor and ceiling
-    /// inside itself.
+    /// re-checks double-spend and freeze/close inside itself, and it reads no
+    /// balance (ADR-0034).
     ///
     /// This is the single commit path. `commit()` and `reverse()` both funnel
     /// through it, and it is idempotent on the content-addressed transfer id.
     #[instrument(skip(self, envelope), name = "ledger.commit_envelope")]
     pub async fn commit_envelope(&self, envelope: Envelope) -> Result<Receipt, LedgerError> {
-        self.commit_envelope_at(envelope, None).await
+        self.commit_envelope_at(envelope, None, HashMap::new())
+            .await
     }
 
     /// [`commit_envelope`](Self::commit_envelope) with the commit instant an
@@ -301,12 +313,33 @@ impl Ledger {
         &self,
         mut envelope: Envelope,
         at: Option<i64>,
+        mut accounts: HashMap<AccountId, Account>,
     ) -> Result<Receipt, LedgerError> {
+        // A pre-resolved envelope arrives with no accounts read, so the
+        // snapshot backfill reads them here and hands the same set to the load
+        // below rather than letting it read them again.
         if envelope.account_snapshots().is_empty() {
-            let mut ids: Vec<AccountId> = envelope.creates().iter().map(|p| p.owner).collect();
-            ids.sort();
-            ids.dedup();
-            envelope.set_account_snapshots(self.resolve_snapshots(&ids).await?);
+            let ids = envelope.referenced_accounts();
+            let missing: Vec<AccountId> = ids
+                .iter()
+                .filter(|id| !accounts.contains_key(id))
+                .copied()
+                .collect();
+            if !missing.is_empty() {
+                accounts.extend(
+                    self.store
+                        .get_accounts(&missing)
+                        .await?
+                        .into_iter()
+                        .map(|a| (a.id, a)),
+                );
+            }
+            let mut snapshots = Vec::with_capacity(ids.len());
+            for id in &ids {
+                let account = accounts.get(id).ok_or(LedgerError::AccountNotFound(*id))?;
+                snapshots.push(account_snapshot_id(account));
+            }
+            envelope.set_account_snapshots(snapshots);
         }
 
         self.require_registered_assets(&envelope).await?;
@@ -322,7 +355,7 @@ impl Ledger {
         // snapshots, book policy, plus a best-effort floor/freeze read). The store
         // then re-checks the stateful guards strictly inside the commit
         // transaction.
-        let loaded = self.load(&envelope).await?;
+        let loaded = self.load(&envelope, &accounts).await?;
         let plan = self.plan(&envelope, &loaded)?;
 
         // Index both created and consumed owners; this is also the set the store
@@ -425,15 +458,17 @@ impl Ledger {
                 source: Box::new(e),
             };
 
-            let envelope = self
+            let (envelope, accounts) = self
                 .resolve_over(transfer, Some(&overlay))
                 .await
                 .map_err(at)?;
             self.require_registered_assets(&envelope)
                 .await
                 .map_err(at)?;
+            // Each request of the batch hands its own resolve's accounts to its
+            // own load, so one read serves both for every transfer in the batch.
             let loaded = self
-                .load_over(&envelope, Some(&overlay))
+                .load_over(&envelope, Some(&overlay), &accounts)
                 .await
                 .map_err(at)?;
             let plan = self.plan(&envelope, &loaded).map_err(at)?;
@@ -567,7 +602,7 @@ impl Ledger {
 
         let new_postings: Vec<NewPosting> = original_consumed
             .iter()
-            .map(|p| NewPosting::new(p.owner, p.side, p.amount.clone()))
+            .map(|p| NewPosting::new(p.owner, p.amount.clone()))
             .collect();
 
         // The reversal takes the original's value date, so the period the
@@ -575,11 +610,14 @@ impl Ledger {
         // valued on a later day would leave the first period still reporting
         // the amount it is meant to cancel. A caller who wants it dated
         // otherwise builds the envelope and commits that.
+        // The marker is what a turnover reads. A re-created leg carries no
+        // payer, which is the shape of a minted leg, and a mint records no flow
+        // where a reversal records it on both sides.
         let mut reverse_envelope = EnvelopeBuilder::new()
             .consumes(created_posting_ids)
             .creates(new_postings)
             .book(original.book())
-            .metadata(original.metadata().clone());
+            .metadata(reversal_metadata(original.metadata()));
         if let Some(value_date) = original.value_date() {
             reverse_envelope = reverse_envelope.value_date(value_date);
         }
@@ -592,13 +630,62 @@ impl Ledger {
     // Internal: resolve account snapshots
     // -----------------------------------------------------------------------
 
-    async fn resolve_snapshots(
+    /// Read the live postings selection may draw on for one net, folding in
+    /// what the batch has already planned.
+    ///
+    /// `take` is the side selection will consume, and it comes from
+    /// [`side_to_consume`], which is the one function that decides it. The net
+    /// is oriented onto that side before the read, so a net pointing the other
+    /// way would hand selection an empty set and have it mint or refuse against
+    /// legs the account holds.
+    async fn load_available(
         &self,
-        ids: &[AccountId],
-    ) -> Result<Vec<AccountSnapshotId>, LedgerError> {
-        let accounts = self.store.get_accounts(ids).await?;
-        Ok(accounts.iter().map(account_snapshot_id).collect())
+        leg: &Leg,
+        take: Direction,
+        overlay: Option<&BatchOverlay>,
+        available: &mut HashMap<(AccountId, AssetId), Vec<Posting>>,
+    ) -> Result<(), LedgerError> {
+        let key = (leg.account, leg.asset());
+        if available.contains_key(&key) {
+            return Ok(());
+        }
+        let net = match overlay {
+            Some(overlay) => overlay.widen(leg.account, leg.asset(), take, &leg.amount)?,
+            None => leg.amount.clone().into_direction(take),
+        };
+        let stored = self
+            .store
+            .get_postings_by_account(
+                leg.account.id,
+                Some(leg.account.sub),
+                PostingScope::Cover(&net),
+                PostingFilter::Live,
+            )
+            .await?;
+        let postings = match overlay {
+            Some(overlay) => overlay.candidates(leg.account, leg.asset(), &stored),
+            None => stored,
+        };
+        available.insert(key, postings);
+        Ok(())
     }
+}
+
+/// Every account the two drafts of one transfer name, deduped and sorted.
+///
+/// Sorted because a set read answers in input order, and a commit takes its
+/// account-head locks in ascending order later, so one order throughout is one
+/// fewer thing to reason about.
+fn draft_accounts(draft: &MovementDraft) -> Vec<AccountId> {
+    let mut ids: Vec<AccountId> = draft
+        .debits
+        .iter()
+        .chain(draft.credits.iter())
+        .map(|leg| leg.account)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// The most transfers one batch can carry.
@@ -651,8 +738,11 @@ impl PlannedRequest {
 }
 
 /// Map a store-side [`CommitRejection`] to the typed ledger error a caller
-/// matches on. So a strict in-transaction guard surfaces the same error a
-/// snapshot-time validation would.
+/// matches on.
+///
+/// Only the state an envelope cannot carry reaches here. A balance bound is a
+/// rule about which leg an account may create, which the pure core refuses
+/// before a transaction opens, so no bound appears in this match.
 fn map_rejection(reason: CommitRejection) -> LedgerError {
     match reason {
         CommitRejection::DoubleSpend(id) => LedgerError::DoubleSpend(id),
@@ -662,33 +752,6 @@ fn map_rejection(reason: CommitRejection) -> LedgerError {
         CommitRejection::AccountClosed(id) => {
             LedgerError::Validation(ValidationError::AccountClosed(id))
         }
-        CommitRejection::OverdraftExceeded {
-            account,
-            asset,
-            projected,
-        } => LedgerError::Validation(ValidationError::OverdraftExceeded {
-            account,
-            asset,
-            projected,
-        }),
-        CommitRejection::SurplusExceeded {
-            account,
-            asset,
-            projected,
-        } => LedgerError::Validation(ValidationError::SurplusExceeded {
-            account,
-            asset,
-            projected,
-        }),
-        CommitRejection::NotCleared {
-            account,
-            asset,
-            projected,
-        } => LedgerError::Validation(ValidationError::NotCleared {
-            account,
-            asset,
-            projected,
-        }),
     }
 }
 
@@ -703,12 +766,14 @@ mod tests {
     /// a row built here is equivalent to one read back from the registry.
     fn money<V>(asset: AssetId, value: V) -> Amount
     where
-        Amount: From<(V, std::sync::Arc<Asset>)>,
+        Amount: TryFrom<(V, std::sync::Arc<Asset>)>,
+        <Amount as TryFrom<(V, std::sync::Arc<Asset>)>>::Error: std::fmt::Debug,
     {
-        Amount::from((
+        Amount::try_from((
             value,
             std::sync::Arc::new(Asset::new(asset, "TEST", "$", 2)),
         ))
+        .expect("a non-negative test amount")
     }
 
     fn acct(id: i64, flags: AccountFlags) -> Account {
@@ -799,72 +864,5 @@ mod tests {
                 .minor_units(),
             100
         );
-    }
-
-    /// The loader reads a balance only where there is a floor to check. A
-    /// boundary account permits overdraft and carries the largest live set in
-    /// the ledger. So an aggregate over it on every deposit was paid for and
-    /// then dropped.
-    #[tokio::test]
-    async fn load_reads_no_balance_for_an_overdraft_permitting_owner() -> Result<(), LedgerError> {
-        let ledger = funded_ledger().await;
-        let deposit = TransferBuilder::new()
-            .transfer(
-                AccountId::new(99),
-                AccountId::new(1),
-                money(AssetId::new(1), 250),
-            )
-            .build()
-            .unwrap();
-        let envelope = ledger.resolve(&deposit).await?;
-        let loaded = ledger.load(&envelope).await?;
-
-        let boundary = AccountId::new(99);
-        assert!(
-            envelope.creates().iter().any(|np| np.owner == boundary),
-            "the deposit's offset posting is the boundary account's"
-        );
-        assert!(
-            !loaded
-                .balances
-                .keys()
-                .any(|(account, _)| *account == boundary)
-        );
-        assert!(
-            loaded
-                .balances
-                .contains_key(&(AccountId::new(1), AssetId::new(1))),
-            "the account with a floor is still read"
-        );
-        // And the envelope still commits, so the dropped read was unused.
-        ledger.commit_envelope(envelope).await?;
-        Ok(())
-    }
-
-    /// If the loader under-fetches a balance key validation reads, `plan` fails
-    /// loudly. An absent key would otherwise default to zero and silently
-    /// approve an overdraft. This guards the async-loader and pure-core seam in
-    /// every build, and not in a debug build alone.
-    #[tokio::test]
-    async fn plan_rejects_under_fetched_balance() -> Result<(), LedgerError> {
-        let ledger = funded_ledger().await;
-        let envelope = ledger.resolve(&pay_transfer()).await?;
-        let mut loaded = ledger.load(&envelope).await?;
-
-        // Drop a key the loader correctly fetched; validation still reads it.
-        let dropped = *loaded
-            .balances
-            .keys()
-            .next()
-            .expect("pay transfer reads at least one balance");
-        loaded.balances.remove(&dropped);
-
-        match ledger.plan(&envelope, &loaded) {
-            Err(LedgerError::UnderFetchedState { account, asset }) => {
-                assert_eq!((account, asset), dropped);
-            }
-            other => panic!("expected UnderFetchedState, got {other:?}"),
-        }
-        Ok(())
     }
 }

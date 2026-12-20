@@ -4,13 +4,20 @@
 //! Identifier and payload columns are text, so a row stays legible in any SQL
 //! client. Content-addressed ids are hex `TEXT`, and a JSON payload is its
 //! `TEXT` serialization. Amounts are the exception. They are stored natively,
-//! so the database can sum and order them (ADR-0016). Their wire form then
+//! so the database can sum and order them (ADR-0013). Their wire form then
 //! depends on the backend, so every amount crosses this module through
-//! [`bind_money`] and [`row_to_cent`], and not through `Display`/`FromStr`.
+//! [`bind_amount`] and [`row_to_amount`], and not through `Display`/`FromStr`.
 //!
-//! An amount column keeps the signed value. So a posting write applies its
-//! [`Side`](kuatia_types::Side) on the way out, and a read splits the sign
-//! back into one on the way in.
+//! Every money column holds a non-negative magnitude, and a direction column
+//! beside it names the side (ADR-0038). So a sign is not a direction anywhere
+//! in the schema, and the one directed value SQL produces is the result of
+//! [`Dialect::money_sum`], because netting a debit against a credit is what
+//! that aggregate is for.
+//!
+//! A directed amount therefore crosses this module as a pair, through
+//! [`bind_amount`] and [`row_to_amount`]. A column whose own name carries the
+//! direction has no pair, and takes [`bind_magnitude`] instead. The choice of
+//! function is what says which kind a column is.
 
 use std::sync::Arc;
 
@@ -27,12 +34,33 @@ use kuatia_types::*;
 
 use crate::dialect::Dialect;
 
-/// Bind one amount, in whichever form the column of the backend takes. A
+/// Bind the two columns of one directed amount: the magnitude, then the
+/// direction, in that order.
+///
+/// One call rather than two, so no site can bind a magnitude without its
+/// direction, bind the pair the wrong way round, or bind `internals::signed`
+/// where a magnitude belongs. The SQL must carry
+/// [`Dialect::money_bind`] for the first placeholder and a bare one for the
+/// second.
+pub(crate) fn bind_amount<'q>(
+    q: Query<'q, sqlx::Any, AnyArguments<'q>>,
+    dialect: Dialect,
+    amount: &Amount,
+) -> Query<'q, sqlx::Any, AnyArguments<'q>> {
+    bind_magnitude(q, dialect, internals::magnitude(amount))
+        .bind(Dialect::direction_code(amount.direction()))
+}
+
+/// Bind one magnitude, in whichever form the column of the backend takes. A
 /// PostgreSQL `NUMERIC` takes the decimal string, and the SQL must wrap the
 /// placeholder in [`Dialect::money_bind`]. A SQLite `BLOB` takes the 16-byte
 /// order-preserving encoding. `.bind` is typed, so the two arms cannot be
 /// collapsed.
-pub(crate) fn bind_money<'q>(
+///
+/// For a column whose own name carries the direction, such as `debit_total`,
+/// there is nothing to pair a magnitude with. Every other money column takes
+/// [`bind_amount`].
+pub(crate) fn bind_magnitude<'q>(
     q: Query<'q, sqlx::Any, AnyArguments<'q>>,
     dialect: Dialect,
     value: Cent,
@@ -43,8 +71,36 @@ pub(crate) fn bind_money<'q>(
     }
 }
 
-/// Read one amount back. The column must have been selected through
-/// [`Dialect::money_read`] or [`Dialect::money_sum`].
+/// Read one direction back. A code the schema does not define is a corrupt row
+/// and an error, never a credit.
+pub(crate) fn row_to_direction(row: &AnyRow, column: &str) -> Result<Direction, StoreError> {
+    let code: i16 = row
+        .try_get(column)
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Dialect::direction_from_code(i64::from(code))
+        .ok_or_else(|| StoreError::Internal(format!("{column} holds {code}, which names no side")))
+}
+
+/// Read the two columns of one directed amount back, the mirror of
+/// [`bind_amount`]. The magnitude column must have been selected through
+/// [`Dialect::money_read`].
+pub(crate) fn row_to_amount(
+    dialect: Dialect,
+    row: &AnyRow,
+    asset: Arc<Asset>,
+    magnitude: &str,
+    direction: &str,
+) -> Result<Amount, StoreError> {
+    Ok(internals::directed(
+        asset,
+        row_to_direction(row, direction)?,
+        row_to_cent(dialect, row, magnitude)?,
+    ))
+}
+
+/// Read one money column back as a bare integer. The column must have been
+/// selected through [`Dialect::money_read`], or be the directed result of
+/// [`Dialect::money_sum`].
 pub(crate) fn row_to_cent(
     dialect: Dialect,
     row: &AnyRow,
@@ -176,15 +232,14 @@ pub(crate) fn row_to_posting(dialect: Dialect, row: &AnyRow) -> Result<Posting, 
     let subaccount: i64 = row
         .try_get("subaccount")
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    let signed = internals::amount(row_to_asset(row)?, row_to_cent(dialect, row, "value")?);
+    let amount = row_to_amount(dialect, row, row_to_asset(row)?, "magnitude", "direction")?;
 
-    Posting::from_signed(
+    Ok(Posting::new(
         PostingId {
             transfer: transfer_id_from_hex(&transfer_id)?,
             index: idx as u16,
         },
         AccountId::with_sub(owner, subaccount),
-        &signed,
-    )
-    .map_err(|e| StoreError::Internal(e.to_string()))
+        amount,
+    ))
 }

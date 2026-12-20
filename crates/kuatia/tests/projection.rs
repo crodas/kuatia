@@ -1,4 +1,4 @@
-//! Balance-projection correctness (ADR-0013). The projection-aware read must
+//! Balance-projection correctness (ADR-0011). The projection-aware read must
 //! always equal the authoritative live-posting sum. The projector must advance
 //! the snapshot, and the answer must stay the same.
 
@@ -29,9 +29,11 @@ fn pinned(balance: Amount, watermark: i64) -> BalanceCachePoint {
 
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        .expect("a non-negative test amount")
 }
 
 fn usd() -> AssetId {
@@ -161,9 +163,10 @@ async fn append_cache_point_snapshots_balance_and_preserves_answer() {
     // The cache point holds account 1's balance (1000 - 250 - 100) directly.
     let cache_point = ledger
         .store()
-        .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
+        .get_closest_balance_projections(&[(AccountId::new(1), usd())], i64::MAX)
         .await
         .unwrap()
+        .remove(0)
         .expect("a cache point exists after append");
     assert_eq!(cache_point.point.balance, money(usd(), 650));
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 650);
@@ -186,9 +189,10 @@ async fn commit_does_not_write_cache_point() {
     assert!(
         ledger
             .store()
-            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
+            .get_closest_balance_projections(&[(AccountId::new(1), usd())], i64::MAX)
             .await
             .unwrap()
+            .remove(0)
             .is_none()
     );
 }
@@ -222,9 +226,10 @@ async fn read_appends_cache_point_after_interval() {
         tokio::task::yield_now().await;
         if ledger
             .store()
-            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
+            .get_closest_balance_projections(&[(AccountId::new(1), usd())], i64::MAX)
             .await
             .unwrap()
+            .remove(0)
             .is_some()
         {
             appeared = true;
@@ -279,9 +284,10 @@ async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
         tokio::task::yield_now().await;
         first = ledger
             .store()
-            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
+            .get_closest_balance_projections(&[(AccountId::new(1), usd())], i64::MAX)
             .await
-            .unwrap();
+            .unwrap()
+            .remove(0);
         if first.is_some() {
             break;
         }
@@ -296,9 +302,10 @@ async fn a_first_read_bootstraps_a_cache_point_then_the_interval_governs() {
     }
     let newest = ledger
         .store()
-        .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
+        .get_closest_balance_projections(&[(AccountId::new(1), usd())], i64::MAX)
         .await
         .unwrap()
+        .remove(0)
         .expect("the bootstrapped row is still there");
     assert_eq!(
         newest.id, first.id,
@@ -487,7 +494,7 @@ async fn projection_matches_live_sum_across_random_utxo_history() {
                 }
             }
             // Compact one account's live set. It is balance neutral, so the
-            // invariant below must not move (ADR-0024).
+            // invariant below must not move (ADR-0021).
             5 => {
                 let account = accounts[rng.below(accounts.len() as u64) as usize];
                 let target = if rng.below(2) == 0 { account } else { ext };
@@ -717,9 +724,10 @@ async fn balance_as_of_appends_no_cache_point() {
     assert!(
         ledger
             .store()
-            .get_closest_balance_projection(&AccountId::new(1), &usd(), i64::MAX)
+            .get_closest_balance_projections(&[(AccountId::new(1), usd())], i64::MAX)
             .await
             .unwrap()
+            .remove(0)
             .is_none(),
         "an as-of read appended a cache point"
     );
@@ -761,7 +769,7 @@ async fn balance_as_of_outside_the_committed_history() {
 /// The lazy compaction rides the cache-point trigger. A read spawns the same
 /// background task, and that task folds the live set once it is past
 /// `compaction_threshold`. The balance is the same before and after, which is
-/// the whole safety argument for doing this off a read (ADR-0024).
+/// the whole safety argument for doing this off a read (ADR-0021).
 #[tokio::test]
 async fn a_read_compacts_a_fragmented_live_set() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()).with_projection_config(
@@ -780,12 +788,10 @@ async fn a_read_compacts_a_fragmented_live_set() {
     for amount in [100, 200, 300, 400] {
         deposit(&ledger, 1, amount).await;
     }
-    let before = ledger
-        .balance_exact(99, &usd())
-        .await
-        .unwrap()
-        .minor_units();
-    assert_eq!(before, -1000);
+    // Held as an amount, so the comparison below covers the direction too.
+    let before = ledger.balance_exact(99, &usd()).await.unwrap();
+    assert_eq!(before.direction(), Direction::Debit);
+    assert_eq!(before.minor_units(), 1000);
 
     let _ = ledger.balance(99, &usd()).await.unwrap();
 
@@ -804,18 +810,8 @@ async fn a_read_compacts_a_fragmented_live_set() {
         }
     }
     assert!(folded, "a read past the threshold should compact");
-    assert_eq!(
-        ledger
-            .balance_exact(99, &usd())
-            .await
-            .unwrap()
-            .minor_units(),
-        before
-    );
-    assert_eq!(
-        ledger.balance(99, &usd()).await.unwrap().minor_units(),
-        before
-    );
+    assert_eq!(ledger.balance_exact(99, &usd()).await.unwrap(), before);
+    assert_eq!(ledger.balance(99, &usd()).await.unwrap(), before);
 }
 
 /// An account below the threshold is left alone, so an ordinary read writes no
@@ -852,11 +848,11 @@ async fn a_read_below_the_threshold_compacts_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// A caller-supplied commit time (ADR-0037, which amends ADR-0019)
+// A caller-supplied commit time (ADR-0030, which amends ADR-0016)
 // ---------------------------------------------------------------------------
 
 /// An import commits at the instant the source ledger recorded, with no sleep
-/// and no clock. The projection invariant still holds, which is what ADR-0019
+/// and no clock. The projection invariant still holds, which is what ADR-0016
 /// feared a supplied time would break.
 #[tokio::test]
 async fn an_imported_transfer_commits_at_its_own_instant() {
@@ -920,7 +916,7 @@ async fn an_imported_transfer_keeps_the_id_it_had() {
     );
 }
 
-/// The guard ADR-0037 rests on. A time at or below an existing cache point
+/// The guard ADR-0030 rests on. A time at or below an existing cache point
 /// would place the row behind the watermark, where `balance` would never fold
 /// it while `balance_exact` counted it. The commit is refused, and nothing is
 /// written.

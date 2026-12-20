@@ -7,7 +7,7 @@
 //! the others. It also covers a floored account that pays out what an earlier
 //! leg delivered.
 //!
-//! Each single commit is already atomic in the store (ADR-0015). This adds the
+//! Each single commit is already atomic in the store (ADR-0012). This adds the
 //! cross-transfer unwind alone, which is why it needs no state of its own.
 
 use kuatia_core::{Receipt, Transfer};

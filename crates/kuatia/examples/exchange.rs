@@ -314,7 +314,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //
     // The ledger will not answer this: a sum across accounts has no shard key
     // and its cost grows with the ledger, so every read it offers is bounded by
-    // one account (ADR-0023). A figure like this belongs in the application, or
+    // one account (ADR-0020). A figure like this belongs in the application, or
     // in a read model built off the event stream.
     println!("\nTrial balance:");
     let every = [
@@ -350,7 +350,7 @@ async fn sum(
 ) -> Result<Amount, LedgerError> {
     let mut total = Amount::zero(std::sync::Arc::clone(asset));
     for id in accounts {
-        total = total.checked_add(&ledger.balance(*id, asset.id).await?)?;
+        total = total.checked_net(&ledger.balance(*id, asset.id).await?)?;
     }
     Ok(total)
 }

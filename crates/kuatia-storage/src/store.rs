@@ -2,19 +2,18 @@
 //!
 //! The [`Store`] trait composes focused sub-traits. Every posting and
 //! account-version write goes through [`CommitStore`]. It applies a whole
-//! transfer or a whole transition in one transaction (ADR-0015), so no caller
+//! transfer or a whole transition in one transaction (ADR-0012), so no caller
 //! can leave half of one applied.
 //! - [`AccountStore`]: account creation and version reads
 //! - [`PostingStore`]: posting reads and the live balance
 //! - [`TransferStore`]: committed transfer reads
-//! - [`CommitStore`]: the atomic commit boundary (ADR-0015)
+//! - [`CommitStore`]: the atomic commit boundary (ADR-0012)
 //! - [`EventStore`]: the ledger event log
 //! - [`AssetStore`]: the asset registry
 //! - [`BookStore`]: book persistence
-//! - [`BalanceProjectionStore`]: the cached balance projection (ADR-0013)
+//! - [`BalanceProjectionStore`]: the cached balance projection (ADR-0011)
 
 use async_trait::async_trait;
-use kuatia_types::internals::Cent;
 use kuatia_types::{
     Account, AccountId, Amount, Asset, AssetId, Book, BookId, Envelope, Posting, PostingFilter,
     PostingId, PostingState, Receipt, TransferId, ValueDate,
@@ -36,7 +35,7 @@ pub struct TransferRecord {
     /// The `CANONICAL_VERSION` that wrote this row, which is part of the hash
     /// preimage. `None` is a row written before the column existed, whose
     /// version cannot be recovered, so a recompute of its id proves nothing
-    /// (ADR-0038).
+    /// (ADR-0031).
     pub canonical_version: Option<u8>,
 }
 
@@ -55,6 +54,57 @@ pub struct PostingQuery {
     pub limit: Option<u32>,
     /// Number of results to skip.
     pub offset: Option<u32>,
+}
+
+/// What a posting read is narrowed to past the account.
+///
+/// A cover names its asset in its own net, so an asset beside a cover states it
+/// a second time and the two can disagree. Then a magnitude sum crosses two
+/// assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostingScope<'a> {
+    /// Every asset the account holds.
+    All,
+    /// One asset.
+    Asset(&'a AssetId),
+    /// What posting selection will do with the set, so the read can stop early.
+    ///
+    /// Selection consumes the legs of one side and takes the largest first, so
+    /// a read that answers the whole live set hands it rows it is certain to
+    /// discard. The net says both halves of that: its direction is the side
+    /// selection may consume, and its magnitude is what it owes.
+    /// [`PostingStore::get_postings_by_account`] states what a backend must
+    /// answer for it.
+    ///
+    /// The caller owes the orientation. A net pointing the other way narrows
+    /// the read to a side selection never looks at, which leaves it to mint or
+    /// to refuse against legs the account holds, and no backend can tell the
+    /// two apart. `side_to_consume` in `kuatia-core` is the one function that
+    /// decides the side, and a caller reads it rather than its own guess.
+    ///
+    /// A zero net is always a credit, because a magnitude of nothing points
+    /// nowhere. Nothing observes that: such a read answers no leg on either
+    /// side, and a movement of zero is refused before it reaches here.
+    Cover(&'a Amount),
+}
+
+impl<'a> PostingScope<'a> {
+    /// The asset to cut the set to, which a cover carries in its net.
+    pub fn asset(&self) -> Option<AssetId> {
+        match self {
+            Self::All => None,
+            Self::Asset(asset) => Some(**asset),
+            Self::Cover(net) => Some(net.asset_id()),
+        }
+    }
+
+    /// The net to cover, when this scope is one.
+    pub fn cover(&self) -> Option<&'a Amount> {
+        match self {
+            Self::All | Self::Asset(_) => None,
+            Self::Cover(net) => Some(net),
+        }
+    }
 }
 
 /// The page window and the filters a transfer query takes.
@@ -105,9 +155,17 @@ pub struct Page<T> {
 /// [`CommitStore::commit_transition`].
 #[async_trait]
 pub trait AccountStore: Send + Sync {
-    /// Fetch a single account by id.
-    async fn get_account(&self, id: &AccountId) -> Result<Account, StoreError>;
-    /// Fetch multiple accounts by id.
+    /// Fetch accounts by id, answered in `ids` order, with a row per id asked
+    /// for. A repeated id is answered twice.
+    ///
+    /// An absent id fails the whole read as [`StoreError::NotFound`] naming
+    /// that id. A caller that asked for a set is never handed a shorter one and
+    /// left to work out which is missing.
+    ///
+    /// Input order is load-bearing and not a convenience. The account
+    /// snapshots of an envelope are built from these rows and hashed into the
+    /// content address, so a backend answering in storage order would move every
+    /// transfer id it ever wrote.
     async fn get_accounts(&self, ids: &[AccountId]) -> Result<Vec<Account>, StoreError>;
     /// Persist a new account (version 1). A dumb instruction: insert the
     /// account if absent, and return the **number of accounts created**. That
@@ -131,17 +189,48 @@ pub trait PostingStore: Send + Sync {
     /// Fetch postings by their ids from the immutable table. A consumed (spent)
     /// posting still resolves here, because an immutable row lives forever.
     async fn get_postings(&self, ids: &[PostingId]) -> Result<Vec<Posting>, StoreError>;
-    /// Return postings owned by a base account, cut by subaccount, asset and
-    /// derived lifecycle state (see [`PostingFilter`]). `sub == None` spans
-    /// every subaccount of `id`; `sub == Some(s)` restricts to that one.
+    /// Return postings owned by a base account, cut by subaccount, by `scope`
+    /// and by derived lifecycle state (see [`PostingFilter`]). `sub == None`
+    /// spans every subaccount of `id`; `sub == Some(s)` restricts to that one.
     /// Results are ordered by posting id, so a caller and any pagination on top
     /// see a stable sequence.
+    ///
+    /// [`PostingScope::Cover`] narrows that set to what posting selection will
+    /// actually use, and a backend must satisfy three things for it:
+    ///
+    /// 1. Answer only the legs whose direction is the direction of the net.
+    /// 2. Answer **either** the shortest magnitude-descending prefix whose
+    ///    magnitudes reach the magnitude of the net, **or** every eligible leg
+    ///    when they reach less than that.
+    /// 3. Order the answer by magnitude descending, then by posting id
+    ///    ascending.
+    ///
+    /// Both halves of that order are load-bearing. Selection re-sorts stably
+    /// by magnitude, so the posting id is what decides which of two equal legs
+    /// an entry consumes, and that decides the content address. A backend that
+    /// orders a tie by anything else gives the same intent two transfer ids.
+    ///
+    /// A prefix is also the whole reason the truncation is safe: every leg left
+    /// out is no larger than every leg answered, so the set holds the legs
+    /// selection would have taken. And `InsufficientFunds` reports the sum of
+    /// every eligible leg, which stays exact because a short answer reaches
+    /// selection only when the legs do not cover the net, and then the answer
+    /// is the whole eligible set.
+    ///
+    /// The asset comes from the scope either way, so a cover read answers the
+    /// legs of its own net's asset and no other.
+    ///
+    /// The net is one amount, so the side and the magnitude cannot be stated
+    /// apart and cannot disagree.
+    ///
+    /// The page size a backend reads in is invisible here. A cover names a net
+    /// and never a row count.
     async fn get_postings_by_account(
         &self,
         id: i64,
         sub: Option<i64>,
-        asset: Option<&AssetId>,
-        filter: PostingFilter,
+        scope: PostingScope<'_>,
+        state: PostingFilter,
     ) -> Result<Vec<Posting>, StoreError>;
     /// Return the derived [`PostingState`] of each id, aligned to the input
     /// order. An id that the immutable table does not hold is `Missing`.
@@ -152,57 +241,43 @@ pub trait PostingStore: Send + Sync {
     /// `None` starts at the beginning.
     ///
     /// This is the one read on the trait that no account bounds, and it exists
-    /// for the audit walk alone ([ADR-0038]). The walk checks that every live
+    /// for the audit walk alone ([ADR-0031]). The walk checks that every live
     /// row is a real posting that no committed envelope has consumed, which is
-    /// the claim [ADR-0011] makes about a disposable hot index and that nothing
+    /// the claim [ADR-0010] makes about a disposable hot index and that nothing
     /// else asserts. It folds no value, it pages, and it is off the request
-    /// path, which is what keeps it inside the rule [ADR-0023] states.
+    /// path, which is what keeps it inside the rule [ADR-0020] states.
     ///
     /// Ordering by the posting id and not by a clock is what makes the paging
     /// stable: an id is unique, so a page boundary cannot repeat or skip a row.
     ///
-    /// [ADR-0011]: https://docs.rs/kuatia/latest/kuatia/
-    /// [ADR-0023]: https://docs.rs/kuatia/latest/kuatia/
-    /// [ADR-0038]: https://docs.rs/kuatia/latest/kuatia/
+    /// [ADR-0010]: https://docs.rs/kuatia/latest/kuatia/
+    /// [ADR-0020]: https://docs.rs/kuatia/latest/kuatia/
+    /// [ADR-0031]: https://docs.rs/kuatia/latest/kuatia/
     async fn page_live_postings(
         &self,
         after: Option<PostingId>,
         limit: u32,
     ) -> Result<Vec<Posting>, StoreError>;
 
-    /// Sum the live postings of one `(account, asset)` pair, which is the
+    /// Sum the live postings of each `(account, asset)` pair, which is the
     /// balance of that account in that asset.
     ///
     /// A backend is allowed to add up money here, and only because it can do so
-    /// exactly (ADR-0016). The SQL store folds native
+    /// exactly (ADR-0013). The SQL store folds native
     /// amount columns inside the database, and sends no row per posting to the
     /// caller. An overflow is an error, never a wrap.
-    async fn live_balance(
-        &self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Amount, StoreError>;
-
-    /// The same sum over a set of keys, answered in `keys` order. A key with no
-    /// live posting is zero and never absent, because a caller reads a balance
-    /// against it either way.
+    /// Answered in `keys` order, with one balance per key asked for. A key with
+    /// no live posting is zero and never absent, because a caller reads a
+    /// balance against it either way.
     ///
     /// A group is one account and one asset, so this folds nothing across
-    /// accounts and stays account scoped (ADR-0023).
-    async fn live_balances(
-        &self,
-        keys: &[(AccountId, AssetId)],
-    ) -> Result<Vec<Amount>, StoreError> {
-        let mut out = Vec::with_capacity(keys.len());
-        for (account, asset) in keys {
-            out.push(self.live_balance(account, asset).await?);
-        }
-        Ok(out)
-    }
+    /// accounts and stays account scoped (ADR-0020).
+    async fn live_balances(&self, keys: &[(AccountId, AssetId)])
+    -> Result<Vec<Amount>, StoreError>;
 
     /// Count the live postings of one `(account, asset)` pair.
     ///
-    /// It counts rows and not money, so it is a plain `COUNT(*)` (ADR-0016).
+    /// It counts rows and not money, so it is a plain `COUNT(*)` (ADR-0013).
     /// Compaction asks this before it reads a live set it might not need.
     async fn live_posting_count(
         &self,
@@ -215,8 +290,12 @@ pub trait PostingStore: Send + Sync {
         // `get_postings_by_account` returns a deterministic id-ordered sequence,
         // so paginating here is stable without an extra sort. A backend that can
         // push the window into its query (e.g. SQL `LIMIT`) overrides this.
+        let scope = query
+            .asset
+            .as_ref()
+            .map_or(PostingScope::All, PostingScope::Asset);
         let all = self
-            .get_postings_by_account(query.account, query.sub, query.asset.as_ref(), query.filter)
+            .get_postings_by_account(query.account, query.sub, scope, query.filter)
             .await?;
         Ok(crate::query::paginate(all, query.offset, query.limit))
     }
@@ -261,8 +340,14 @@ pub trait AssetStore: Send + Sync {
     /// the **number of assets created**. That is 1 if newly created, and 0 if
     /// this id was already registered. The caller decides what 0 means.
     async fn create_asset(&self, asset: Asset) -> Result<u64, StoreError>;
-    /// Fetch one asset by id.
-    async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError>;
+    /// Fetch assets by id, answered in `ids` order, with a row per id asked
+    /// for. A repeated id is answered twice, and an absent id fails the whole
+    /// read as [`StoreError::NotFound`] naming that id.
+    ///
+    /// A balance read needs the precision of its asset to turn a stored integer
+    /// into an amount, so this read sits inside the balance path. A per-id loop
+    /// there would be a round trip per distinct asset.
+    async fn get_assets(&self, ids: &[AssetId]) -> Result<Vec<Asset>, StoreError>;
     /// Fetch one asset by its code, which is unique. `None` rather than
     /// `NotFound`, because a caller that asks by code usually wants to know
     /// whether to register it.
@@ -285,7 +370,7 @@ pub trait BookStore: Send + Sync {
     async fn list_books(&self) -> Result<Vec<Book>, StoreError>;
 }
 
-/// One append-only cache point (ADR-0013). It holds a balance snapshot for one
+/// One append-only cache point (ADR-0011). It holds a balance snapshot for one
 /// `(account, asset)`, the commit-time watermark it covers, and a monotonic
 /// `id`. A cache point is never updated, and a read selects the highest `id`. A
 /// disposable, rebuildable accelerator, and never the source of truth.
@@ -322,7 +407,7 @@ pub struct BalanceCachePoint {
     pub watermark: i64,
 }
 
-/// Append-only balance cache points (ADR-0013). A disposable, rebuildable read
+/// Append-only balance cache points (ADR-0011). A disposable, rebuildable read
 /// accelerator. The append-only postings stay the source of truth, and the
 /// validate-time balance check never reads this. A cache point is only ever
 /// appended and never updated. A read takes the one closest to the target time,
@@ -338,19 +423,22 @@ pub trait BalanceProjectionStore: Send + Sync {
         point: BalanceCachePoint,
     ) -> Result<(), StoreError>;
 
-    /// Fetch the cache point for `(account, asset)` closest to `as_of`. That is
-    /// the one with the largest `watermark` at or before `as_of`, tie-broken by
-    /// highest `id`. It is the freshest snapshot a read as of `as_of` can use
-    /// that covers no transfer committed after `as_of`. Returns `None` if no
-    /// cache point is at or before `as_of`. The caller supplies `as_of`,
-    /// because the store has no clock, and the ledger passes the current time
-    /// by default.
-    async fn get_closest_balance_projection(
+    /// Fetch, for each `(account, asset)` key, the cache point closest to
+    /// `as_of`. That is the one with the largest `watermark` at or before
+    /// `as_of`, tie-broken by highest `id`. It is the freshest snapshot a read
+    /// as of `as_of` can use that covers no transfer committed after `as_of`.
+    /// The caller supplies `as_of`, because the store has no clock, and the
+    /// ledger passes the current time by default.
+    ///
+    /// Answered in `keys` order, with one answer per key. A key with no cache
+    /// point at or before `as_of` is `None` in its own slot and never a missing
+    /// row: a caller zips its key list against the answer, so a short answer
+    /// would shift every key after the absent one onto the wrong balance.
+    async fn get_closest_balance_projections(
         &self,
-        account: &AccountId,
-        asset: &AssetId,
+        keys: &[(AccountId, AssetId)],
         as_of: i64,
-    ) -> Result<Option<BalanceProjection>, StoreError>;
+    ) -> Result<Vec<Option<BalanceProjection>>, StoreError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -361,14 +449,15 @@ pub trait BalanceProjectionStore: Send + Sync {
 ///
 /// The pure core validates the transfer first, and this request carries the
 /// validated effects. The store applies them atomically. It also re-enforces
-/// the three *stateful* guards inside the transaction: double-spend,
-/// freeze/close, and the balance floor and ceiling. So a concurrent commit or
-/// freeze cannot slip between the check and the write.
+/// the *stateful* guards inside the transaction: double-spend, and
+/// freeze/close. So a concurrent commit or freeze cannot slip between the check
+/// and the write. A balance bound is not one of them, because it holds from the
+/// content of the envelope (ADR-0034).
 pub struct CommitRequest<'a> {
     /// Content-addressed id of the transfer to commit.
     pub transfer_id: TransferId,
-    /// Postings to spend (delete from the live set). Empty when every debit
-    /// account permits overdraft and so mints its own offset posting.
+    /// Postings to spend (delete from the live set). Empty when no account
+    /// that owes a net holds a leg of the side it may consume.
     pub consume: &'a [PostingId],
     /// New postings to insert and activate.
     pub create: &'a [Posting],
@@ -426,6 +515,10 @@ pub enum BatchOutcome {
 }
 
 /// Why an atomic commit was refused. Each maps to a typed ledger error.
+///
+/// Only the state an envelope cannot carry appears here. A balance bound is a
+/// rule about which leg an account may create, so the pure core refuses a
+/// breach of one before a transaction opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitRejection {
     /// A consumed posting was not live: already spent, absent, or taken by a
@@ -435,35 +528,6 @@ pub enum CommitRejection {
     AccountFrozen(AccountId),
     /// An involved account is closed.
     AccountClosed(AccountId),
-    /// The projected balance of an account that forbids overdraft would go
-    /// negative.
-    OverdraftExceeded {
-        /// The account that would be overdrawn.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The negative balance that would result.
-        projected: Cent,
-    },
-    /// The projected balance of an account that forbids a surplus would go
-    /// positive.
-    SurplusExceeded {
-        /// The account that would hold a surplus.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The positive balance that would result.
-        projected: Cent,
-    },
-    /// The projected balance of a clearing account would not be zero.
-    NotCleared {
-        /// The account that would hold a balance.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The balance that would be left behind.
-        projected: Cent,
-    },
 }
 
 /// Outcome of an atomic [`CommitStore::commit_transition`].
@@ -497,7 +561,7 @@ pub enum TransitionRejection {
 /// This is what replaces the multi-primitive reserve → finalize saga and its
 /// write-ahead recovery. Each method is all-or-nothing, so a crash leaves no
 /// half-applied state to reconcile. The stateful guards are also strict rather
-/// than best-effort (ADR-0015, which supersedes the dumb-storage saga recovery).
+/// than best-effort (ADR-0012, which supersedes the dumb-storage saga recovery).
 #[async_trait]
 pub trait CommitStore: Send + Sync {
     /// Open one transaction over the store.
@@ -506,15 +570,15 @@ pub trait CommitStore: Send + Sync {
     /// three methods below are the sequence, and they are the same sequence
     /// for every backend. So each one is provided here, and copied into no
     /// implementation. A backend with a cheaper way to apply a whole transfer,
-    /// a sharded one for instance, can still override them (ADR-0015 keeps
+    /// a sharded one for instance, can still override them (ADR-0012 keeps
     /// that route open).
     async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>, StoreError>;
 
     /// Commit a validated transfer atomically. It spends `consume`, inserts and
     /// activates `create`, stores the transfer indexed under `involved`, and
     /// appends `event`. All of that is one transaction, which re-checks
-    /// double-spend, freeze/close, and the balance floor and ceiling inside
-    /// itself.
+    /// double-spend and freeze/close inside itself, and which reads no balance
+    /// (ADR-0034).
     ///
     /// The transaction is committed only when the whole sequence applies. Every
     /// other outcome drops it, and a drop is a rollback, so a rejection leaves

@@ -35,11 +35,11 @@ pub use canonical::{
 pub use kuatia_money::OverflowError;
 
 pub use account::{Account, AccountFlags};
-pub use amount::{Amount, AmountError, Denominate};
+pub use amount::{Amount, AmountError, Denominate, Direction};
 pub use asset::Asset;
 pub use book::{Book, BookBuilder, BookPolicy};
-pub use envelope::{COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata};
+pub use envelope::{COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata, REVERSAL_KEY};
 pub use ids::{AccountId, AccountSnapshotId, AssetId, BookId, DEFAULT_BOOK, PostingId, TransferId};
-pub use posting::{NewPosting, Posting, PostingError, PostingFilter, PostingState, Side};
+pub use posting::{NewPosting, Posting, PostingFilter, PostingState};
 pub use transfer::{Movement, REFERENCE_KEY, Receipt, Transfer, TransferBuilder, TransferError};
 pub use value_date::{InvalidDate, ValueDate};

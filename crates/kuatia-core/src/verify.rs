@@ -3,7 +3,7 @@
 //!
 //! The ledger's claim is that it is auditable by construction. Nothing checked
 //! that claim, so these two functions are what a walk applies to each record it
-//! reads (ADR-0038). Both are pure, so a test reaches every branch with no
+//! reads (ADR-0031). Both are pure, so a test reaches every branch with no
 //! store at all, and a caller can run them over bytes it recovered from a
 //! backup.
 //!
@@ -13,10 +13,11 @@
 //! record that already committed needs the envelope and the postings it
 //! consumed, and nothing more.
 
-use std::collections::HashMap;
+use kuatia_types::{
+    Amount, AmountError, AssetId, CANONICAL_VERSION, Envelope, Posting, PostingId, TransferId,
+};
 
-use kuatia_types::{Amount, AssetId, CANONICAL_VERSION, Envelope, Posting, PostingId, TransferId};
-
+use crate::conservation::{self, ConservationError};
 use crate::hash::envelope_id;
 
 /// Why a stored record does not prove what it claimed.
@@ -28,10 +29,11 @@ pub enum RecordFault {
     ConservationViolation {
         /// The asset whose two sides disagree.
         asset: AssetId,
-        /// The signed sum of the consumed legs.
-        consumed: i128,
-        /// The signed sum of the created legs.
-        created: i128,
+        /// What the consumed legs come to.
+        consumed: Amount,
+        /// What the created legs come to, after the pairs that offset each
+        /// other are cancelled.
+        created: Amount,
     },
     /// The id recomputed from the stored bytes is not the id stored beside
     /// them, so the record was edited after it was written.
@@ -59,6 +61,10 @@ pub enum RecordFault {
     },
     /// An amount overflowed while folding this record.
     Overflow,
+    /// The fold could not combine two legs. An audit report must not call this
+    /// an overflow: two assets in one bucket is a different finding, and
+    /// naming it wrongly is the trap this check exists to avoid.
+    Amount(AmountError),
 }
 
 /// Check that an envelope conserves value in every asset it touches.
@@ -72,45 +78,22 @@ pub enum RecordFault {
 /// creates their net, so the two sides agree. It is balance neutral by
 /// construction and needs no exemption here.
 pub fn check_conservation(envelope: &Envelope, consumed: &[Posting]) -> Vec<RecordFault> {
-    let by_id: HashMap<PostingId, &Posting> = consumed.iter().map(|p| (p.id, p)).collect();
-
-    let mut consumed_sums: HashMap<AssetId, i128> = HashMap::new();
-    let mut created_sums: HashMap<AssetId, i128> = HashMap::new();
-    let mut faults = Vec::new();
-
-    for id in envelope.consumes() {
-        match by_id.get(id) {
-            Some(posting) => fold(&mut consumed_sums, &posting.signed(), &mut faults),
-            None => faults.push(RecordFault::ConsumedPostingMissing(*id)),
-        }
+    match conservation::check(envelope, consumed) {
+        Ok(breaks) => breaks
+            .into_iter()
+            .map(|b| RecordFault::ConservationViolation {
+                asset: b.asset,
+                consumed: b.consumed,
+                created: b.created,
+            })
+            .collect(),
+        Err(ConservationError::ConsumedPostingsMissing(ids)) => ids
+            .into_iter()
+            .map(RecordFault::ConsumedPostingMissing)
+            .collect(),
+        Err(ConservationError::Amount(AmountError::Overflow)) => vec![RecordFault::Overflow],
+        Err(ConservationError::Amount(e)) => vec![RecordFault::Amount(e)],
     }
-    if !faults.is_empty() {
-        return faults;
-    }
-    for new in envelope.creates() {
-        fold(&mut created_sums, &new.signed(), &mut faults);
-    }
-
-    let mut assets: Vec<AssetId> = consumed_sums
-        .keys()
-        .chain(created_sums.keys())
-        .copied()
-        .collect();
-    assets.sort();
-    assets.dedup();
-
-    for asset in assets {
-        let consumed = consumed_sums.get(&asset).copied().unwrap_or(0);
-        let created = created_sums.get(&asset).copied().unwrap_or(0);
-        if consumed != created {
-            faults.push(RecordFault::ConservationViolation {
-                asset,
-                consumed,
-                created,
-            });
-        }
-    }
-    faults
 }
 
 /// Check that the stored id is the hash of the stored bytes.
@@ -140,18 +123,10 @@ pub fn check_id(
     }
 }
 
-fn fold(sums: &mut HashMap<AssetId, i128>, amount: &Amount, faults: &mut Vec<RecordFault>) {
-    let entry = sums.entry(amount.asset_id()).or_insert(0);
-    match entry.checked_add(amount.minor_units()) {
-        Some(next) => *entry = next,
-        None => faults.push(RecordFault::Overflow),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kuatia_types::{AccountId, Asset, EnvelopeBuilder, NewPosting, Side, TransferId};
+    use kuatia_types::{AccountId, Asset, Direction, EnvelopeBuilder, NewPosting, TransferId};
     use std::sync::Arc;
 
     fn asset() -> Arc<Asset> {
@@ -159,32 +134,26 @@ mod tests {
     }
 
     fn money(value: i64) -> Amount {
-        Amount::from((value, asset()))
+        Amount::try_from((value, asset())).expect("a non-negative test amount")
     }
 
-    fn posting(index: u16, owner: i64, side: Side, value: i64) -> Posting {
+    fn posting(index: u16, owner: i64, direction: Direction, value: i64) -> Posting {
         Posting::new(
             PostingId {
                 transfer: TransferId([0x11; 32]),
                 index,
             },
             AccountId::new(owner),
-            side,
-            money(value),
+            money(value).into_direction(direction),
         )
-        .expect("a test magnitude is not negative")
     }
 
     #[test]
     fn a_balanced_envelope_has_no_fault() {
-        let consumed = posting(0, 1, Side::Credit, 100);
+        let consumed = posting(0, 1, Direction::Credit, 100);
         let envelope = EnvelopeBuilder::new()
             .consumes(vec![consumed.id])
-            .creates(vec![NewPosting::new(
-                AccountId::new(2),
-                Side::Credit,
-                money(100),
-            )])
+            .creates(vec![NewPosting::new(AccountId::new(2), money(100))])
             .build();
 
         assert!(check_conservation(&envelope, &[consumed]).is_empty());
@@ -197,8 +166,8 @@ mod tests {
     fn a_deposit_conserves_as_zero_against_zero() {
         let envelope = EnvelopeBuilder::new()
             .creates(vec![
-                NewPosting::new(AccountId::new(99), Side::Debit, money(500)),
-                NewPosting::new(AccountId::new(1), Side::Credit, money(500)),
+                NewPosting::new(AccountId::new(99), money(500).into_debit()),
+                NewPosting::new(AccountId::new(1), money(500)),
             ])
             .build();
 
@@ -207,22 +176,18 @@ mod tests {
 
     #[test]
     fn created_value_is_reported_per_asset() {
-        let consumed = posting(0, 1, Side::Credit, 100);
+        let consumed = posting(0, 1, Direction::Credit, 100);
         let envelope = EnvelopeBuilder::new()
             .consumes(vec![consumed.id])
-            .creates(vec![NewPosting::new(
-                AccountId::new(2),
-                Side::Credit,
-                money(140),
-            )])
+            .creates(vec![NewPosting::new(AccountId::new(2), money(140))])
             .build();
 
         assert_eq!(
             check_conservation(&envelope, &[consumed]),
             vec![RecordFault::ConservationViolation {
                 asset: AssetId::new(1),
-                consumed: 100,
-                created: 140,
+                consumed: money(100),
+                created: money(140),
             }]
         );
     }
@@ -237,11 +202,7 @@ mod tests {
         };
         let envelope = EnvelopeBuilder::new()
             .consumes(vec![id])
-            .creates(vec![NewPosting::new(
-                AccountId::new(2),
-                Side::Credit,
-                money(100),
-            )])
+            .creates(vec![NewPosting::new(AccountId::new(2), money(100))])
             .build();
 
         assert_eq!(
@@ -253,11 +214,7 @@ mod tests {
     #[test]
     fn an_untouched_envelope_recomputes_to_its_id() {
         let envelope = EnvelopeBuilder::new()
-            .creates(vec![NewPosting::new(
-                AccountId::new(1),
-                Side::Credit,
-                money(100),
-            )])
+            .creates(vec![NewPosting::new(AccountId::new(1), money(100))])
             .build();
         let id = envelope_id(&envelope);
 
@@ -267,11 +224,7 @@ mod tests {
     #[test]
     fn an_edited_envelope_reports_a_mismatch() {
         let envelope = EnvelopeBuilder::new()
-            .creates(vec![NewPosting::new(
-                AccountId::new(1),
-                Side::Credit,
-                money(100),
-            )])
+            .creates(vec![NewPosting::new(AccountId::new(1), money(100))])
             .build();
         let stored = TransferId([0x00; 32]);
 
@@ -290,11 +243,7 @@ mod tests {
     #[test]
     fn a_row_with_no_version_is_unverifiable_and_not_tampered() {
         let envelope = EnvelopeBuilder::new()
-            .creates(vec![NewPosting::new(
-                AccountId::new(1),
-                Side::Credit,
-                money(100),
-            )])
+            .creates(vec![NewPosting::new(AccountId::new(1), money(100))])
             .build();
 
         assert_eq!(

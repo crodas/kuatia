@@ -16,6 +16,12 @@ pub type Metadata = BTreeMap<String, Vec<u8>>;
 /// from the business entries it sits between.
 pub const COMPACTION_KEY: &str = "compaction";
 
+/// The metadata key that marks an envelope as the reversal of another entry.
+/// Reserved, because a turnover reads it: a reversal re-creates a consumed leg
+/// with no payer, which is the shape of a minted leg, and the two record
+/// opposite things.
+pub const REVERSAL_KEY: &str = "reversal";
+
 /// The unit of atomicity: all of its consumptions and creations apply together
 /// or not at all. This is the resolved, internal form that `resolve` produces
 /// from a [`Transfer`](crate::Transfer) intent.

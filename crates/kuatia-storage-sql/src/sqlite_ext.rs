@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use libsqlite3_sys as ffi;
 
 use kuatia_storage::error::StoreError;
+use kuatia_types::Direction;
 use kuatia_types::internals::{decode_storage_i128, encode_storage_i128};
+
+use crate::dialect::Dialect;
 
 /// Width of a stored amount, in bytes.
 const WIDTH: usize = 16;
@@ -82,6 +85,40 @@ unsafe extern "C" fn entry_point(
     let rc = unsafe {
         ffi::sqlite3_create_function_v2(
             db,
+            c"kuatia_i128_directed_sum".as_ptr(),
+            2,
+            ffi::SQLITE_UTF8,
+            std::ptr::null_mut(),
+            None,
+            Some(directed_sum_step),
+            Some(sum_final),
+            None,
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
+
+    let rc = unsafe {
+        ffi::sqlite3_create_function_v2(
+            db,
+            c"kuatia_i128_abs".as_ptr(),
+            1,
+            deterministic,
+            std::ptr::null_mut(),
+            Some(abs_value),
+            None,
+            None,
+            None,
+        )
+    };
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
+
+    let rc = unsafe {
+        ffi::sqlite3_create_function_v2(
+            db,
             c"kuatia_i128_from_text".as_ptr(),
             1,
             deterministic,
@@ -111,7 +148,7 @@ unsafe extern "C" fn entry_point(
     }
 }
 
-/// The `kuatia_i128_sum` accumulator.
+/// The accumulator of both sum aggregates.
 ///
 /// The sum is held as raw bytes rather than an `i128` field on purpose.
 /// `sqlite3_aggregate_context` returns memory aligned for 8 bytes, and not the
@@ -215,6 +252,99 @@ unsafe extern "C" fn sum_step(
     unsafe { std::ptr::write_unaligned(raw, acc) };
 }
 
+/// Read a direction out of one argument. The codes are
+/// [`Dialect::direction_code`](crate::dialect::Dialect::direction_code), and
+/// anything else is a corrupt row and a failure, never a credit.
+///
+/// # Safety
+///
+/// `value` must be an argument SQLite passed to the callback around this call.
+unsafe fn direction_arg(value: *mut ffi::sqlite3_value) -> Option<Direction> {
+    if unsafe { ffi::sqlite3_value_type(value) } != ffi::SQLITE_INTEGER {
+        return None;
+    }
+    Dialect::direction_from_code(unsafe { ffi::sqlite3_value_int64(value) })
+}
+
+/// Fold one magnitude into the sum so far, the way its direction points.
+///
+/// A debit subtracts rather than negates, so no intermediate is ever
+/// `i128::MIN`. A negative magnitude fails the statement: the column holds a
+/// magnitude and the direction column beside it is what says the side, so a
+/// negative one disagrees with its own row.
+///
+/// # Safety
+///
+/// Called by SQLite with its own context and argument array.
+unsafe extern "C" fn directed_sum_step(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    let raw = unsafe {
+        ffi::sqlite3_aggregate_context(ctx, size_of::<Accumulator>() as c_int).cast::<Accumulator>()
+    };
+    if raw.is_null() {
+        unsafe { ffi::sqlite3_result_error_nomem(ctx) };
+        return;
+    }
+    let mut acc = unsafe { std::ptr::read_unaligned(raw) };
+    if acc.failed != 0 {
+        return;
+    }
+
+    let stepped = if argc != 2 {
+        None
+    } else {
+        let magnitude = unsafe { amount_arg(*argv) }.filter(|m| *m >= 0);
+        let direction = unsafe { direction_arg(*argv.add(1)) };
+        let so_far = i128::from_ne_bytes(acc.sum);
+        match (magnitude, direction) {
+            (Some(m), Some(Direction::Credit)) => so_far.checked_add(m),
+            (Some(m), Some(Direction::Debit)) => so_far.checked_sub(m),
+            _ => None,
+        }
+        .map(i128::to_ne_bytes)
+    };
+
+    match stepped {
+        Some(sum) => acc.sum = sum,
+        None => acc.failed = 1,
+    }
+    unsafe { std::ptr::write_unaligned(raw, acc) };
+}
+
+/// `kuatia_i128_abs(BLOB) -> BLOB`: the magnitude of a stored amount.
+///
+/// Used by the migration that splits the one signed amount column into a
+/// magnitude and a direction, the way `kuatia_i128_from_text` served the
+/// migration that converted the text columns. `i128::MIN` has no magnitude in
+/// range, so it fails the statement rather than wrapping back to itself.
+///
+/// # Safety
+///
+/// Called by SQLite with its own context and argument array.
+unsafe extern "C" fn abs_value(
+    ctx: *mut ffi::sqlite3_context,
+    argc: c_int,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    let amount = if argc == 1 {
+        unsafe { amount_arg(*argv) }
+    } else {
+        None
+    };
+    match amount.and_then(i128::checked_abs) {
+        Some(value) => unsafe { result_amount(ctx, value) },
+        None => unsafe {
+            fail(
+                ctx,
+                c"kuatia_i128_abs: argument is not a 16-byte amount, or its magnitude left the i128 range",
+            )
+        },
+    }
+}
+
 /// Produce the result of the aggregate, which is the summed amount. It is an
 /// error instead if any row was not a 16-byte amount, or if the total so far
 /// left the `i128` range. An empty group sums to zero rather than to SQL
@@ -234,7 +364,7 @@ unsafe extern "C" fn sum_final(ctx: *mut ffi::sqlite3_context) {
         unsafe {
             fail(
                 ctx,
-                c"kuatia_i128_sum: argument is not a 16-byte amount, or the sum left the i128 range",
+                c"kuatia i128 sum: an argument is not a 16-byte amount or a direction, a magnitude was negative, or the sum left the i128 range",
             )
         };
         return;

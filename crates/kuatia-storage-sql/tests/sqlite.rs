@@ -6,11 +6,13 @@ use std::sync::Arc;
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{
     AccountStore, AssetStore, BalanceCachePoint, BalanceProjectionStore, CommitOutcome,
-    CommitRequest, CommitStore, PostingStore, TransferQuery, TransferRecord, TransferStore,
+    CommitRequest, CommitStore, PostingScope, PostingStore, TransferQuery, TransferRecord,
+    TransferStore,
 };
 use kuatia_storage::store_tests::{seed_live, spend_live};
 use kuatia_storage_sql::SqlStore;
-use kuatia_types::internals::{decode_storage_i128, encode_storage_i128};
+use kuatia_types::internals;
+use kuatia_types::internals::{Cent, decode_storage_i128, encode_storage_i128};
 use kuatia_types::*;
 use sqlx::{Any, Pool, Row};
 
@@ -18,12 +20,14 @@ use sqlx::{Any, Pool, Row};
 /// and an amount compares by asset id, so the metadata here is filler.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, std::sync::Arc<Asset>)>,
+    Amount: TryFrom<(V, std::sync::Arc<Asset>)>,
+    <Amount as TryFrom<(V, std::sync::Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((
+    Amount::try_from((
         value,
         std::sync::Arc::new(Asset::new(asset, "TEST", "$", 2)),
     ))
+    .expect("a non-negative test amount")
 }
 
 async fn new_pool() -> Pool<Any> {
@@ -43,21 +47,55 @@ async fn new_store() -> SqlStore {
 
 /// A database written before the side tag upgrades and reads back correctly.
 ///
-/// This is the claim the migration rests on: an amount column always held the
-/// signed value, so no row needs converting. A posting stored as -250 comes
-/// back as a debit leg of 250, and one stored as 400 as a credit leg of 400.
-/// The balance over them is unchanged.
+/// Migration 020 splits one signed amount column into a magnitude and a
+/// direction, and converts every row it finds.
+///
+/// A ledger written before it stored a leg as one signed value, so -250 was a
+/// debit of 250. The split has to keep that reading, and it has to keep the
+/// balance over the rows. On SQLite the column is the order-preserving BLOB, so
+/// the negative row is found by a byte comparison against the encoding of zero,
+/// and nothing decodes a value to classify it.
 #[tokio::test]
-async fn a_pre_tag_database_reads_its_negative_rows_as_debit_legs() {
+async fn migration_020_splits_the_signed_value() {
     let pool = new_pool().await;
-    let store = SqlStore::new(pool.clone());
-    store.migrate().await.unwrap();
-    store
-        .create_asset(Asset::new(AssetId::new(1), "USD", "$", 2))
-        .await
-        .unwrap();
 
-    // Rows exactly as a pre-tag ledger wrote them: a signed value, no side.
+    // The schema as it stood at 019, with the one signed amount column.
+    for sql in [
+        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE balance_projection (id BIGINT NOT NULL, account BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, balance BLOB NOT NULL, debit_total BLOB NOT NULL, credit_total BLOB NOT NULL, watermark BIGINT NOT NULL, PRIMARY KEY (id))",
+        "CREATE TABLE assets (id INTEGER PRIMARY KEY, code TEXT NOT NULL, data TEXT NOT NULL)",
+        "CREATE TABLE _migrations (name TEXT PRIMARY KEY)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    for m in [
+        "001_init",
+        "002_subaccounts",
+        "003_drop_user_data",
+        "004_index_tables",
+        "005_account_head",
+        "006_drop_policy",
+        "007_balance_projection",
+        "008_live_postings",
+        "009_saga_kind",
+        "010_drop_sagas",
+        "011_native_amounts",
+        "012_drop_reservation",
+        "013_value_date",
+        "014_assets",
+        "015_asset_code_unique",
+        "016_transfer_accounts_time",
+        "017_turnover",
+        "018_canonical_version",
+        "019_live_cover_index",
+    ] {
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
+            .bind(m)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     for (idx, value) in [(0i16, 400i128), (1, -250)] {
         for table in ["postings", "live_postings"] {
             sqlx::query(&format!(
@@ -72,29 +110,83 @@ async fn a_pre_tag_database_reads_its_negative_rows_as_debit_legs() {
             .unwrap();
         }
     }
+    sqlx::query(
+        "INSERT INTO balance_projection (id, account, subaccount, asset, balance, debit_total, credit_total, watermark) \
+         VALUES (1, 7, 0, 1, ?, ?, ?, 500)",
+    )
+    .bind(encode_storage_i128(-150).to_vec())
+    .bind(encode_storage_i128(900).to_vec())
+    .bind(encode_storage_i128(650).to_vec())
+    .execute(&pool)
+    .await
+    .unwrap();
 
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    store
+        .create_asset(Asset::new(AssetId::new(1), "USD", "$", 2))
+        .await
+        .unwrap();
+
+    // The columns themselves: the magnitude is the figure with no sign, and the
+    // direction column is what carries the side.
+    let rows = sqlx::query(
+        "SELECT idx, kuatia_i128_to_text(magnitude) AS m, direction FROM postings ORDER BY idx",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows[0].get::<String, _>("m"), "400");
+    assert_eq!(rows[0].get::<i16, _>("direction"), 1);
+    assert_eq!(rows[1].get::<String, _>("m"), "250");
+    assert_eq!(rows[1].get::<i16, _>("direction"), 0);
+
+    let point = sqlx::query(
+        "SELECT kuatia_i128_to_text(balance_magnitude) AS m, balance_direction FROM balance_projection",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(point.get::<String, _>("m"), "150");
+    assert_eq!(point.get::<i16, _>("balance_direction"), 0);
+
+    // And the reading of those rows did not move.
     let mut live = store
-        .get_postings_by_account(7, Some(0), Some(&AssetId::new(1)), PostingFilter::Live)
+        .get_postings_by_account(
+            7,
+            Some(0),
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::Live,
+        )
         .await
         .unwrap();
     live.sort_by_key(|p| p.id.index);
-
-    assert_eq!(live[0].side, Side::Credit);
+    assert_eq!(live[0].direction(), Direction::Credit);
     assert_eq!(live[0].amount.minor_units(), 400);
-    assert_eq!(live[1].side, Side::Debit);
+    assert_eq!(live[1].direction(), Direction::Debit);
     assert_eq!(live[1].amount.minor_units(), 250);
-    // The side is applied again on the way out, so the stored value is intact.
-    assert_eq!(live[1].signed().minor_units(), -250);
 
-    // And the balance over them did not move.
     assert_eq!(
         store
-            .live_balance(&AccountId::new(7), &AssetId::new(1))
+            .live_balances(&[(AccountId::new(7), AssetId::new(1))])
             .await
-            .unwrap()
+            .unwrap()[0]
             .minor_units(),
-        150
+        150,
+        "the grouped sum still nets the two sides"
     );
+}
+
+/// The hex literal the migration compares against is the encoding of zero. A
+/// wrong digit would be wrong in the same way in the `CASE` and in the `CHECK`,
+/// so the constraint proves nothing about it.
+#[test]
+fn the_zero_blob_literal_matches_the_codec() {
+    let hex: String = encode_storage_i128(0)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hex, "80000000000000000000000000000000");
 }
 
 /// Migration 017 adds the turnover pair and empties the cache points.
@@ -115,6 +207,10 @@ async fn migration_017_adds_the_turnover_and_drops_the_cache_points() {
          subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, balance BLOB NOT NULL, \
          watermark BIGINT NOT NULL, PRIMARY KEY (id))",
         "CREATE TABLE transfers (id TEXT PRIMARY KEY, transfer TEXT NOT NULL, receipt TEXT NOT NULL, created_at BIGINT NOT NULL DEFAULT 0, book BIGINT NOT NULL DEFAULT 0)",
+        // Empty, and only so migration 020 has the tables it splits. This test
+        // appends a cache point through the store afterwards, so 020 has to run.
+        "CREATE TABLE postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
+        "CREATE TABLE live_postings (transfer_id TEXT NOT NULL, idx SMALLINT NOT NULL, owner BIGINT NOT NULL, subaccount BIGINT NOT NULL DEFAULT 0, asset INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (transfer_id, idx))",
         "CREATE TABLE _migrations (name TEXT PRIMARY KEY)",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
@@ -134,6 +230,7 @@ async fn migration_017_adds_the_turnover_and_drops_the_cache_points() {
         "012_drop_reservation",
         "013_value_date",
         "016_transfer_accounts_time",
+        "019_live_cover_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -171,21 +268,40 @@ async fn migration_017_adds_the_turnover_and_drops_the_cache_points() {
         .append_balance_projection(
             &AccountId::new(7),
             BalanceCachePoint {
-                balance: Amount::from((-250, Arc::clone(&usd))),
-                debit_total: Amount::from((900, Arc::clone(&usd))),
-                credit_total: Amount::from((650, Arc::clone(&usd))),
+                balance: internals::from_signed(Arc::clone(&usd), Cent::from(-250)),
+                debit_total: money(AssetId::new(1), 900).into_debit(),
+                credit_total: money(AssetId::new(1), 650).into_credit(),
                 watermark: 700,
             },
         )
         .await
         .unwrap();
     let got = store
-        .get_closest_balance_projection(&AccountId::new(7), &AssetId::new(1), i64::MAX)
+        .get_closest_balance_projections(&[(AccountId::new(7), AssetId::new(1))], i64::MAX)
         .await
         .unwrap()
+        .remove(0)
         .unwrap();
-    assert_eq!(got.point.balance.minor_units(), -250);
+    // All three columns hold a magnitude. The balance has a direction column
+    // beside it, so -250 goes in as a debit of 250 and reads back as one. The
+    // two turnover columns take their direction from their own name. A turnover
+    // that came back negative would mean the write put a directed value in a
+    // magnitude column, and nothing else would catch that.
+    assert_eq!(got.point.balance.direction(), Direction::Debit);
+    assert_eq!(got.point.balance.minor_units(), 250);
+    assert_eq!(
+        kuatia_types::internals::signed(&got.point.balance).minor_units(),
+        -250,
+        "a debit balance still folds as a negative value"
+    );
+    assert_eq!(got.point.debit_total.direction(), Direction::Debit);
     assert_eq!(got.point.debit_total.minor_units(), 900);
+    assert_eq!(
+        kuatia_types::internals::signed(&got.point.debit_total).minor_units(),
+        -900,
+        "a debit turnover points the way its column names"
+    );
+    assert_eq!(got.point.credit_total.direction(), Direction::Credit);
     assert_eq!(got.point.credit_total.minor_units(), 650);
 }
 
@@ -265,7 +381,11 @@ async fn migration_upgrades_existing_rows_to_main_account() {
     store.migrate().await.unwrap();
 
     // The pre-existing account is now the main account (subaccount 0).
-    let got = store.get_account(&AccountId::new(5)).await.unwrap();
+    let got = store
+        .get_accounts(&[AccountId::new(5)])
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(got.id, AccountId::new(5));
     assert!(got.id.is_main());
 }
@@ -331,6 +451,9 @@ async fn migration_004_backfills_index_tables() {
         "013_value_date",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -432,6 +555,9 @@ async fn migration_005_backfills_account_head() {
         "013_value_date",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -455,7 +581,11 @@ async fn migration_005_backfills_account_head() {
     assert_eq!(heads, vec![(1, 3), (2, 1)]);
 
     // The store reads the current version through the head.
-    let acct = store.get_account(&AccountId::new(1)).await.unwrap();
+    let acct = store
+        .get_accounts(&[AccountId::new(1)])
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(acct.version, 3);
 }
 
@@ -513,6 +643,9 @@ async fn migration_008_merges_live_postings() {
         "013_value_date",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -595,6 +728,9 @@ async fn migration_013_adds_value_date_as_null_for_existing_rows() {
         "012_drop_reservation",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -670,6 +806,9 @@ async fn migration_016_backfills_the_participation_time() {
         "014_assets",
         "015_asset_code_unique",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -740,6 +879,9 @@ async fn migration_012_drops_reservation_and_keeps_rows_live() {
         "013_value_date",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -812,6 +954,9 @@ async fn migration_011_converts_text_amounts() {
         "013_value_date",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -872,7 +1017,7 @@ kuatia_storage::store_tests!(new_store);
 /// plain SQL client.
 ///
 /// Amounts are the one exception. They are stored natively, so the database can
-/// sum and order them (ADR-0016). `kuatia_i128_to_text` is how a client that
+/// sum and order them (ADR-0013). `kuatia_i128_to_text` is how a client that
 /// registered the money functions reads one back.
 #[tokio::test]
 async fn columns_store_hex_ids_and_json_text() {
@@ -890,15 +1035,14 @@ async fn columns_store_hex_ids_and_json_text() {
     store.create_account(account).await.unwrap();
 
     let tid = TransferId([0xab; 32]);
-    let posting = Posting::from_signed(
+    let posting = Posting::new(
         PostingId {
             transfer: tid,
             index: 0,
         },
         AccountId::new(1),
-        &money(AssetId::new(1), 100),
-    )
-    .expect("a test value fits the backing");
+        money(AssetId::new(1), 100),
+    );
     seed_live(&store, 0xab, &[posting]).await;
 
     // The 32-byte transfer id is stored as its 64-char lower-case hex form.
@@ -920,14 +1064,171 @@ async fn columns_store_hex_ids_and_json_text() {
         "metadata should be JSON text, got: {metadata}"
     );
 
-    // The amount is a 16-byte blob, and still legible through the helper.
-    let row =
-        sqlx::query("SELECT typeof(value) AS t, kuatia_i128_to_text(value) AS v FROM postings")
+    // The magnitude is a 16-byte blob, still legible through the helper, and
+    // the direction beside it is a plain integer.
+    let row = sqlx::query(
+        "SELECT typeof(magnitude) AS t, kuatia_i128_to_text(magnitude) AS v, direction AS d \
+         FROM postings",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<String, _>("t").unwrap(), "blob");
+    assert_eq!(row.try_get::<String, _>("v").unwrap(), "100");
+    assert_eq!(row.try_get::<i16, _>("d").unwrap(), 1);
+}
+
+/// The directed aggregate nets a debit against a credit, which is what makes
+/// one grouped read the balance of an account.
+#[tokio::test]
+async fn directed_sum_folds_a_magnitude_and_a_direction() {
+    let pool = new_pool().await;
+    sqlx::query("CREATE TABLE amounts (m BLOB NOT NULL, d SMALLINT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (magnitude, direction) in [(500i128, 1i16), (300, 0), (0, 1), (7, 0)] {
+        sqlx::query("INSERT INTO amounts (m, d) VALUES ($1, $2)")
+            .bind(encoded(magnitude))
+            .bind(direction)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let row = sqlx::query("SELECT kuatia_i128_directed_sum(m, d) AS s FROM amounts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()), 193);
+
+    let row = sqlx::query("SELECT kuatia_i128_directed_sum(m, d) AS s FROM amounts WHERE 1 = 0")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        decoded(&row.try_get::<Vec<u8>, _>("s").unwrap()),
+        0,
+        "an empty group is a real row and not NULL"
+    );
+}
+
+/// A debit subtracts rather than negates, so the fold reaches the end of the
+/// range on either side and raises there rather than wrapping.
+#[tokio::test]
+async fn directed_sum_overflows_loudly() {
+    let pool = new_pool().await;
+    sqlx::query("CREATE TABLE amounts (m BLOB NOT NULL, d SMALLINT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO amounts (m, d) VALUES ($1, 0)")
+            .bind(encoded(i128::MAX))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let err = match sqlx::query("SELECT kuatia_i128_directed_sum(m, d) AS s FROM amounts")
+        .fetch_one(&pool)
+        .await
+    {
+        Ok(_) => panic!("two debits of i128::MAX must not fold"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("i128"), "{err}");
+}
+
+/// A code the schema does not define is a corrupt row, and a negative
+/// magnitude disagrees with the direction column beside it. Either one fails
+/// the statement, because either one would otherwise count as a credit.
+#[tokio::test]
+async fn directed_sum_rejects_a_bad_row() {
+    let pool = new_pool().await;
+    sqlx::query("CREATE TABLE amounts (m BLOB NOT NULL, d)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (magnitude, direction) in [(encoded(1), "2"), (encoded(1), "'Cr'"), (encoded(-1), "1")] {
+        sqlx::query("DELETE FROM amounts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO amounts (m, d) VALUES ($1, {direction})"
+        ))
+        .bind(magnitude)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = match sqlx::query("SELECT kuatia_i128_directed_sum(m, d) AS s FROM amounts")
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(_) => panic!("a direction of {direction} must not fold"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("direction") || err.contains("negative"),
+            "{err}"
+        );
+    }
+}
+
+/// `kuatia_i128_abs` is what migration 020 splits a stored signed value with.
+/// `i128::MIN` has no magnitude in range, so it fails rather than wrapping back
+/// to itself.
+#[tokio::test]
+async fn abs_takes_a_magnitude_and_refuses_the_floor() {
+    let pool = new_pool().await;
+    for (value, expected) in [(-250i128, "250"), (400, "400"), (0, "0")] {
+        let row = sqlx::query("SELECT kuatia_i128_to_text(kuatia_i128_abs($1)) AS v")
+            .bind(encoded(value))
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(row.try_get::<String, _>("t").unwrap(), "blob");
-    assert_eq!(row.try_get::<String, _>("v").unwrap(), "100");
+        assert_eq!(row.try_get::<String, _>("v").unwrap(), expected);
+    }
+    let err = match sqlx::query("SELECT kuatia_i128_abs($1) AS v")
+        .bind(encoded(i128::MIN))
+        .fetch_one(&pool)
+        .await
+    {
+        Ok(_) => panic!("the floor of the range has no magnitude in it"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("kuatia_i128_abs"), "{err}");
+}
+
+/// The selection read must seek the index rather than scan the bucket.
+///
+/// A record pins a query plan in prose, and nothing in the suite checked it, so
+/// the index shape could drift without a failure. The whole predicate is an
+/// equality prefix now, so the magnitude order comes out of the index and only
+/// the two tie-break terms need a temporary B-tree.
+#[tokio::test]
+async fn the_cover_read_seeks_the_live_index() {
+    let pool = new_pool().await;
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let row = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT transfer_id FROM live_postings \
+         WHERE owner = 1 AND subaccount = 0 AND asset = 1 AND direction = 1 \
+         ORDER BY magnitude DESC, transfer_id, idx LIMIT 64",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let detail: String = row.get("detail");
+    assert!(
+        detail.contains("idx_live_cover"),
+        "the selection read must seek idx_live_cover: {detail}"
+    );
+    assert!(
+        !detail.contains("SCAN live_postings"),
+        "the selection read must not scan the table: {detail}"
+    );
 }
 
 /// The 002 migration adds the subaccount column. A subaccount account and
@@ -948,29 +1249,32 @@ async fn subaccount_columns_round_trip() {
         .await
         .unwrap();
 
-    let got = store.get_account(&sub).await.unwrap();
+    let got = store
+        .get_accounts(std::slice::from_ref(&sub))
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(got.id, sub);
 
-    let posting = Posting::from_signed(
+    let posting = Posting::new(
         PostingId {
             transfer: TransferId([0xcd; 32]),
             index: 0,
         },
         sub,
-        &money(AssetId::new(1), 500),
-    )
-    .expect("a test value fits the backing");
+        money(AssetId::new(1), 500),
+    );
     seed_live(&store, 0xcd, &[posting]).await;
 
     // Filtering by the subaccount returns it; the main account holds nothing.
     let by_sub = store
-        .get_postings_by_account(1, Some(7), None, PostingFilter::All)
+        .get_postings_by_account(1, Some(7), PostingScope::All, PostingFilter::All)
         .await
         .unwrap();
     assert_eq!(by_sub.len(), 1);
     assert_eq!(by_sub[0].owner, sub);
     let by_main = store
-        .get_postings_by_account(1, Some(0), None, PostingFilter::All)
+        .get_postings_by_account(1, Some(0), PostingScope::All, PostingFilter::All)
         .await
         .unwrap();
     assert!(by_main.is_empty());
@@ -1004,15 +1308,14 @@ async fn id_batches_chunk_across_reads_and_commit() {
     let tid = TransferId([0xcd; 32]);
     let postings: Vec<Posting> = (0..N)
         .map(|i| {
-            Posting::from_signed(
+            Posting::new(
                 PostingId {
                     transfer: tid,
                     index: i,
                 },
                 AccountId::new(1),
-                &money(AssetId::new(1), 1),
+                money(AssetId::new(1), 1),
             )
-            .expect("a test value fits the backing")
         })
         .collect();
     let ids: Vec<PostingId> = postings.iter().map(|p| p.id).collect();
@@ -1177,24 +1480,24 @@ async fn value_beyond_i64_round_trips() {
 
     let store = new_store().await;
     let value = Cent::from_str("170141183460469231731687303715884105727").unwrap();
-    let posting = Posting::from_signed(
+    let posting = Posting::new(
         PostingId {
             transfer: TransferId([0x5c; 32]),
             index: 0,
         },
         AccountId::new(1),
-        &money(AssetId::new(1), value),
-    )
-    .expect("a test value fits the backing");
+        money(AssetId::new(1), value),
+    );
     seed_live(&store, 0x5c, std::slice::from_ref(&posting)).await;
 
     let got = store.get_postings(&[posting.id]).await.unwrap();
     assert_eq!(got[0].amount.minor_units(), value.minor_units());
     assert_eq!(
         store
-            .live_balance(&AccountId::new(1), &AssetId::new(1))
+            .live_balances(&[(AccountId::new(1), AssetId::new(1))])
             .await
             .unwrap()
+            .remove(0)
             .minor_units(),
         value.minor_units()
     );
@@ -1245,7 +1548,6 @@ async fn value_date_window_filters_in_sql() {
         let value_date = day.map(|d| ValueDate::new(2026, 11, d).unwrap());
         let mut builder = EnvelopeBuilder::new().creates(vec![NewPosting {
             owner: AccountId::new(1),
-            side: Side::Credit,
             amount: money(AssetId::new(1), 10),
             payer: None,
         }]);
@@ -1253,17 +1555,14 @@ async fn value_date_window_filters_in_sql() {
             builder = builder.value_date(date);
         }
         let envelope = builder.build();
-        let create = vec![
-            Posting::from_signed(
-                PostingId {
-                    transfer: tid,
-                    index: 0,
-                },
-                AccountId::new(1),
-                &money(AssetId::new(1), 10),
-            )
-            .expect("a test value fits the backing"),
-        ];
+        let create = vec![Posting::new(
+            PostingId {
+                transfer: tid,
+                index: 0,
+            },
+            AccountId::new(1),
+            money(AssetId::new(1), 10),
+        )];
         let involved = [AccountId::new(1)];
         let outcome = store
             .commit_envelope(CommitRequest {
@@ -1319,7 +1618,7 @@ async fn value_date_window_filters_in_sql() {
 /// meaningful against the version that wrote the row. A row written before this
 /// column cannot say which version it used, and a default of the current one
 /// would assert something false about it. The audit walk reads NULL as
-/// unverifiable rather than tampered (ADR-0038).
+/// unverifiable rather than tampered (ADR-0031).
 #[tokio::test]
 async fn migration_018_adds_the_canonical_version_as_null_for_existing_rows() {
     let pool = new_pool().await;
@@ -1353,6 +1652,9 @@ async fn migration_018_adds_the_canonical_version_as_null_for_existing_rows() {
         "013_value_date",
         "016_transfer_accounts_time",
         "017_turnover",
+        "019_live_cover_index",
+        "020_magnitude_and_direction",
+        "021_live_cover_direction_index",
     ] {
         sqlx::query("INSERT INTO _migrations (name) VALUES ($1)")
             .bind(m)
@@ -1387,4 +1689,40 @@ async fn migration_018_adds_the_canonical_version_as_null_for_existing_rows() {
         row.try_get::<Option<i16>, _>("canonical_version").unwrap(),
         Some(6)
     );
+}
+
+/// Migration 021 indexes the live set for a selection read.
+///
+/// The read is an equality on the side, an order on the magnitude and a limit
+/// (ADR-0037), and `idx_live_owner` answers none of the three, so without this
+/// index the engine sorts the whole account bucket and the limit stops nothing.
+/// The schema is the only place that can guard the index, so this asserts its
+/// columns and their order, and that a second run changes nothing.
+#[tokio::test]
+async fn migration_021_indexes_the_live_set_for_cover() {
+    let pool = new_pool().await;
+    let store = SqlStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+
+    let row = sqlx::query(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_live_cover'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("idx_live_cover exists after migrate");
+    let sql: String = row.get::<String, _>("sql");
+    assert!(
+        sql.contains("live_postings(owner, subaccount, asset, direction, magnitude DESC)"),
+        "unexpected index definition: {sql}"
+    );
+
+    let applied: i64 = sqlx::query(
+        "SELECT COUNT(*) AS n FROM _migrations WHERE name = '021_live_cover_direction_index'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .get("n");
+    assert_eq!(applied, 1, "a second migrate() must record nothing new");
 }

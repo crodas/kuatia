@@ -12,7 +12,7 @@ use kuatia_storage::events::LedgerEvent;
 
 use super::Ledger;
 use crate::error::LedgerError;
-use crate::store::{Page, PostingQuery, TransferQuery, TransferRecord};
+use crate::store::{Page, PostingQuery, PostingScope, TransferQuery, TransferRecord};
 
 impl Ledger {
     /// List all accounts (latest version of each).
@@ -21,14 +21,20 @@ impl Ledger {
     }
 
     /// Fetch a single account by id.
+    ///
+    /// The store answers a set and never one key, so the singular lives here
+    /// and not on the trait. A caller that wants one account should not have to
+    /// build a set to ask for it, and a caller that wants several must not be
+    /// able to reach for this in a loop by mistake.
     pub async fn get_account(
         &self,
         id: impl TryInto<AccountId, Error: Into<LedgerError>>,
     ) -> Result<Account, LedgerError> {
         let id = id.try_into().map_err(Into::into)?;
         self.store
-            .get_account(&id)
+            .get_accounts(std::slice::from_ref(&id))
             .await
+            .map(|mut found| found.remove(0))
             .map_err(|_| LedgerError::AccountNotFound(id))
     }
 
@@ -61,7 +67,12 @@ impl Ledger {
         let account = account.try_into().map_err(Into::into)?;
         Ok(self
             .store
-            .get_postings_by_account(account.id, Some(account.sub), None, PostingFilter::All)
+            .get_postings_by_account(
+                account.id,
+                Some(account.sub),
+                PostingScope::All,
+                PostingFilter::All,
+            )
             .await?)
     }
 

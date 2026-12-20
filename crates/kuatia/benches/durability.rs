@@ -1,14 +1,22 @@
 //! What durability costs. The same commits as `commit.rs`, against a SQLite
 //! file instead of memory.
 //!
-//! One commit is one store transaction (ADR-0015), so a file-backed store pays
+//! One commit is one store transaction (ADR-0012), so a file-backed store pays
 //! one `fsync` per commit. `commit_all` pays one for the whole batch. That
 //! difference is the reason the atomic batch verb exists, and nothing measured
 //! it.
 //!
-//! Neither account here carries a balance bound, so no commit loads a balance
-//! or reads a posting. What is left is the write path and the `fsync`, which is
-//! the one cost memory cannot show.
+//! Neither account here carries a balance bound, and no commit loads a balance,
+//! because ADR-0034 leaves none to load. Each one does read the live set of the
+//! payer, which holds no credit leg to spend and grows by one debit leg per
+//! commit. Compaction is off here, so that set is unbounded and the scan over
+//! it is part of every figure below. See doc/performance.md.
+//!
+//! `commit_in_a_loop/32` opens a fresh ledger per iteration for that reason. It
+//! commits 32 times an iteration, so a ledger held across the run reaches
+//! thousands of legs and the benchmark measures no fixed quantity. The other
+//! two grow one leg an iteration and measure stably, so they keep one ledger
+//! and the growth is inside the figure.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -17,12 +25,11 @@ use criterion::{BatchSize, Criterion, Throughput};
 use kuatia::ledger::ProjectionConfig;
 use kuatia::prelude::*;
 
-/// The payer, which permits overdraft so it mints what it owes and reads no
-/// postings (ADR-0026).
+/// The payer, which permits overdraft so it mints what it owes. It holds no
+/// credit leg, so its selection pass finds nothing and the scan is pure cost.
 const EXTERNAL: i64 = 99;
-/// The destination. It carries no balance bound, so no commit here loads a
-/// balance or reads a posting. The figure is then the write path alone, which
-/// is what this file exists to measure.
+/// The destination. It carries no balance bound, so it takes its credit leg and
+/// reads nothing.
 const SINK: i64 = 2;
 
 /// A projection that never fires on its own, so a read measures the fold and
@@ -103,24 +110,29 @@ fn sqlite_commit(c: &mut Criterion) {
 
     group.throughput(Throughput::Elements(32));
 
-    let (ledger, usd) = rt.block_on(open("loop"));
-    let mut n = 0u64;
+    // A fresh ledger per iteration, and one iteration at a time. The payer
+    // mints a debit leg per commit, so a ledger held across a run of this one
+    // reaches thousands of legs: a late sample then does far more work than an
+    // early one, and the estimate spans five times its own lower bound. The
+    // setup is not timed, so the cost of opening the file and applying the
+    // migrations stays out of the figure.
     group.bench_function("commit_in_a_loop/32", |b| {
         b.iter_batched(
             || {
-                n += 1;
-                (0..32)
-                    .map(|i| fund(&usd, &format!("sqlite-loop-{n}-{i}")))
-                    .collect::<Vec<_>>()
+                let (ledger, usd) = rt.block_on(open("loop"));
+                let transfers = (0..32)
+                    .map(|i| fund(&usd, &format!("sqlite-loop-{i}")))
+                    .collect::<Vec<_>>();
+                (ledger, transfers)
             },
-            |transfers| {
+            |(ledger, transfers)| {
                 rt.block_on(async {
                     for t in transfers {
                         black_box(ledger.commit(t).await.unwrap());
                     }
                 })
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
 

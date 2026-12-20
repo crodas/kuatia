@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use kuatia_types::{
-    Amount, BookId, COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata, NewPosting, Posting,
-    PostingError, PostingId, Side,
+    Amount, AmountError, BookId, COMPACTION_KEY, Envelope, EnvelopeBuilder, Metadata, NewPosting,
+    Posting, PostingId,
 };
 
 /// Fold `live` into one envelope that consumes those postings and creates their
@@ -34,7 +34,7 @@ pub fn plan_compaction(
     live: &[Posting],
     book: BookId,
     limit: usize,
-) -> Result<Option<Envelope>, PostingError> {
+) -> Result<Option<Envelope>, AmountError> {
     let mut ordered: Vec<&Posting> = live.iter().collect();
     ordered.sort_by_key(|p| p.id);
     let fold = &ordered[..ordered.len().min(limit)];
@@ -44,15 +44,13 @@ pub fn plan_compaction(
 
     let owner = fold[0].owner;
     let asset = fold[0].amount.asset();
-    let net = Amount::checked_sum(Arc::clone(asset), fold.iter().map(|p| p.signed()))
-        .map_err(PostingError::Amount)?;
+    let net = Amount::checked_net_sum(Arc::clone(asset), fold.iter().map(|p| p.amount.clone()))?;
 
     let consumes: Vec<PostingId> = fold.iter().map(|p| p.id).collect();
     let creates = if net.is_zero() {
         Vec::new()
     } else {
-        let (side, magnitude) = Side::split(&net)?;
-        vec![NewPosting::new(owner, side, magnitude)]
+        vec![NewPosting::new(owner, net)]
     };
 
     Ok(Some(
@@ -81,36 +79,49 @@ fn marker() -> Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kuatia_types::{AccountId, Asset, AssetId, TransferId};
+    use kuatia_types::internals;
+    use kuatia_types::{AccountId, Asset, AssetId, Direction, TransferId};
 
     const LIMIT: usize = 512;
 
     fn money<V>(asset: u32, value: V) -> Amount
     where
-        Amount: From<(V, Arc<Asset>)>,
+        Amount: TryFrom<(V, Arc<Asset>)>,
+        <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
     {
-        Amount::from((
+        Amount::try_from((
             value,
             Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
         ))
+        .expect("a non-negative test amount")
+    }
+
+    /// A leg stated the way a fold reads it, with the sign as the direction.
+    /// Several fixtures below are about a debit leg, and `-100` reads better
+    /// than a magnitude beside a direction. It goes through the integer seam,
+    /// because a public conversion refuses a negative.
+    fn signed_money(asset: u32, value: i64) -> Amount {
+        internals::from_signed(
+            Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
+            internals::Cent::from(value),
+        )
     }
 
     fn posting(index: u16, value: i64) -> Posting {
-        Posting::from_signed(
+        Posting::new(
             PostingId {
                 transfer: TransferId([index as u8; 32]),
                 index,
             },
             AccountId::new(7),
-            &money(1, value),
+            signed_money(1, value),
         )
-        .expect("a test value fits the backing")
     }
 
     /// The signed net of the one created posting, so the expectations below
     /// stay stated as one number.
     fn net(envelope: &Envelope) -> i128 {
-        envelope.creates()[0].signed().minor_units()
+        internals::signed(&envelope.creates()[0].amount).minor_units()
     }
 
     #[test]
@@ -157,7 +168,7 @@ mod tests {
         let env = plan_compaction(&live, BookId::default(), LIMIT)
             .unwrap()
             .unwrap();
-        assert_eq!(env.creates()[0].side, Side::Debit);
+        assert_eq!(env.creates()[0].direction(), Direction::Debit);
         assert_eq!(env.creates()[0].amount.minor_units(), 390);
         assert_eq!(net(&env), -390);
     }

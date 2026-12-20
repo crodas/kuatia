@@ -1,7 +1,7 @@
 //! Property tests over the money encodings and the checked arithmetic.
 //!
-//! The storage codec is the one piece in the tree whose failure is silent
-//! (ADR-0042). ADR-0016 lets the database compare and order an amount column
+//! The storage codec is the one piece in the tree whose failure is silent.
+//! ADR-0013 lets the database compare and order an amount column
 //! directly, and that rests on one claim: the byte order of the encoding equals
 //! the numeric order of the value. A single inversion would corrupt `MIN`,
 //! `MAX`, `ORDER BY` and every range predicate, and nothing would report an
@@ -13,7 +13,7 @@ use kuatia_money::{Cent, Scale, decode_storage_i128, encode_storage_i128};
 use proptest::prelude::*;
 
 proptest! {
-    /// The claim ADR-0016 rests on. A byte-wise comparison of two encodings
+    /// The claim ADR-0013 rests on. A byte-wise comparison of two encodings
     /// must agree with the numeric comparison of the two values, for every
     /// pair.
     #[test]

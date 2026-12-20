@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use kuatia_core::internals;
 use kuatia_core::internals::Cent;
-use kuatia_core::{AccountId, Amount, AmountError, Asset, AssetId, Metadata, TransferId};
+use kuatia_core::{
+    AccountId, Amount, AmountError, Asset, AssetId, Direction, Metadata, TransferId,
+};
 use kuatia_storage::error::StoreError;
 use kuatia_storage::store::TransferRecord;
 use serde::{Deserialize, Serialize};
@@ -193,7 +195,7 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
         let e = authorized
             .entry((l.hold, l.amount.asset_id()))
             .or_insert(Cent::ZERO);
-        *e = e.checked_add(internals::cent(&l.amount))?;
+        *e = e.checked_add(internals::magnitude(&l.amount))?;
     }
 
     // Index history by hold so attribution keys on the fetched-for hold, never
@@ -221,7 +223,7 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
                 let e = bucket
                     .entry((group.hold, np.amount.asset_id()))
                     .or_insert(Cent::ZERO);
-                *e = e.checked_add(internals::cent(&np.amount))?;
+                *e = e.checked_add(internals::magnitude(&np.amount))?;
             }
         }
     }
@@ -234,7 +236,8 @@ pub(super) fn derive_status(input: StatusInput<'_>) -> Result<InflightStatus, Le
             // carries the same one.
             let row = leg_asset(legs, group.hold, *asset).ok_or_else(|| malformed(inflight))?;
             let key = (group.hold, *asset);
-            let at = |value: Cent| internals::amount(Arc::clone(row), value);
+            // Every figure on a status line is a quantity, so it reads as a credit.
+            let at = |value: Cent| internals::directed(Arc::clone(row), Direction::Credit, value);
             lines.push(InflightLegStatus {
                 destination: group.destination,
                 hold: group.hold,
@@ -259,13 +262,13 @@ fn overall_state(lines: &[InflightLegStatus]) -> InflightState {
     let mut any_confirmed = false;
     let mut any_voided = false;
     for l in lines {
-        if l.held.is_positive() {
+        if !l.held.is_zero() {
             any_held = true;
         }
-        if l.confirmed.is_positive() {
+        if !l.confirmed.is_zero() {
             any_confirmed = true;
         }
-        if l.voided.is_positive() {
+        if !l.voided.is_zero() {
             any_voided = true;
         }
     }
@@ -299,11 +302,11 @@ pub(super) fn distribute_to_funders(
     remaining: &Amount,
 ) -> Result<Vec<FunderPayout>, AmountError> {
     let asset = remaining.asset();
-    let mut left = internals::cent(remaining);
+    let mut left = internals::magnitude(remaining);
     let mut funders: Vec<(AccountId, Cent)> = legs
         .iter()
         .filter(|l| l.hold == hold && l.amount.asset_id() == remaining.asset_id())
-        .map(|l| (l.funder, internals::cent(&l.amount)))
+        .map(|l| (l.funder, internals::magnitude(&l.amount)))
         .collect();
     // Ensure any co-funding rounding leftover lands on the last funder.
     if let Some(last) = funders.last_mut() {
@@ -319,7 +322,7 @@ pub(super) fn distribute_to_funders(
         if give.is_positive() {
             payouts.push(FunderPayout {
                 funder,
-                give: internals::amount(Arc::clone(asset), give),
+                give: internals::directed(Arc::clone(asset), Direction::Credit, give),
             });
             left = left.checked_sub(give)?;
         }
@@ -337,7 +340,8 @@ mod tests {
     /// One asset for the whole fixture, since `overall_state` reads only the
     /// four values and never compares across assets.
     fn money(value: i64) -> Amount {
-        Amount::from((value, Arc::new(Asset::new(AssetId::new(1), "TEST", "$", 2))))
+        Amount::try_from((value, Arc::new(Asset::new(AssetId::new(1), "TEST", "$", 2))))
+            .expect("a non-negative test amount")
     }
 
     fn line(authorized: i64, confirmed: i64, voided: i64, held: i64) -> InflightLegStatus {
@@ -401,10 +405,11 @@ mod tests {
     // -- distribute_to_funders golden vectors ------------------------------
 
     fn money_of(asset: u32, value: i64) -> Amount {
-        Amount::from((
+        Amount::try_from((
             value,
             Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
         ))
+        .expect("a non-negative test amount")
     }
 
     fn leg(funder: i64, hold_sub: i64, asset: u32, amount: i64) -> InflightLeg {
@@ -485,10 +490,7 @@ mod tests {
     }
 
     fn np(owner: AccountId, asset: u32, value: i64) -> NewPosting {
-        let signed = money_of(asset, value);
-        let (side, amount) =
-            kuatia_core::Side::split(&signed).expect("a test value fits the backing");
-        NewPosting::new(owner, side, amount)
+        NewPosting::new(owner, money_of(asset, value))
     }
 
     #[test]

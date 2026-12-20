@@ -47,7 +47,7 @@ impl Asset {
 
     /// The scale the amounts of this asset are written at, which a decimal
     /// string parses and formats against. Crate-internal: an amount parses and
-    /// formats itself, and nothing public hands out a `Scale` (ADR-0021).
+    /// formats itself, and nothing public hands out a `Scale` (ADR-0018).
     pub(crate) fn scale(&self) -> Scale {
         Scale::new(self.decimals)
     }

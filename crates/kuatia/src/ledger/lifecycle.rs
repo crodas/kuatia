@@ -2,7 +2,7 @@
 //!
 //! Accounts are append-only and versioned: each change appends a new version
 //! and edits nothing in place. The store re-checks the version chain and an
-//! already-closed account inside its own transaction (ADR-0015). The emptiness
+//! already-closed account inside its own transaction (ADR-0012). The emptiness
 //! test that `close` adds runs before that transaction.
 //!
 //! Freeze, unfreeze, close and `set_metadata` are the same
@@ -15,6 +15,7 @@ use tracing::instrument;
 
 use kuatia_core::{Account, AccountFlags, AccountId, Metadata, PostingFilter};
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
+use kuatia_storage::store::PostingScope;
 
 use super::{Ledger, now_millis};
 use crate::error::LedgerError;
@@ -32,23 +33,13 @@ impl Ledger {
     /// refused rather than created.
     ///
     /// Both balance constraints at once leave an account that can take part in
-    /// no transfer at all. The floor forbids a debit leg as well as a negative
-    /// balance, and the ceiling forbids a positive balance. So such an account
-    /// can hold no posting of either sign.
-    ///
-    /// [`AccountFlags::BALANCE_MUST_NET_TO_ZERO`] beside either of them is
-    /// refused for a different reason. It is redundant and not contradictory.
-    /// Each constraint permits a range on one side where the clearing rule
-    /// permits one point. So the looser of the two could never reject
-    /// anything, and a reader would still take it for a live rule.
+    /// no transfer at all. The floor forbids it from creating a debit leg and
+    /// the ceiling from creating a credit leg, so such an account could create
+    /// no leg at all.
     pub async fn create_account(&self, account: Account) -> Result<(), LedgerError> {
         let id = account.id;
         if account.forbids_overdraft() && account.forbids_surplus() {
             return Err(LedgerError::ConflictingBalanceConstraints(id));
-        }
-        if account.must_net_to_zero() && (account.forbids_overdraft() || account.forbids_surplus())
-        {
-            return Err(LedgerError::RedundantBalanceConstraint(id));
         }
         if self.store.create_account(account).await? == 0 {
             return Err(LedgerError::AccountAlreadyExists(id));
@@ -168,11 +159,7 @@ impl Ledger {
 
     #[instrument(skip(self, metadata), name = "ledger.set_metadata")]
     async fn set_metadata_of(&self, id: &AccountId, metadata: Metadata) -> Result<(), LedgerError> {
-        let current = self
-            .store
-            .get_account(id)
-            .await
-            .map_err(|_| LedgerError::AccountNotFound(*id))?;
+        let current = self.get_account(*id).await?;
         if current.flags.contains(AccountFlags::INFLIGHT) {
             return Err(LedgerError::InflightMetadataIsFixed(*id));
         }
@@ -205,7 +192,12 @@ impl Ledger {
     ) -> Result<bool, LedgerError> {
         Ok(!self
             .store
-            .get_postings_by_account(account.id, Some(account.sub), None, PostingFilter::Live)
+            .get_postings_by_account(
+                account.id,
+                Some(account.sub),
+                PostingScope::All,
+                PostingFilter::Live,
+            )
             .await?
             .is_empty())
     }

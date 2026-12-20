@@ -1,4 +1,4 @@
-//! IBAN-style string codec for [`AccountId`] (ADR-0007, ADR-0010).
+//! IBAN-style string codec for [`AccountId`] (ADR-0007, ADR-0009).
 //!
 //! A deep module. The account code is a fixed 20-character string: an
 //! 18-character base-36 body followed by two ISO 7064 mod-97 check digits, with
@@ -107,7 +107,7 @@ fn check_digits(body: &str) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Account-code obfuscation (ADR-0007, ADR-0010)
+// Account-code obfuscation (ADR-0007, ADR-0009)
 //
 // The account code's body is a base-36 rendering of the packed (id, sub) value.
 // Without mixing, small ids render as long runs of zeros that reveal their value

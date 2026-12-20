@@ -15,6 +15,7 @@ use sqlx::any::AnyRow;
 use std::sync::Arc;
 
 use kuatia_storage::error::StoreError;
+use kuatia_storage::query::cover_order;
 use kuatia_storage::store::*;
 use kuatia_types::internals;
 use kuatia_types::*;
@@ -24,21 +25,10 @@ use crate::dialect::Dialect;
 use crate::row::{row_to_cent, row_to_posting, transfer_id_to_hex};
 use kuatia_types::internals::Cent;
 
-/// The live-balance aggregate, shared by [`PostingStore::live_balance`] and the
-/// in-transaction overdraft floor in `commit`, so both read the balance the
-/// same way. The sum happens in the database and is exact on both backends
-/// (ADR-0016).
-pub(crate) fn live_balance_sql(dialect: Dialect) -> String {
-    format!(
-        "SELECT {} AS total FROM live_postings \
-         WHERE owner = $1 AND subaccount = $2 AND asset = $3",
-        dialect.money_sum("value")
-    )
-}
-
-/// The same aggregate over a set of `(account, asset)` keys, one group a key.
-/// It folds nothing across accounts, so a grouped read is still account scoped
-/// (ADR-0023), and the sum is the exact one of [`live_balance_sql`].
+/// The live-balance aggregate over a set of `(account, asset)` keys, one group
+/// a key. The sum happens in the database and is exact on both backends
+/// (ADR-0013). It folds nothing across accounts, so a grouped read is still
+/// account scoped (ADR-0020).
 pub(crate) fn live_balances_sql(dialect: Dialect, count: usize) -> String {
     let keys = (0..count)
         .map(|i| {
@@ -55,7 +45,7 @@ pub(crate) fn live_balances_sql(dialect: Dialect, count: usize) -> String {
     format!(
         "SELECT owner, subaccount, asset, {} AS total FROM live_postings \
          WHERE {keys} GROUP BY owner, subaccount, asset",
-        dialect.money_sum("value")
+        dialect.money_sum("magnitude", "direction")
     )
 }
 
@@ -90,6 +80,17 @@ pub(crate) fn joined(table: &str) -> String {
 /// id-batch primitives have no practical ceiling on batch size.
 pub(crate) const MAX_IDS_PER_QUERY: usize = 500;
 
+/// Rows the first page of a [`Cover`] read takes.
+///
+/// A cover names a net and never a row count, so this number is invisible to
+/// the contract and a caller never sees it. It exists because neither backend
+/// can sum a window exactly: `kuatia_i128_sum` is a plain aggregate and not a
+/// window function, so no single statement can stop at the row that covers the
+/// net. Largest-first makes a covering prefix one or two legs in the ordinary
+/// case, and a page shorter than this *is* the whole eligible set, so the
+/// second statement is rare.
+const COVER_PAGE: u32 = 64;
+
 /// Build a portable predicate for a set of posting ids:
 /// `(transfer_id = $s AND idx = $s+1) OR (transfer_id = $s+2 AND idx = $s+3) ...`
 /// from placeholder `$start` on. Row-value `IN ((a, b), ...)` is not portable
@@ -123,7 +124,7 @@ fn predicate_with(prefix: &str, count: usize, start: u32) -> String {
 }
 
 /// Maximum rows written by a single multi-row `INSERT`. This is a bind budget
-/// and not a row count. The widest insert binds six parameters a row, so `100`
+/// and not a row count. The widest insert binds seven parameters a row, so `100`
 /// stays far under the parameter limits (SQLite 32766, PostgreSQL 65535). A
 /// `VALUES` list is flat, so the expression-depth limit that caps
 /// [`MAX_IDS_PER_QUERY`] does not apply here. Callers chunk.
@@ -146,22 +147,127 @@ pub(crate) fn values_list(rows: usize, width: u32, start: u32) -> String {
         .join(", ")
 }
 
-/// The same list for a posting insert, where the last of the six columns is an
-/// amount and must carry the cast [`Dialect::money_bind`] adds. The caller binds
-/// the five plain columns and then the amount through
-/// [`bind_money`](crate::row::bind_money), in that order.
+/// The same list for a posting insert. The sixth of the seven columns is a
+/// magnitude and must carry the cast [`Dialect::money_bind`] adds, and the
+/// seventh is its direction, which needs none. The caller binds the five plain
+/// columns and then the pair through [`bind_amount`](crate::row::bind_amount),
+/// in that order.
 pub(crate) fn posting_values(rows: usize, start: u32, dialect: Dialect) -> String {
     (0..rows)
         .map(|r| {
-            let base = start + (r as u32) * 6;
+            let base = start + (r as u32) * 7;
             let plain = (0..5)
                 .map(|c| format!("${}", base + c))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("({plain}, {})", dialect.money_bind(base + 5))
+            format!("({plain}, {}, ${})", dialect.money_bind(base + 5), base + 6)
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Cut an ordered read down to the prefix a cover net asks for.
+///
+/// The statement already answered in that order, so this only ever cuts a tail
+/// off. It runs anyway, because a page that crossed the whole eligible set
+/// still has to come back as the prefix and not as everything.
+fn take_cover(postings: Vec<Posting>, net: &Amount) -> Result<Vec<Posting>, StoreError> {
+    let order = cover_order(&postings, net)?;
+    let mut kept: Vec<Option<Posting>> = postings.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|at| {
+            kept[at]
+                .take()
+                .ok_or_else(|| StoreError::Internal("cover order named one leg twice".into()))
+        })
+        .collect()
+}
+
+impl SqlStore {
+    /// One account's postings, optionally narrowed to the side and the order a
+    /// cover net asks for and cut by `limit`.
+    ///
+    /// The ordered form keeps the range predicate even though the order
+    /// implies it, because without it a `LIMIT` fills up with rows of the other
+    /// side.
+    async fn account_postings(
+        &self,
+        id: i64,
+        sub: Option<i64>,
+        scope: PostingScope<'_>,
+        state: PostingFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<Posting>, StoreError> {
+        // Build the predicate dynamically: `sub == None` spans every subaccount
+        // of `id`, `Some(s)` restricts to one. The subaccount is compared only
+        // for equality, never as a magnitude.
+        let asset = scope.asset();
+        let cover = scope.cover();
+        let source = filter_source(state);
+        let mut sql = format!(
+            "SELECT {} FROM {} WHERE {source}.owner = $1",
+            self.dialect.posting_columns(),
+            joined(source)
+        );
+        let mut placeholder = 2u32;
+        if sub.is_some() {
+            sql.push_str(&format!(" AND {source}.subaccount = ${placeholder}"));
+            placeholder += 1;
+        }
+        if asset.is_some() {
+            sql.push_str(&format!(" AND {source}.asset = ${placeholder}"));
+            placeholder += 1;
+        }
+        match cover {
+            // The side is an equality on the direction column, and the order is
+            // the magnitude, descending on both sides of the book. The
+            // predicate stays beside the order because without it a `LIMIT`
+            // fills up with legs of the other side.
+            //
+            // The magnitude is qualified in the order: on PostgreSQL it is
+            // selected as `CAST(magnitude AS TEXT) AS magnitude`, and a bare
+            // `magnitude` in an `ORDER BY` binds to that output name first,
+            // which would order two decimal strings and put "9" above "100".
+            //
+            // The direction takes no cast, because `sqlx::Any` has an integer
+            // kind and `SMALLINT` accepts one on both backends. A row of
+            // magnitude zero on the debit side is unreachable: `Amount` makes
+            // every zero a credit, so no write produces one.
+            Some(_) => {
+                sql.push_str(&format!(" AND {source}.direction = ${placeholder}"));
+                sql.push_str(&format!(
+                    " ORDER BY {source}.magnitude DESC, {source}.transfer_id, {source}.idx"
+                ));
+            }
+            // Deterministic order by the posting primary key, matching
+            // `query_postings`, so callers (and pagination built on top) see a
+            // stable sequence.
+            None => sql.push_str(&format!(" ORDER BY {source}.transfer_id, {source}.idx")),
+        }
+        if let Some(limit) = limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        let mut q = sqlx::query(&sql).bind(id);
+        if let Some(s) = sub {
+            q = q.bind(s);
+        }
+        if let Some(a) = asset {
+            q = q.bind(a.0 as i32);
+        }
+        if let Some(net) = cover {
+            q = q.bind(Dialect::direction_code(net.direction()));
+        }
+
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        rows.iter()
+            .map(|row| row_to_posting(self.dialect, row))
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -256,73 +362,35 @@ impl PostingStore for SqlStore {
         &self,
         id: i64,
         sub: Option<i64>,
-        asset: Option<&AssetId>,
-        filter: PostingFilter,
+        scope: PostingScope<'_>,
+        state: PostingFilter,
     ) -> Result<Vec<Posting>, StoreError> {
-        // Build the predicate dynamically: `sub == None` spans every subaccount
-        // of `id`, `Some(s)` restricts to one. The subaccount is compared only
-        // for equality, never as a magnitude.
-        let source = filter_source(filter);
-        let mut sql = format!(
-            "SELECT {} FROM {} WHERE owner = $1",
-            self.dialect.posting_columns(),
-            joined(source)
-        );
-        let mut placeholder = 2u32;
-        if sub.is_some() {
-            sql.push_str(&format!(" AND subaccount = ${placeholder}"));
-            placeholder += 1;
+        let Some(cover_net) = scope.cover() else {
+            return self.account_postings(id, sub, scope, state, None).await;
+        };
+        // Largest first, so the first page usually holds the whole covering
+        // prefix. A short page is the whole eligible set by definition, so only
+        // a full one that still falls short needs the unlimited read. That
+        // matters most for the account a cover saves the most on: it holds
+        // nothing on this side, so the page comes back empty and no second
+        // query follows.
+        let page = self
+            .account_postings(id, sub, scope, state, Some(COVER_PAGE))
+            .await?;
+        let net = internals::magnitude(cover_net);
+        let covered = Cent::checked_sum(page.iter().map(|p| internals::magnitude(&p.amount)))
+            .map_err(|_| StoreError::Internal("cover overflow".into()))?;
+        if covered >= net || (page.len() as u32) < COVER_PAGE {
+            return take_cover(page, cover_net);
         }
-        if asset.is_some() {
-            sql.push_str(&format!(" AND asset = ${placeholder}"));
-        }
-        // Deterministic order by the posting primary key, matching
-        // `query_postings`, so callers (and pagination built on top) see a
-        // stable sequence.
-        sql.push_str(" ORDER BY transfer_id, idx");
-
-        let mut q = sqlx::query(&sql).bind(id);
-        if let Some(s) = sub {
-            q = q.bind(s);
-        }
-        if let Some(a) = asset {
-            q = q.bind(a.0 as i32);
-        }
-
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        rows.iter()
-            .map(|row| row_to_posting(self.dialect, row))
-            .collect()
+        let all = self.account_postings(id, sub, scope, state, None).await?;
+        take_cover(all, cover_net)
     }
 
-    async fn live_balance(
-        &self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Amount, StoreError> {
-        let row = sqlx::query(&live_balance_sql(self.dialect))
-            .bind(account.id)
-            .bind(account.sub)
-            .bind(asset.0 as i32)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let total = row_to_cent(self.dialect, &row, "total")?;
-        // Read separately rather than joined: the aggregate collapses the rows,
-        // so there is no asset column left to project, and a zero balance has no
-        // row to take one from. The registry is a primary-key read.
-        let definition = self.get_asset(asset).await?;
-        Ok(internals::amount(Arc::new(definition), total))
-    }
-
-    /// One grouped aggregate for the sums, then one registry read per distinct
-    /// asset, instead of both per key. The registry cannot be joined for the
-    /// same reason it cannot in [`PostingStore::live_balance`]. The aggregate
-    /// collapses the rows, and a zero balance has no row to take an asset
-    /// from.
+    /// One grouped aggregate for the sums, then one registry read for every
+    /// distinct asset. The registry cannot be joined: the aggregate collapses
+    /// the rows, so there is no asset column left to project, and a zero
+    /// balance has no row to take one from.
     async fn live_balances(
         &self,
         keys: &[(AccountId, AssetId)],
@@ -359,12 +427,15 @@ impl PostingStore for SqlStore {
             }
         }
 
-        let mut definitions: HashMap<AssetId, Arc<Asset>> = HashMap::new();
-        for (_, asset) in keys {
-            if !definitions.contains_key(asset) {
-                definitions.insert(*asset, Arc::new(self.get_asset(asset).await?));
-            }
-        }
+        let mut wanted: Vec<AssetId> = keys.iter().map(|(_, asset)| *asset).collect();
+        wanted.sort();
+        wanted.dedup();
+        let definitions: HashMap<AssetId, Arc<Asset>> = self
+            .get_assets(&wanted)
+            .await?
+            .into_iter()
+            .map(|asset| (asset.id, Arc::new(asset)))
+            .collect();
 
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
@@ -372,7 +443,7 @@ impl PostingStore for SqlStore {
                 .get(&key.1)
                 .ok_or_else(|| StoreError::NotFound(format!("asset {:?}", key.1)))?;
             let total = totals.get(key).copied().unwrap_or_default();
-            out.push(internals::amount(Arc::clone(definition), total));
+            out.push(internals::from_signed(Arc::clone(definition), total));
         }
         Ok(out)
     }
@@ -569,16 +640,18 @@ mod tests {
         );
     }
 
+    /// The magnitude takes the cast and the direction beside it takes none, so
+    /// the pair is one placeholder of each kind per row.
     #[test]
-    fn posting_values_casts_only_the_amount() {
+    fn posting_values_casts_only_the_magnitude() {
         assert_eq!(
             posting_values(2, 1, Dialect::Sqlite),
-            "($1, $2, $3, $4, $5, $6), ($7, $8, $9, $10, $11, $12)"
+            "($1, $2, $3, $4, $5, $6, $7), ($8, $9, $10, $11, $12, $13, $14)"
         );
         assert_eq!(
             posting_values(2, 1, Dialect::Postgres),
-            "($1, $2, $3, $4, $5, CAST($6 AS NUMERIC)), \
-             ($7, $8, $9, $10, $11, CAST($12 AS NUMERIC))"
+            "($1, $2, $3, $4, $5, CAST($6 AS NUMERIC), $7), \
+             ($8, $9, $10, $11, $12, CAST($13 AS NUMERIC), $14)"
         );
     }
 }

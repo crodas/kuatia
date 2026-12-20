@@ -72,11 +72,11 @@ mod tests {
         EnvelopeBuilder::new()
             .creates(vec![NewPosting {
                 owner: AccountId::new(1),
-                side: Side::Credit,
-                amount: Amount::from((
+                amount: Amount::try_from((
                     100,
                     std::sync::Arc::new(Asset::new(AssetId::new(1), "USD", "$", 2)),
-                )),
+                ))
+                .expect("a non-negative test amount"),
                 payer: None,
             }])
             .build()
@@ -106,7 +106,8 @@ mod tests {
         let t1 = sample_envelope();
         let mut t2 = sample_envelope();
         t2.creates[0].amount =
-            Amount::from((200, std::sync::Arc::clone(t2.creates[0].amount.asset())));
+            Amount::try_from((200, std::sync::Arc::clone(t2.creates[0].amount.asset())))
+                .expect("a non-negative test amount");
         assert_ne!(envelope_id(&t1), envelope_id(&t2));
     }
 

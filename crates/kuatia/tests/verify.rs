@@ -1,4 +1,4 @@
-//! The audit walk (ADR-0038): the five checks, each against a ledger that
+//! The audit walk (ADR-0031): the five checks, each against a ledger that
 //! breaks exactly the claim it tests.
 //!
 //! Every fault here is planted through the store, behind the ledger's back,
@@ -12,14 +12,16 @@ use std::sync::Arc;
 
 use kuatia::ledger::{Finding, Ledger};
 use kuatia::mem_store::InMemoryStore;
-use kuatia::store::{BalanceCachePoint, TransferRecord};
+use kuatia::store::{BalanceCachePoint, PostingScope, TransferRecord};
 use kuatia_core::*;
 
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        .expect("a non-negative test amount")
 }
 
 fn usd() -> AssetId {
@@ -254,7 +256,7 @@ async fn a_spent_posting_back_in_the_live_index_is_reported() {
 
     let live = ledger
         .store()
-        .get_postings_by_account(1, Some(0), Some(&usd()), PostingFilter::Live)
+        .get_postings_by_account(1, Some(0), PostingScope::Asset(&usd()), PostingFilter::Live)
         .await
         .unwrap();
     let spendable = live
@@ -271,7 +273,7 @@ async fn a_spent_posting_back_in_the_live_index_is_reported() {
     assert!(
         ledger
             .store()
-            .get_postings_by_account(1, Some(0), Some(&usd()), PostingFilter::Live)
+            .get_postings_by_account(1, Some(0), PostingScope::Asset(&usd()), PostingFilter::Live)
             .await
             .unwrap()
             .is_empty(),

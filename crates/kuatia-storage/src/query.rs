@@ -8,6 +8,13 @@
 //! here. That is the time-window and book predicate, plus the `total` and the
 //! `skip`/`take` cut.
 
+use std::borrow::Borrow;
+
+use kuatia_types::internals;
+use kuatia_types::internals::Cent;
+use kuatia_types::{Amount, Posting};
+
+use crate::error::StoreError;
 use crate::store::{Page, TransferQuery, TransferRecord};
 
 /// Keep only the transfers that match the time-window and book predicates of a
@@ -80,4 +87,56 @@ pub fn paginate<T>(records: Vec<T>, offset: Option<u32>, limit: Option<u32>) -> 
         .take(limit as usize)
         .collect();
     Page { items, total }
+}
+
+/// The positions of the legs a [`PostingScope::Cover`](crate::store::PostingScope::Cover)
+/// read must answer, in the order it must answer them.
+///
+/// Stated once here because two backends that ordered a tie differently would
+/// give one intent two content addresses. Selection re-sorts stably by
+/// magnitude, so the posting id is what decides which of two equal legs an
+/// entry consumes.
+///
+/// Only the magnitude of `net` is read. The caller has already cut the set to
+/// the side the net points, because a backend answers one side and this orders
+/// what it answered.
+///
+/// Every position comes back when the legs do not reach the net, which is what
+/// keeps `InsufficientFunds` reporting the sum of every eligible leg.
+///
+/// Positions rather than postings, because a backend holding the legs behind
+/// references must not have to clone a set it is about to cut down.
+pub fn cover_order<P: Borrow<Posting>>(
+    postings: &[P],
+    net: &Amount,
+) -> Result<Vec<usize>, StoreError> {
+    // The magnitude of each leg, taken one time. A sort key recomputed per
+    // comparison would build one of these for every step of the sort.
+    let magnitudes: Vec<Cent> = postings
+        .iter()
+        .map(|p| internals::magnitude(&p.borrow().amount))
+        .collect();
+    let mut order: Vec<usize> = (0..postings.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        magnitudes[b]
+            .cmp(&magnitudes[a])
+            .then_with(|| postings[a].borrow().id.cmp(&postings[b].borrow().id))
+    });
+
+    let net = internals::magnitude(net);
+    let mut covered = Cent::ZERO;
+    let mut taken = 0usize;
+    for &at in &order {
+        if covered >= net {
+            break;
+        }
+        covered = covered
+            .checked_add(magnitudes[at])
+            .map_err(|_| StoreError::Internal("cover overflow".into()))?;
+        taken += 1;
+    }
+    if covered >= net {
+        order.truncate(taken);
+    }
+    Ok(order)
 }

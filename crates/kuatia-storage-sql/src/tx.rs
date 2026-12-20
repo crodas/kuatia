@@ -1,4 +1,4 @@
-//! The SQL side of the atomic write boundary (ADR-0015): one `BEGIN..COMMIT`,
+//! The SQL side of the atomic write boundary (ADR-0012): one `BEGIN..COMMIT`,
 //! as the steps a commit runs inside it.
 //!
 //! Each step is one statement, or the few that one step needs. The sequence
@@ -18,20 +18,17 @@ use sqlx::{Row, Transaction};
 use kuatia_storage::error::StoreError;
 use kuatia_storage::events::{LedgerEvent, event_dedup_key};
 use kuatia_storage::store::{CommitStore, TransferRecord};
-use kuatia_storage::tx::{LedgerTx, SpentPosting};
-use kuatia_types::internals;
-use kuatia_types::internals::Cent;
-use kuatia_types::{Account, AccountId, AssetId, Posting, PostingId, Receipt, TransferId};
+use kuatia_storage::tx::LedgerTx;
+use kuatia_types::{Account, AccountId, Posting, PostingId, Receipt, TransferId};
 
 use crate::SqlStore;
 use crate::account::{HEAD_JOIN, head_predicate};
 use crate::posting::{
-    MAX_IDS_PER_QUERY, MAX_ROWS_PER_INSERT, id_predicate, live_balance_sql, live_balances_sql,
-    posting_values, values_list,
+    MAX_IDS_PER_QUERY, MAX_ROWS_PER_INSERT, id_predicate, posting_values, values_list,
 };
 use crate::row::{
-    bind_money, deserialize_json, row_to_account, row_to_cent, serialize_json,
-    transfer_id_from_hex, transfer_id_to_hex,
+    bind_amount, deserialize_json, row_to_account, serialize_json, transfer_id_from_hex,
+    transfer_id_to_hex,
 };
 
 fn internal(e: impl std::fmt::Display) -> StoreError {
@@ -79,27 +76,7 @@ impl LedgerTx for SqlTx<'_> {
         }
     }
 
-    async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError> {
-        let lock = self.store.dialect.lock_clause();
-        let row = sqlx::query(&format!(
-            "{HEAD_JOIN} WHERE h.id = $1 AND h.subaccount = $2{lock}"
-        ))
-        .bind(id.id)
-        .bind(id.sub)
-        .fetch_optional(&mut *self.tx)
-        .await
-        .map_err(internal)?;
-        match row {
-            Some(row) => Ok(Some(row_to_account(&row)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// The delete is the claim, so `RETURNING` names the rows it took in the
-    /// same statement and no locking read runs in front of it. Its list can
-    /// only name columns of the target table, which is why this reports a key
-    /// and not a whole posting. The asset registry is not joinable here. One
-    /// statement per chunk, ordered by id so the locks are taken ascending
+    /// One statement per chunk, ordered by id so the locks are taken ascending
     /// however the caller ordered `ids`. Two commits over the same accounts
     /// would otherwise be free to take them in opposite orders and deadlock.
     async fn lock_accounts(
@@ -131,12 +108,12 @@ impl LedgerTx for SqlTx<'_> {
         Ok(ids.iter().map(|id| found.get(id).cloned()).collect())
     }
 
-    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError> {
-        let mut spent: Vec<SpentPosting> = Vec::with_capacity(ids.len());
+    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<PostingId>, StoreError> {
+        let mut spent: Vec<PostingId> = Vec::with_capacity(ids.len());
 
         for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
             let sql = format!(
-                "DELETE FROM live_postings WHERE ({}) RETURNING transfer_id, idx, owner, subaccount, asset",
+                "DELETE FROM live_postings WHERE ({}) RETURNING transfer_id, idx",
                 id_predicate(chunk.len(), 1)
             );
             let rows = bind_ids(sqlx::query(&sql), chunk)
@@ -146,16 +123,9 @@ impl LedgerTx for SqlTx<'_> {
             for row in &rows {
                 let transfer_id: String = row.try_get("transfer_id").map_err(internal)?;
                 let idx: i16 = row.try_get("idx").map_err(internal)?;
-                let owner: i64 = row.try_get("owner").map_err(internal)?;
-                let subaccount: i64 = row.try_get("subaccount").map_err(internal)?;
-                let asset: i32 = row.try_get("asset").map_err(internal)?;
-                spent.push(SpentPosting {
-                    id: PostingId {
-                        transfer: transfer_id_from_hex(&transfer_id)?,
-                        index: idx as u16,
-                    },
-                    owner: AccountId::with_sub(owner, subaccount),
-                    asset: AssetId::new(asset as u32),
+                spent.push(PostingId {
+                    transfer: transfer_id_from_hex(&transfer_id)?,
+                    index: idx as u16,
                 });
             }
         }
@@ -168,7 +138,7 @@ impl LedgerTx for SqlTx<'_> {
         for chunk in postings.chunks(MAX_ROWS_PER_INSERT) {
             for table in ["postings", "live_postings"] {
                 let sql = format!(
-                    "INSERT INTO {table} (transfer_id, idx, owner, subaccount, asset, value) VALUES {} ON CONFLICT (transfer_id, idx) DO NOTHING",
+                    "INSERT INTO {table} (transfer_id, idx, owner, subaccount, asset, magnitude, direction) VALUES {} ON CONFLICT (transfer_id, idx) DO NOTHING",
                     posting_values(chunk.len(), 1, dialect)
                 );
                 let mut q = sqlx::query(&sql);
@@ -179,75 +149,12 @@ impl LedgerTx for SqlTx<'_> {
                         .bind(p.owner.id)
                         .bind(p.owner.sub)
                         .bind(p.asset().0 as i32);
-                    q = bind_money(q, dialect, internals::cent(&p.signed()));
+                    q = bind_amount(q, dialect, &p.amount);
                 }
                 q.execute(&mut *self.tx).await.map_err(internal)?;
             }
         }
         Ok(())
-    }
-
-    /// The database does the addition, in one row and not one row per posting,
-    /// and it is exact either way. PostgreSQL sums arbitrary-precision
-    /// `NUMERIC`, and SQLite folds with `i128::checked_add` and raises on
-    /// overflow (ADR-0016).
-    ///
-    /// Deliberately unlocked. An aggregate cannot carry `FOR UPDATE` on
-    /// PostgreSQL, and it does not need to: the sequence already holds the
-    /// account-head lock that serializes this check.
-    async fn live_balance(
-        &mut self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Cent, StoreError> {
-        let row = sqlx::query(&live_balance_sql(self.store.dialect))
-            .bind(account.id)
-            .bind(account.sub)
-            .bind(asset.0 as i32)
-            .fetch_one(&mut *self.tx)
-            .await
-            .map_err(internal)?;
-        row_to_cent(self.store.dialect, &row, "total")
-    }
-
-    /// The `transfer_accounts` rows copy the transfer's own `created_at`, so one
-    /// index can answer "this account's transfers since T" (migration 016).
-    /// One grouped aggregate for the whole set, with the same exactness as
-    /// [`LedgerTx::live_balance`] and the same absent lock, for the same reason.
-    async fn live_balances(
-        &mut self,
-        keys: &[(AccountId, AssetId)],
-    ) -> Result<Vec<Cent>, StoreError> {
-        let dialect = self.store.dialect;
-        let mut found: HashMap<(AccountId, AssetId), Cent> = HashMap::with_capacity(keys.len());
-        for chunk in keys.chunks(MAX_IDS_PER_QUERY) {
-            let sql = live_balances_sql(dialect, chunk.len());
-            let mut q = sqlx::query(&sql);
-            for (account, asset) in chunk {
-                q = q.bind(account.id).bind(account.sub).bind(asset.0 as i32);
-            }
-            let rows = q.fetch_all(&mut *self.tx).await.map_err(internal)?;
-            for row in &rows {
-                let owner: i64 = row.try_get("owner").map_err(internal)?;
-                let subaccount: i64 = row.try_get("subaccount").map_err(internal)?;
-                let asset: i32 = row.try_get("asset").map_err(internal)?;
-                let total = row_to_cent(dialect, row, "total")?;
-                found.insert(
-                    (
-                        AccountId::with_sub(owner, subaccount),
-                        AssetId::new(asset as u32),
-                    ),
-                    total,
-                );
-            }
-        }
-
-        // A key with no live posting has no group, so it is zero rather than
-        // missing, which is what the caller's bound is read against.
-        Ok(keys
-            .iter()
-            .map(|key| found.get(key).copied().unwrap_or_default())
-            .collect())
     }
 
     async fn record_transfer(

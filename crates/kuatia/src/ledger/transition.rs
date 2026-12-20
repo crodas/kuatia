@@ -37,11 +37,7 @@ impl Ledger {
         mutate: impl FnOnce(&mut Account),
         make_event: impl FnOnce(AccountId, u64) -> LedgerEventKind,
     ) -> Result<(), LedgerError> {
-        let current = self
-            .store
-            .get_account(id)
-            .await
-            .map_err(|_| LedgerError::AccountNotFound(*id))?;
+        let current = self.get_account(*id).await?;
         if current.is_closed() {
             return Err(LedgerError::AccountAlreadyClosed(*id));
         }

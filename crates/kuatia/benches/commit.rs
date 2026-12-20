@@ -1,6 +1,6 @@
 //! What a commit costs, and what each batch verb buys.
 //!
-//! ADR-0029 and ADR-0034 both claim that a batch amortises a cost, and neither
+//! ADR-0024 and ADR-0027 both claim that a batch amortises a cost, and neither
 //! says what cost. An in-memory store does no `fsync`, so the figure here is the
 //! engine alone: resolve, validate, and the per-envelope sequence. The
 //! `durability` benchmark beside it carries the cost of a real write.
@@ -20,8 +20,8 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use kuatia::ledger::ProjectionConfig;
 use kuatia::prelude::*;
 
-/// The payer, which permits overdraft so it mints what it owes and reads no
-/// postings (ADR-0026).
+/// The payer, which permits overdraft so it mints whatever its own credit legs
+/// do not cover (ADR-0034).
 const EXTERNAL: i64 = 99;
 /// The account under measurement, which forbids overdraft so its live set is
 /// what the balance guard sums.
@@ -114,10 +114,10 @@ fn unguarded_commit(c: &mut Criterion) {
     });
 }
 
-/// What the live set of a constrained account costs the commit that touches it.
-/// Selection reads the set (ADR-0026) and the balance guard sums it inside the
-/// transaction (ADR-0016). This is the figure that says when compaction stops
-/// being optional (ADR-0024).
+/// What the live set of an account costs the commit that touches it. Selection
+/// reads the set once and nothing else does, because ADR-0034 removed the
+/// balance guard that summed it a second time. This is the figure that says
+/// when compaction stops being optional (ADR-0021).
 fn commit_against_live_set(c: &mut Criterion) {
     let rt = runtime();
     let mut group = c.benchmark_group("commit/live_set");

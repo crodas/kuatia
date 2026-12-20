@@ -24,9 +24,11 @@ use kuatia::prelude::*;
 /// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        .expect("a non-negative test amount")
 }
 
 fn eur() -> AssetId {
@@ -481,7 +483,7 @@ async fn sweeping_twice_moves_nothing_the_second_time() {
 }
 
 /// A confirmation of several legs settles in one transaction. A leg that the
-/// store refuses leaves none of the earlier legs applied (ADR-0040).
+/// store refuses leaves none of the earlier legs applied (ADR-0032).
 #[tokio::test]
 async fn a_refused_leg_leaves_the_whole_confirmation_unapplied() {
     let ledger = setup().await;
@@ -533,7 +535,7 @@ async fn two_movements_on_one_hold_cannot_over_confirm() {
 }
 
 /// One transaction bounds how many legs a confirmation takes, which is the cost
-/// of the atomic settlement (ADR-0040).
+/// of the atomic settlement (ADR-0032).
 #[tokio::test]
 async fn a_confirmation_over_the_batch_cap_is_refused() {
     let ledger = Arc::new(Ledger::new(InMemoryStore::new()));

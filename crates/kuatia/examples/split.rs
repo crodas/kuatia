@@ -3,7 +3,7 @@
 //! The remainder is the whole problem. One hundred minor units into three equal
 //! shares is thirty-three each and one left over, and the conservation check
 //! refuses an entry that drops it or duplicates it. `allocate` owns that rule
-//! so a caller never writes it (ADR-0043).
+//! so a caller never writes it (ADR-0033).
 //!
 //! Run with:
 //! ```sh

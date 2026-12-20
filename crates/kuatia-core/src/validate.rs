@@ -1,15 +1,22 @@
 //! Pure, sync validation: the auditable heart of the ledger.
 //!
-//! [`validate_and_plan`] enforces every invariant (conservation, double-spend,
-//! account state, overdraft, book policy). It produces a [`Plan`] that names
-//! the effects to apply. It takes no IO, no clock, and no randomness, so it is
-//! deterministic and testable with golden vectors. The caller provides
+//! [`validate_and_plan`] enforces every invariant (conservation, account state,
+//! which leg each account may create, book policy). It produces a [`Plan`] that
+//! names the effects to apply. It takes no IO, no clock, and no randomness, so
+//! it is deterministic and testable with golden vectors. The caller provides
 //! pre-loaded state through [`PlanInput`]; this module never touches storage.
+//!
+//! It reads no balance. A balance bound is a rule about which leg an account
+//! may create, so step 8 decides it from the envelope alone. Liveness is the
+//! one fact an envelope cannot carry, and the claiming delete inside the commit
+//! transaction settles that.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::conservation::{self, ConservationError};
 use crate::hash::{account_hash, envelope_id};
 use crate::totals::{account_deltas, gross_totals};
 use kuatia_types::internals;
@@ -29,8 +36,6 @@ pub struct PlanInput<'a> {
     pub consumed_postings: &'a [Posting],
     /// All accounts referenced by the transfer.
     pub accounts: &'a HashMap<AccountId, Account>,
-    /// Current balances keyed by (account, asset).
-    pub balances: &'a HashMap<(AccountId, AssetId), Cent>,
     /// The book that gates this transfer, if one is loaded. `Some` enforces the
     /// [`BookPolicy`] of the book (allowed assets/accounts/flags); `None` means
     /// the implicit unrestricted default book. The async layer must reject a
@@ -56,11 +61,10 @@ pub struct Plan {
 
 /// The exact stored state [`validate_and_plan`] reads for a given envelope.
 ///
-/// The correctness of validation rests on *complete* state. An absent balance
-/// key silently defaults to zero, and that would flip an overdraft decision.
-/// The key-set comes from here, in the pure core, so the "load everything
-/// validation reads" rule has one home and one test surface. The async loader
-/// iterates these keys and derives none of its own, so it cannot under-fetch.
+/// Validation reads no balance, so this names accounts and consumed postings
+/// alone. The key-set comes from here, in the pure core, so the "load
+/// everything validation reads" rule has one home and one test surface. The
+/// async loader iterates these keys and derives none of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequiredState {
     /// Posting ids validation reads: exactly `envelope.consumes()`.
@@ -68,63 +72,23 @@ pub struct RequiredState {
     /// Accounts validation reads: owners of created and consumed postings, plus
     /// every snapshot-pinned account.
     pub accounts: Vec<AccountId>,
-    /// Balance keys validation reads: `(owner, asset)` of every consumed and
-    /// created posting.
-    pub balances: Vec<(AccountId, AssetId)>,
 }
 
-/// Accounts and balance keys implied purely by the postings an envelope
-/// touches. Those are the owners of its created and consumed postings, plus the
-/// `(owner, asset)` balance key for each. This is the one walk that
-/// [`required_state`] (what the loader fetches) and [`validate_and_plan`] (what
-/// it reads) both derive from. So the load set and the read set cannot drift.
-struct PostingKeys {
-    owners: Vec<AccountId>,
-    balances: Vec<(AccountId, AssetId)>,
-}
-
-/// Add `amount` to the bucket of its asset. A new bucket starts at zero of that
-/// asset. The add refuses a mismatch, so the bucket cannot hold a sum of two
-/// assets even if the key were wrong.
-fn fold_by_asset(
-    buckets: &mut HashMap<AssetId, Amount>,
-    amount: &Amount,
-) -> Result<(), AmountError> {
-    let asset = amount.asset_id();
-    let running = match buckets.remove(&asset) {
-        Some(sum) => sum.checked_add(amount)?,
-        None => amount.clone(),
-    };
-    buckets.insert(asset, running);
-    Ok(())
-}
-
-/// The sum of the bucket, or nothing of that asset when the side is empty.
-/// Compared by value, because the two sides are the same asset by construction.
-/// An absent side has no asset handle to build a zero from.
-fn sum_of(buckets: &HashMap<AssetId, Amount>, asset: &AssetId) -> Cent {
-    buckets
-        .get(asset)
-        .map(internals::cent)
-        .unwrap_or(Cent::ZERO)
-}
-
-fn posting_keys(envelope: &Envelope, consumed_postings: &[Posting]) -> PostingKeys {
+/// The accounts an envelope touches: the owners of its created and consumed
+/// postings. This is the one walk that [`required_state`] (what the loader
+/// fetches) and [`validate_and_plan`] (what it reads) both derive from, so the
+/// load set and the read set cannot drift.
+fn posting_owners(envelope: &Envelope, consumed_postings: &[Posting]) -> Vec<AccountId> {
     let mut owners: Vec<AccountId> = Vec::new();
-    let mut balances: Vec<(AccountId, AssetId)> = Vec::new();
     for np in envelope.creates() {
         owners.push(np.owner);
-        balances.push((np.owner, np.asset()));
     }
     for p in consumed_postings {
         owners.push(p.owner);
-        balances.push((p.owner, p.asset()));
     }
     owners.sort();
     owners.dedup();
-    balances.sort();
-    balances.dedup();
-    PostingKeys { owners, balances }
+    owners
 }
 
 /// Derive the state key-set [`validate_and_plan`] will read.
@@ -134,15 +98,12 @@ fn posting_keys(envelope: &Envelope, consumed_postings: &[Posting]) -> PostingKe
 /// envelope. So the loader fetches `envelope.consumes()` first, then calls this
 /// to own every key that is left.
 ///
-/// Both this and [`validate_and_plan`] derive their account and balance keys
-/// from one shared `posting_keys` walk, so they cannot drift. The only extra
-/// keys named here are the snapshot-pinned accounts (validated in step 5b),
-/// which the loader must fetch even when they own no posting.
+/// Both this and [`validate_and_plan`] derive their account keys from one
+/// shared `posting_owners` walk, so they cannot drift. The only extra keys
+/// named here are the snapshot-pinned accounts (validated in step 5), which
+/// the loader must fetch even when they own no posting.
 pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> RequiredState {
-    let PostingKeys {
-        mut owners,
-        balances,
-    } = posting_keys(envelope, consumed_postings);
+    let mut owners = posting_owners(envelope, consumed_postings);
 
     for snap in envelope.account_snapshots() {
         owners.push(snap.account);
@@ -153,31 +114,7 @@ pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> Req
     RequiredState {
         consumed_postings: envelope.consumes().to_vec(),
         accounts: owners,
-        balances,
     }
-}
-
-/// The balance keys of [`RequiredState`] that validation reads, which is a
-/// subset of the keys it names.
-///
-/// Only an account with a floor, a ceiling or the clearing rule has a bound to
-/// check. A balance loaded for any other owner is dropped unread. That matters
-/// on an account with neither. Its live set can be the largest in the ledger,
-/// and an aggregate over it costs the same when nothing reads the answer.
-///
-/// The loader and its under-fetch guard both filter through here, and the
-/// balance check below reads the same flags, so the three cannot drift. An
-/// account absent from `accounts` yields no key, because step 5 has already
-/// refused the envelope by the time the balance is checked.
-pub fn constrained_balance_keys<'a>(
-    balances: &'a [(AccountId, AssetId)],
-    accounts: &'a HashMap<AccountId, Account>,
-) -> impl Iterator<Item = (AccountId, AssetId)> + 'a {
-    balances.iter().copied().filter(move |(account, _)| {
-        accounts
-            .get(account)
-            .is_some_and(|a| a.forbids_overdraft() || a.forbids_surplus() || a.must_net_to_zero())
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -213,50 +150,17 @@ pub enum ValidationError {
     ConservationViolation {
         /// The asset whose sums differ.
         asset: AssetId,
-        /// Signed total of the consumed postings of this asset.
-        consumed_sum: Cent,
-        /// Signed total of the created postings of this asset.
-        created_sum: Cent,
+        /// What the consumed postings of this asset come to.
+        consumed_sum: Amount,
+        /// What the created postings come to, after the pairs that offset each
+        /// other are cancelled.
+        created_sum: Amount,
         /// Gross debit of this asset, from the per-account deltas. The two
         /// sides of an envelope are not the two sides of the book. So this
         /// pair is what a reader needs to see the entry as a journal entry.
-        debit_total: Cent,
+        debit_total: Amount,
         /// Gross credit of this asset, from the same deltas.
-        credit_total: Cent,
-    },
-    /// Projected balance would go negative on an account that forbids
-    /// overdraft. The model is binary: an account either permits unbounded
-    /// overdraft or forbids any negative balance, so there is no configurable
-    /// floor to report.
-    OverdraftExceeded {
-        /// The account that would be overdrawn.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The negative balance that would result from this transfer.
-        projected: Cent,
-    },
-    /// Projected balance would go positive on an account that forbids a
-    /// surplus. The mirror of [`ValidationError::OverdraftExceeded`], and a
-    /// ceiling at zero with nothing configurable about it either.
-    SurplusExceeded {
-        /// The account that would hold a surplus.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The positive balance that would result from this transfer.
-        projected: Cent,
-    },
-    /// The projected balance of a clearing account would not be zero. Value
-    /// passes through such an account and must not settle in it, so an entry
-    /// that would leave any behind is refused.
-    NotCleared {
-        /// The account that would hold a balance.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The balance that would be left behind.
-        projected: Cent,
+        credit_total: Amount,
     },
     /// Account snapshot hash does not match current state (stale read).
     AccountVersionMismatch {
@@ -267,25 +171,23 @@ pub enum ValidationError {
         /// The actual current snapshot hash.
         actual: [u8; 32],
     },
-    /// A debit leg targets an account that forbids overdraft. Such an account
-    /// must prove it holds what it owes. So it pays through its own credit
-    /// postings, and it never takes a debit leg of its own.
-    DebitLegForbidden {
-        /// The account that would take the debit leg.
+    /// A created leg lands on an account that may not create that side.
+    ///
+    /// This is the whole of a balance bound. An account that forbids overdraft
+    /// creates no debit leg, so it pays only by consuming the credit legs it
+    /// holds and its balance cannot fall below zero. An account that forbids a
+    /// surplus creates no credit leg, so it absorbs a credit only by consuming
+    /// the debit legs it issued and its balance cannot rise above zero. Neither
+    /// rule reads a balance, because each follows from the legs the account is
+    /// able to own.
+    LegForbidden {
+        /// The account that would take the leg.
         account: AccountId,
         /// The asset involved.
         asset: AssetId,
+        /// The direction the account may not create.
+        direction: Direction,
         /// The magnitude of the refused leg.
-        magnitude: Cent,
-    },
-    /// A created posting carries a negative magnitude. Its side already says
-    /// which way the entry goes, so the two statements could disagree.
-    NegativeMagnitude {
-        /// The account that would own the posting.
-        account: AccountId,
-        /// The asset involved.
-        asset: AssetId,
-        /// The magnitude as written.
         magnitude: Cent,
     },
     /// An asset is not permitted by the transfer's book policy.
@@ -308,8 +210,6 @@ pub enum ValidationError {
     /// Two amounts of different assets were combined in a fold of one side of
     /// the conservation check, which means a bucket key lost its asset.
     Amount(AmountError),
-    /// A posting could not be built from its side and its magnitude.
-    Posting(PostingError),
     /// More created postings than a posting index can name. A [`PostingId`]
     /// carries a `u16` index, so a larger envelope would mint colliding ids and
     /// overwrite its own postings without a word.
@@ -344,37 +244,7 @@ impl fmt::Display for ValidationError {
             } => {
                 write!(
                     f,
-                    "conservation violated for {asset:?}: consumed {consumed_sum}, created {created_sum} (debit {debit_total}, credit {credit_total})"
-                )
-            }
-            Self::OverdraftExceeded {
-                account,
-                asset,
-                projected,
-            } => {
-                write!(
-                    f,
-                    "overdraft forbidden for {account:?}/{asset:?}: projected {projected}"
-                )
-            }
-            Self::SurplusExceeded {
-                account,
-                asset,
-                projected,
-            } => {
-                write!(
-                    f,
-                    "surplus forbidden for {account:?}/{asset:?}: projected {projected}"
-                )
-            }
-            Self::NotCleared {
-                account,
-                asset,
-                projected,
-            } => {
-                write!(
-                    f,
-                    "clearing account {account:?}/{asset:?} must net to zero: projected {projected}"
+                    "conservation violated for {asset:?}: consumed {consumed_sum}, created {created_sum} (gross {debit_total}, {credit_total})"
                 )
             }
             Self::AccountVersionMismatch {
@@ -387,24 +257,15 @@ impl fmt::Display for ValidationError {
                     "account version mismatch for {account:?}: expected {expected:02x?}, got {actual:02x?}"
                 )
             }
-            Self::DebitLegForbidden {
+            Self::LegForbidden {
                 account,
                 asset,
+                direction,
                 magnitude,
             } => {
                 write!(
                     f,
-                    "debit leg of {magnitude} on account {account:?}/{asset:?} that forbids overdraft"
-                )
-            }
-            Self::NegativeMagnitude {
-                account,
-                asset,
-                magnitude,
-            } => {
-                write!(
-                    f,
-                    "negative magnitude {magnitude} on a posting for {account:?}/{asset:?}"
+                    "{direction} leg of {magnitude} on account {account:?}/{asset:?}, which creates no {direction} leg"
                 )
             }
             Self::BookAssetNotAllowed { book, asset } => {
@@ -415,7 +276,6 @@ impl fmt::Display for ValidationError {
             }
             Self::Overflow => write!(f, "monetary amount overflow"),
             Self::Amount(e) => write!(f, "amount: {e}"),
-            Self::Posting(e) => write!(f, "posting: {e}"),
             Self::TooManyCreatedPostings(n) => {
                 write!(f, "too many created postings: {n}")
             }
@@ -427,7 +287,6 @@ impl Error for ValidationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Amount(e) => Some(e),
-            Self::Posting(e) => Some(e),
             _ => None,
         }
     }
@@ -436,6 +295,21 @@ impl Error for ValidationError {
 impl From<OverflowError> for ValidationError {
     fn from(_: OverflowError) -> Self {
         Self::Overflow
+    }
+}
+
+/// Step 3 reads every consumed posting before step 7 folds it, so a missing one
+/// cannot reach here. It maps to the same error step 3 would have given, rather
+/// than to a conservation finding the absent row cannot support.
+impl From<ConservationError> for ValidationError {
+    fn from(e: ConservationError) -> Self {
+        match e {
+            ConservationError::ConsumedPostingsMissing(ids) => match ids.first() {
+                Some(id) => Self::PostingNotFound(*id),
+                None => Self::EmptyTransfer,
+            },
+            ConservationError::Amount(e) => Self::from(e),
+        }
     }
 }
 
@@ -488,20 +362,19 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
     // 3. Every consumed posting exists. Whether it is still unspent is not
     // decidable here: a `Posting` carries no state and this check is a
     // snapshot-in-time read. The authoritative double-spend guard is the
-    // commit transaction's own delete (ADR-0014 maps the full commit-safety
-    // invariant).
+    // commit transaction's own delete (ADR-0012).
     for pid in envelope.consumes() {
         consumed_by_id
             .get(pid)
             .ok_or(ValidationError::PostingNotFound(*pid))?;
     }
 
-    // 5. Every referenced account exists, not FROZEN, not CLOSED. The account
-    // and balance key-sets come from the same `posting_keys` walk `required_state`
-    // hands the loader, so what validation reads here is structurally what was
-    // fetched. Snapshot-pinned accounts are handled separately in 5b, so this set
+    // 4. Every referenced account exists, not FROZEN, not CLOSED. The account
+    // key-set comes from the same `posting_owners` walk `required_state` hands
+    // the loader, so what validation reads here is structurally what was
+    // fetched. Snapshot-pinned accounts are handled separately in 5, so this set
     // deliberately excludes snapshot-only accounts.
-    let all_account_ids = posting_keys(envelope, input.consumed_postings).owners;
+    let all_account_ids = posting_owners(envelope, input.consumed_postings);
 
     for aid in &all_account_ids {
         let account = input
@@ -516,7 +389,7 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
         }
     }
 
-    // 5b. Snapshot pinning: each account_snapshot must match current state.
+    // 5. Snapshot pinning: each account_snapshot must match current state.
     for snap in envelope.account_snapshots() {
         let account = input
             .accounts
@@ -532,7 +405,7 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
         }
     }
 
-    // 5c. Book policy: gate which assets and accounts may participate. Enforced
+    // 6. Book policy: gate which assets and accounts may participate. Enforced
     //     only when a book is loaded; an empty policy field means "no restriction".
     if let Some(book) = input.book {
         let policy = &book.policy;
@@ -575,117 +448,57 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
         }
     }
 
-    // The signed change each (account, asset) takes. Conservation reports its
-    // gross pair, the bounds in step 9 read it, and nothing else recomputes it.
-    let deltas = account_deltas(envelope, input.consumed_postings)?;
-    let gross = gross_totals(&deltas).map_err(ValidationError::Posting)?;
-
-    // 6. Per-asset conservation: Σ consumed == Σ created
-    // Summed as amounts, not values: an amount refuses to add across assets, so
-    // the bucket key is now a second line of defence rather than the only one.
-    // A key that lost its asset leg would fail here instead of quietly netting
-    // one asset against another.
-    let mut consumed_by_asset: HashMap<AssetId, Amount> = HashMap::new();
-    for pid in envelope.consumes() {
-        let posting = consumed_by_id[pid];
-        fold_by_asset(&mut consumed_by_asset, &posting.signed())?;
+    // 7. Per-asset conservation, in two steps: cancel the created pairs that
+    //    offset each other, then sum both sides and compare them as amounts.
+    let breaks = conservation::check(envelope, input.consumed_postings)?;
+    if let Some(brk) = breaks.into_iter().next() {
+        // The gross pair is for the report alone, so it is derived here and not
+        // on the path every valid envelope takes.
+        let deltas = account_deltas(envelope, input.consumed_postings)?;
+        let gross = gross_totals(&deltas)?;
+        let (debit_total, credit_total) = match gross.get(&brk.asset) {
+            Some(t) => (t.debit.clone(), t.credit.clone()),
+            None => (
+                Amount::zero(Arc::clone(brk.consumed.asset())),
+                Amount::zero(Arc::clone(brk.consumed.asset())),
+            ),
+        };
+        return Err(ValidationError::ConservationViolation {
+            asset: brk.asset,
+            consumed_sum: brk.consumed,
+            created_sum: brk.created,
+            debit_total,
+            credit_total,
+        });
     }
 
-    let mut created_by_asset: HashMap<AssetId, Amount> = HashMap::new();
+    // 8. A created leg lands only on an account that may create that
+    //    direction. That one rule is the whole of both balance bounds: the
+    //    floor and the ceiling each follow from the legs their account is able
+    //    to own, so neither reads a balance. A magnitude needs no check,
+    //    because an amount carries its direction and its magnitude is never
+    //    negative.
     for np in envelope.creates() {
-        fold_by_asset(&mut created_by_asset, &np.signed())?;
-    }
-
-    // All assets must appear in both sides (or have sum 0 on the missing side)
-    let mut all_assets: HashSet<AssetId> = HashSet::new();
-    all_assets.extend(consumed_by_asset.keys());
-    all_assets.extend(created_by_asset.keys());
-
-    for asset in &all_assets {
-        let consumed_sum = sum_of(&consumed_by_asset, asset);
-        let created_sum = sum_of(&created_by_asset, asset);
-        if consumed_sum != created_sum {
-            let (debit_total, credit_total) = match gross.get(asset) {
-                Some(t) => (internals::cent(&t.debit), internals::cent(&t.credit)),
-                None => (Cent::ZERO, Cent::ZERO),
-            };
-            return Err(ValidationError::ConservationViolation {
-                asset: *asset,
-                consumed_sum,
-                created_sum,
-                debit_total,
-                credit_total,
-            });
-        }
-    }
-
-    // 7. A magnitude is never negative, and a debit leg is only allowed on an
-    //    account that permits overdraft. Only DEBIT_MUST_NOT_EXCEED_CREDIT
-    //    forbids the leg.
-    for np in envelope.creates() {
-        if np.amount.is_negative() {
-            return Err(ValidationError::NegativeMagnitude {
+        let account = input
+            .accounts
+            .get(&np.owner)
+            .ok_or(ValidationError::AccountNotFound(np.owner))?;
+        let direction = np.amount.direction();
+        let forbidden = match direction {
+            Direction::Debit => account.forbids_overdraft(),
+            Direction::Credit => account.forbids_surplus(),
+        };
+        if forbidden {
+            return Err(ValidationError::LegForbidden {
                 account: np.owner,
                 asset: np.asset(),
-                magnitude: internals::cent(&np.amount),
-            });
-        }
-        if np.side.is_debit() {
-            let account = input
-                .accounts
-                .get(&np.owner)
-                .ok_or(ValidationError::AccountNotFound(np.owner))?;
-            if account.forbids_overdraft() {
-                return Err(ValidationError::DebitLegForbidden {
-                    account: np.owner,
-                    asset: np.asset(),
-                    magnitude: internals::cent(&np.amount),
-                });
-            }
-        }
-    }
-
-    // 9. An account that forbids overdraft must not project to a negative
-    //    balance, one that forbids a surplus must not project to a positive
-    //    one, and a clearing account must project to exactly zero. An account
-    //    with none of the three is unbounded in both directions.
-    for ((account_id, asset_id), delta) in &deltas {
-        let delta = internals::cent(delta);
-        let account = &input.accounts[account_id];
-        if !account.forbids_overdraft() && !account.forbids_surplus() && !account.must_net_to_zero()
-        {
-            continue;
-        }
-        let current_balance = input
-            .balances
-            .get(&(*account_id, *asset_id))
-            .copied()
-            .unwrap_or(Cent::ZERO);
-        let projected = current_balance.checked_add(delta)?;
-        if account.forbids_overdraft() && projected.is_negative() {
-            return Err(ValidationError::OverdraftExceeded {
-                account: *account_id,
-                asset: *asset_id,
-                projected,
-            });
-        }
-        if account.forbids_surplus() && projected.is_positive() {
-            return Err(ValidationError::SurplusExceeded {
-                account: *account_id,
-                asset: *asset_id,
-                projected,
-            });
-        }
-        if account.must_net_to_zero() && !projected.is_zero() {
-            return Err(ValidationError::NotCleared {
-                account: *account_id,
-                asset: *asset_id,
-                projected,
+                direction,
+                magnitude: internals::magnitude(&np.amount),
             });
         }
     }
 
-    // 8. Build the plan
+    // Build the plan
     let tid = envelope_id(envelope);
 
     let postings_to_deactivate: Vec<PostingId> = envelope.consumes().to_vec();
@@ -701,12 +514,10 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
                     index: i as u16,
                 },
                 np.owner,
-                np.side,
                 np.amount.clone(),
             )
         })
-        .collect::<Result<_, _>>()
-        .map_err(ValidationError::Posting)?;
+        .collect();
 
     Ok(Plan {
         transfer_id: tid,
@@ -725,9 +536,11 @@ mod tests {
     /// values, and an amount compares by asset id, so the metadata is filler.
     fn money<V>(asset: AssetId, value: V) -> Amount
     where
-        Amount: From<(V, Arc<Asset>)>,
+        Amount: TryFrom<(V, Arc<Asset>)>,
+        <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
     {
-        Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+            .expect("a non-negative test amount")
     }
 
     fn make_account(id: i64, flags: AccountFlags) -> Account {
@@ -752,14 +565,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(1),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(99),
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
+                    amount: money(AssetId::new(1), Cent::from(100)).into_debit(),
                     payer: None,
                 },
             ],
@@ -777,12 +588,10 @@ mod tests {
             make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
             make_account(99, AccountFlags::empty()),
         ]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -802,12 +611,10 @@ mod tests {
             metadata: BTreeMap::new(),
         };
         let accounts = HashMap::new();
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -823,7 +630,6 @@ mod tests {
             consumes: vec![],
             creates: vec![NewPosting {
                 owner: AccountId::new(1),
-                side: Side::Credit,
                 amount: money(AssetId::new(1), Cent::from(100)),
                 payer: None,
             }],
@@ -836,12 +642,10 @@ mod tests {
             1,
             AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
         )]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -866,12 +670,10 @@ mod tests {
             metadata: BTreeMap::new(),
         };
         let accounts = HashMap::new();
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -887,12 +689,10 @@ mod tests {
         let mut acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
         acc.flags = AccountFlags::FROZEN;
         let accounts = accounts_map(vec![acc, make_account(99, AccountFlags::empty())]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -908,12 +708,10 @@ mod tests {
         let mut acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
         acc.flags = AccountFlags::CLOSED;
         let accounts = accounts_map(vec![acc, make_account(99, AccountFlags::empty())]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -921,200 +719,6 @@ mod tests {
             validate_and_plan(input).unwrap_err(),
             ValidationError::AccountClosed(AccountId::new(1))
         );
-    }
-
-    #[test]
-    fn no_overdraft_exceeded() {
-        let pid = PostingId {
-            transfer: TransferId([1; 32]),
-            index: 0,
-        };
-        let posting = Posting {
-            id: pid,
-            owner: AccountId::new(1),
-            side: Side::Credit,
-            amount: money(AssetId::new(1), Cent::from(50)),
-        };
-        // Try to send 50 but create 100 for recipient (conservation will fail first,
-        // but let's test overdraft with a valid conservation)
-        let envelope = Envelope {
-            consumes: vec![pid],
-            creates: vec![NewPosting {
-                owner: AccountId::new(2),
-                side: Side::Credit,
-                amount: money(AssetId::new(1), Cent::from(50)),
-                payer: None,
-            }],
-            book: BookId(0),
-            account_snapshots: vec![],
-            value_date: None,
-            metadata: BTreeMap::new(),
-        };
-        let accounts = accounts_map(vec![
-            make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-            make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-        ]);
-        // account1 has balance 50, consuming 50 leaves 0, that's fine.
-        // Let's test when balance is insufficient: balance=30, consuming 50-value posting
-        let mut balances = HashMap::new();
-        balances.insert((AccountId::new(1), AssetId::new(1)), Cent::from(30));
-        // projected = 30 - 50 = -20 < 0 → overdraft
-        let input = PlanInput {
-            envelope: &envelope,
-            consumed_postings: &[posting],
-            accounts: &accounts,
-            balances: &balances,
-            book: None,
-        };
-
-        match validate_and_plan(input) {
-            Err(ValidationError::OverdraftExceeded { account, .. }) => {
-                assert_eq!(account, AccountId::new(1));
-            }
-            other => panic!("expected OverdraftExceeded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn overdraft_may_spend_past_positive_balance() {
-        let pid = PostingId {
-            transfer: TransferId([1; 32]),
-            index: 0,
-        };
-        let posting = Posting {
-            id: pid,
-            owner: AccountId::new(1),
-            side: Side::Credit,
-            amount: money(AssetId::new(1), Cent::from(100)),
-        };
-        let envelope = Envelope {
-            consumes: vec![pid],
-            creates: vec![NewPosting {
-                owner: AccountId::new(2),
-                side: Side::Credit,
-                amount: money(AssetId::new(1), Cent::from(100)),
-                payer: None,
-            }],
-            book: BookId(0),
-            account_snapshots: vec![],
-            value_date: None,
-            metadata: BTreeMap::new(),
-        };
-        let accounts = accounts_map(vec![
-            // Overdraft allowed (the default): no floor.
-            make_account(1, AccountFlags::empty()),
-            make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-        ]);
-        // balance=80, consuming 100 → projected = 80 - 100 = -20, allowed with no floor
-        let mut balances = HashMap::new();
-        balances.insert((AccountId::new(1), AssetId::new(1)), Cent::from(80));
-
-        let input = PlanInput {
-            envelope: &envelope,
-            consumed_postings: &[posting],
-            accounts: &accounts,
-            balances: &balances,
-            book: None,
-        };
-
-        // An overdraft account spending into a negative balance validates.
-        let plan = validate_and_plan(input).unwrap();
-        assert!(!plan.postings_to_create.is_empty());
-    }
-
-    #[test]
-    fn debit_must_not_exceed_credit_rejects_negative_projection() {
-        let pid = PostingId {
-            transfer: TransferId([1; 32]),
-            index: 0,
-        };
-        let posting = Posting {
-            id: pid,
-            owner: AccountId::new(1),
-            side: Side::Credit,
-            amount: money(AssetId::new(1), Cent::from(100)),
-        };
-        let envelope = Envelope {
-            consumes: vec![pid],
-            creates: vec![NewPosting {
-                owner: AccountId::new(2),
-                side: Side::Credit,
-                amount: money(AssetId::new(1), Cent::from(100)),
-                payer: None,
-            }],
-            book: BookId(0),
-            account_snapshots: vec![],
-            value_date: None,
-            metadata: BTreeMap::new(),
-        };
-        let accounts = accounts_map(vec![
-            make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-            make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-        ]);
-        // balance=30, consuming 100 → projected = 30 - 100 = -70 < 0 → FAIL
-        let mut balances = HashMap::new();
-        balances.insert((AccountId::new(1), AssetId::new(1)), Cent::from(30));
-
-        let input = PlanInput {
-            envelope: &envelope,
-            consumed_postings: &[posting],
-            accounts: &accounts,
-            balances: &balances,
-            book: None,
-        };
-
-        match validate_and_plan(input) {
-            Err(ValidationError::OverdraftExceeded { projected, .. }) => {
-                assert_eq!(projected, Cent::from(-70));
-            }
-            other => panic!("expected OverdraftExceeded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn overdraft_allows_negative_balance() {
-        let pid = PostingId {
-            transfer: TransferId([1; 32]),
-            index: 0,
-        };
-        let posting = Posting {
-            id: pid,
-            owner: AccountId::new(1),
-            side: Side::Credit,
-            amount: money(AssetId::new(1), Cent::from(100)),
-        };
-        let envelope = Envelope {
-            consumes: vec![pid],
-            creates: vec![NewPosting {
-                owner: AccountId::new(2),
-                side: Side::Credit,
-                amount: money(AssetId::new(1), Cent::from(100)),
-                payer: None,
-            }],
-            book: BookId(0),
-            account_snapshots: vec![],
-            value_date: None,
-            metadata: BTreeMap::new(),
-        };
-        let accounts = accounts_map(vec![
-            make_account(1, AccountFlags::empty()),
-            make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-        ]);
-        // balance=10, consuming 100 → projected = 10 - 100 = -90 → allowed
-        let mut balances = HashMap::new();
-        balances.insert((AccountId::new(1), AssetId::new(1)), Cent::from(10));
-
-        let input = PlanInput {
-            envelope: &envelope,
-            consumed_postings: &[posting],
-            accounts: &accounts,
-            balances: &balances,
-            book: None,
-        };
-
-        // UncappedOverdraft permits the negative projection; the plan validates.
-        let plan = validate_and_plan(input).unwrap();
-        assert!(!plan.postings_to_create.is_empty());
     }
 
     #[test]
@@ -1132,12 +736,10 @@ mod tests {
             metadata: BTreeMap::new(),
         };
         let accounts = HashMap::new();
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -1157,7 +759,6 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            side: Side::Credit,
             amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
@@ -1165,13 +766,11 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(60)),
                     payer: Some(AccountId::new(1)),
                 },
                 NewPosting {
                     owner: AccountId::new(1),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(40)),
                     payer: None,
                 },
@@ -1192,7 +791,6 @@ mod tests {
             envelope: &envelope,
             consumed_postings: &[posting],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -1224,14 +822,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(100)),
                     payer: Some(sub),
                 },
                 NewPosting {
                     owner: sub,
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
+                    amount: money(AssetId::new(1), Cent::from(100)).into_debit(),
                     payer: None,
                 },
             ],
@@ -1245,70 +841,15 @@ mod tests {
             make_subaccount(1, 7, AccountFlags::empty()),
             make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
         ]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
         let plan = validate_and_plan(input).unwrap();
         assert_eq!(plan.postings_to_create.len(), 2);
-    }
-
-    #[test]
-    fn subaccount_floor_is_segregated_from_base() {
-        // Base (1,0) holds 100, but the overdraft-forbidding subaccount (1,7)
-        // holds nothing. The base's balance must not rescue the subaccount: a
-        // debit leg on the subaccount is rejected on its own flags.
-        let sub = AccountId::with_sub(1, 7);
-        let envelope = Envelope {
-            consumes: vec![],
-            creates: vec![
-                NewPosting {
-                    owner: AccountId::new(2),
-                    side: Side::Credit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
-                    payer: Some(sub),
-                },
-                NewPosting {
-                    owner: sub,
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
-                    payer: None,
-                },
-            ],
-            book: BookId(0),
-            account_snapshots: vec![],
-            value_date: None,
-            metadata: BTreeMap::new(),
-        };
-        let accounts = accounts_map(vec![
-            make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-            make_subaccount(1, 7, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-            make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
-        ]);
-        let mut balances = HashMap::new();
-        balances.insert((AccountId::new(1), AssetId::new(1)), Cent::from(100));
-
-        let input = PlanInput {
-            envelope: &envelope,
-            consumed_postings: &[],
-            accounts: &accounts,
-            balances: &balances,
-            book: None,
-        };
-
-        assert_eq!(
-            validate_and_plan(input).unwrap_err(),
-            ValidationError::DebitLegForbidden {
-                account: sub,
-                asset: AssetId::new(1),
-                magnitude: Cent::from(100),
-            },
-        );
     }
 
     #[test]
@@ -1318,14 +859,12 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(999),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(99),
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
+                    amount: money(AssetId::new(1), Cent::from(100)).into_debit(),
                     payer: None,
                 },
             ],
@@ -1336,12 +875,10 @@ mod tests {
         };
         // Only external account exists, account 999 doesn't
         let accounts = accounts_map(vec![make_account(99, AccountFlags::empty())]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -1358,13 +895,11 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(1),
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
+                    amount: money(AssetId::new(1), Cent::from(100)).into_debit(),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(1),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
@@ -1378,124 +913,21 @@ mod tests {
             1,
             AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
         )]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
         assert_eq!(
             validate_and_plan(input).unwrap_err(),
-            ValidationError::DebitLegForbidden {
+            ValidationError::LegForbidden {
                 account: AccountId::new(1),
                 asset: AssetId::new(1),
+                direction: Direction::Debit,
                 magnitude: Cent::from(100),
             }
-        );
-    }
-
-    /// The clearing rule bounds the balance at one point, so an entry that
-    /// leaves any value behind is refused in both directions.
-    #[test]
-    fn the_clearing_rule_refuses_a_balance_of_either_sign() {
-        for (value, side) in [(100, Side::Credit), (100, Side::Debit)] {
-            let envelope = Envelope {
-                consumes: vec![],
-                creates: vec![
-                    NewPosting {
-                        owner: AccountId::new(1),
-                        side,
-                        amount: money(AssetId::new(1), Cent::from(value)),
-                        payer: None,
-                    },
-                    NewPosting {
-                        owner: AccountId::new(99),
-                        side: side.flip(),
-                        amount: money(AssetId::new(1), Cent::from(value)),
-                        payer: None,
-                    },
-                ],
-                book: BookId(0),
-                account_snapshots: vec![],
-                value_date: None,
-                metadata: BTreeMap::new(),
-            };
-            let accounts = accounts_map(vec![
-                make_account(1, AccountFlags::BALANCE_MUST_NET_TO_ZERO),
-                make_account(99, AccountFlags::empty()),
-            ]);
-            let balances = HashMap::new();
-            let err = validate_and_plan(PlanInput {
-                envelope: &envelope,
-                consumed_postings: &[],
-                accounts: &accounts,
-                balances: &balances,
-                book: None,
-            })
-            .unwrap_err();
-            assert!(
-                matches!(err, ValidationError::NotCleared { account, .. }
-                    if account == AccountId::new(1)),
-                "expected NotCleared for {side}, got {err:?}"
-            );
-        }
-    }
-
-    /// Both legs land on the clearing account inside one entry, so its balance
-    /// nets to zero and the rule is satisfied.
-    #[test]
-    fn the_clearing_rule_accepts_a_pass_through() {
-        let envelope = Envelope {
-            consumes: vec![],
-            creates: vec![
-                NewPosting {
-                    owner: AccountId::new(1),
-                    side: Side::Credit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
-                    payer: None,
-                },
-                NewPosting {
-                    owner: AccountId::new(1),
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
-                    payer: None,
-                },
-            ],
-            book: BookId(0),
-            account_snapshots: vec![],
-            value_date: None,
-            metadata: BTreeMap::new(),
-        };
-        let accounts = accounts_map(vec![make_account(
-            1,
-            AccountFlags::BALANCE_MUST_NET_TO_ZERO,
-        )]);
-        let balances = HashMap::new();
-        validate_and_plan(PlanInput {
-            envelope: &envelope,
-            consumed_postings: &[],
-            accounts: &accounts,
-            balances: &balances,
-            book: None,
-        })
-        .unwrap();
-    }
-
-    /// The key set names a clearing account. Otherwise the balance check would
-    /// read an absent key as zero, and pass an entry that leaves value behind.
-    #[test]
-    fn the_constrained_key_set_names_a_clearing_account() {
-        let accounts = accounts_map(vec![make_account(
-            1,
-            AccountFlags::BALANCE_MUST_NET_TO_ZERO,
-        )]);
-        let keys = [(AccountId::new(1), AssetId::new(1))];
-        assert_eq!(
-            constrained_balance_keys(&keys, &accounts).collect::<Vec<_>>(),
-            keys.to_vec()
         );
     }
 
@@ -1506,12 +938,10 @@ mod tests {
             make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT),
             make_account(99, AccountFlags::empty()),
         ]);
-        let balances = HashMap::new();
         let input = PlanInput {
             envelope: &envelope,
             consumed_postings: &[],
             accounts: &accounts,
-            balances: &balances,
             book: None,
         };
 
@@ -1524,33 +954,6 @@ mod tests {
     // The key-set required_state names must equal exactly what validate_and_plan
     // reads. These pin the derivation for the shapes load exercises.
 
-    /// Only an account with a floor needs its balance, so a boundary account's
-    /// key is named by `required_state` and then dropped here. That is the
-    /// aggregate every deposit used to pay for.
-    #[test]
-    fn constrained_balance_keys_keeps_only_the_accounts_with_a_floor() {
-        let bounded = AccountId::new(1);
-        let unbounded = AccountId::new(99);
-        let asset = AssetId::new(1);
-        let accounts = accounts_map(vec![
-            Account::debit_must_not_exceed_credit(bounded),
-            Account::new(unbounded),
-        ]);
-        let keys: Vec<(AccountId, AssetId)> =
-            constrained_balance_keys(&[(bounded, asset), (unbounded, asset)], &accounts).collect();
-        assert_eq!(keys, vec![(bounded, asset)]);
-    }
-
-    /// An owner the loader never fetched yields no key, because step 5 refuses
-    /// the envelope before any floor is read.
-    #[test]
-    fn constrained_balance_keys_skips_an_unknown_account() {
-        let keys: Vec<(AccountId, AssetId)> =
-            constrained_balance_keys(&[(AccountId::new(404), AssetId::new(1))], &HashMap::new())
-                .collect();
-        assert!(keys.is_empty());
-    }
-
     #[test]
     fn required_state_deposit_nets_to_system_account() {
         // A deposit consumes nothing; it creates on account 1 and the system
@@ -1562,13 +965,6 @@ mod tests {
         assert_eq!(
             required.accounts,
             vec![AccountId::new(1), AccountId::new(99)]
-        );
-        assert_eq!(
-            required.balances,
-            vec![
-                (AccountId::new(1), AssetId::new(1)),
-                (AccountId::new(99), AssetId::new(1)),
-            ]
         );
     }
 
@@ -1585,7 +981,6 @@ mod tests {
         let posting = Posting {
             id: pid,
             owner: AccountId::new(1),
-            side: Side::Credit,
             amount: money(AssetId::new(1), Cent::from(100)),
         };
         let envelope = Envelope {
@@ -1593,13 +988,11 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(60)),
                     payer: Some(AccountId::new(1)),
                 },
                 NewPosting {
                     owner: AccountId::new(1),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(40)),
                     payer: None,
                 },
@@ -1616,13 +1009,6 @@ mod tests {
         assert_eq!(
             required.accounts,
             vec![AccountId::new(1), AccountId::new(2)]
-        );
-        assert_eq!(
-            required.balances,
-            vec![
-                (AccountId::new(1), AssetId::new(1)),
-                (AccountId::new(2), AssetId::new(1)),
-            ]
         );
     }
 
@@ -1643,13 +1029,11 @@ mod tests {
             Posting {
                 id: pid_a,
                 owner: AccountId::new(1),
-                side: Side::Credit,
                 amount: money(AssetId::new(1), Cent::from(100)),
             },
             Posting {
                 id: pid_b,
                 owner: AccountId::new(1),
-                side: Side::Credit,
                 amount: money(AssetId::new(2), Cent::from(50)),
             },
         ];
@@ -1658,13 +1042,11 @@ mod tests {
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(2),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(100)),
                     payer: Some(AccountId::new(1)),
                 },
                 NewPosting {
                     owner: AccountId::new(3),
-                    side: Side::Credit,
                     amount: money(AssetId::new(2), Cent::from(50)),
                     payer: Some(AccountId::new(1)),
                 },
@@ -1682,35 +1064,24 @@ mod tests {
             required.accounts,
             vec![AccountId::new(1), AccountId::new(2), AccountId::new(3)]
         );
-        assert_eq!(
-            required.balances,
-            vec![
-                (AccountId::new(1), AssetId::new(1)),
-                (AccountId::new(1), AssetId::new(2)),
-                (AccountId::new(2), AssetId::new(1)),
-                (AccountId::new(3), AssetId::new(2)),
-            ]
-        );
     }
 
     #[test]
     fn required_state_includes_snapshot_only_accounts() {
         // A snapshot may pin an account that appears in neither creates nor any
-        // consumed posting. validate_and_plan reads it (step 5b), so
+        // consumed posting. validate_and_plan reads it (step 5), so
         // required_state must name it or the loader would miss it.
         let envelope = Envelope {
             consumes: vec![],
             creates: vec![
                 NewPosting {
                     owner: AccountId::new(1),
-                    side: Side::Credit,
                     amount: money(AssetId::new(1), Cent::from(100)),
                     payer: None,
                 },
                 NewPosting {
                     owner: AccountId::new(99),
-                    side: Side::Debit,
-                    amount: money(AssetId::new(1), Cent::from(100)),
+                    amount: money(AssetId::new(1), Cent::from(100)).into_debit(),
                     payer: None,
                 },
             ],

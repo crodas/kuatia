@@ -1,5 +1,5 @@
 //! The asset registry: registration, and the lookup an amount of an asset goes
-//! through (ADR-0020).
+//! through (ADR-0017).
 
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ impl Ledger {
     ///
     /// The id is minted here, the way the id of an account or a book is. The
     /// code is what a caller names, and the id is what storage carries
-    /// (ADR-0022). Pass an id instead through
+    /// (ADR-0019). Pass an id instead through
     /// [`create_asset`](Self::create_asset) to choose it.
     pub async fn asset(
         &self,
@@ -76,7 +76,12 @@ impl Ledger {
         let symbol = symbol.into();
         for _ in 0..MINT_ATTEMPTS {
             let id = AssetId::new(next_asset_id());
-            if self.store.get_asset(&id).await.is_ok() {
+            if self
+                .store
+                .get_assets(std::slice::from_ref(&id))
+                .await
+                .is_ok()
+            {
                 continue;
             }
             let asset = Asset::new(id, code.clone(), symbol.clone(), decimals);
@@ -120,8 +125,8 @@ impl Ledger {
         if let Some(asset) = self.assets.read().await.get(id) {
             return Ok(Arc::clone(asset));
         }
-        let asset = match self.store.get_asset(id).await {
-            Ok(asset) => Arc::new(asset),
+        let asset = match self.store.get_assets(std::slice::from_ref(id)).await {
+            Ok(mut found) => Arc::new(found.remove(0)),
             // Only an absent row means unregistered. Anything else is the store
             // failing, and reporting that as a domain error would tell a caller
             // to register an asset when the database is what is wrong.
@@ -130,6 +135,70 @@ impl Ledger {
         };
         self.assets.write().await.insert(*id, Arc::clone(&asset));
         Ok(asset)
+    }
+
+    /// Fetch several registered assets, in one store read for whatever the
+    /// cache does not already hold.
+    ///
+    /// A registry row never changes, so a hit is always current, and a miss is
+    /// never cached for the same reason [`asset_by_id`](Self::asset_by_id)
+    /// gives: an asset registered after a failed lookup would otherwise stay
+    /// absent.
+    pub async fn assets_by_id(&self, ids: &[AssetId]) -> Result<Vec<Arc<Asset>>, LedgerError> {
+        let missing: Vec<AssetId> = {
+            let cache = self.assets.read().await;
+            let mut missing: Vec<AssetId> = ids
+                .iter()
+                .filter(|id| !cache.contains_key(id))
+                .copied()
+                .collect();
+            missing.sort();
+            missing.dedup();
+            missing
+        };
+        if !missing.is_empty() {
+            let rows = match self.store.get_assets(&missing).await {
+                Ok(rows) => rows,
+                // Only an absent row means unregistered. Anything else is the
+                // store failing, and reporting that as a domain error would
+                // tell a caller to register an asset when the database is what
+                // is wrong.
+                //
+                // The set read fails whole, so it does not say which id was
+                // absent. This error names one asset and must name the right
+                // one: telling a caller to register an asset that is already
+                // registered is worse than the extra reads. So the culprit is
+                // found one at a time, on this path only, over a set bounded by
+                // the assets of one envelope.
+                Err(StoreError::NotFound(_)) => {
+                    for id in &missing {
+                        if self
+                            .store
+                            .get_assets(std::slice::from_ref(id))
+                            .await
+                            .is_err()
+                        {
+                            return Err(LedgerError::AssetNotFound(*id));
+                        }
+                    }
+                    return Err(LedgerError::AssetNotFound(missing[0]));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let mut cache = self.assets.write().await;
+            for row in rows {
+                cache.entry(row.id).or_insert_with(|| Arc::new(row));
+            }
+        }
+        let cache = self.assets.read().await;
+        ids.iter()
+            .map(|id| {
+                cache
+                    .get(id)
+                    .map(Arc::clone)
+                    .ok_or(LedgerError::AssetNotFound(*id))
+            })
+            .collect()
     }
 
     /// List every registered asset.
@@ -148,9 +217,7 @@ impl Ledger {
         let mut seen: Vec<AssetId> = envelope.creates().iter().map(|p| p.asset()).collect();
         seen.sort();
         seen.dedup();
-        for asset in &seen {
-            self.asset_by_id(asset).await?;
-        }
+        self.assets_by_id(&seen).await?;
         Ok(())
     }
 }

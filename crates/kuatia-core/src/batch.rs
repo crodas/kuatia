@@ -6,13 +6,14 @@
 //! cannot be one batch. The spend would resolve against the committed live
 //! set, which does not hold the funding posting yet.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use kuatia_types::internals;
 use kuatia_types::internals::{Cent, OverflowError};
-use kuatia_types::{AccountId, AssetId, Posting, PostingId};
+use kuatia_types::{AccountId, Amount, AssetId, Direction, Posting, PostingId};
 
 use crate::validate::Plan;
 
@@ -55,15 +56,20 @@ impl From<OverflowError> for BatchOverlayError {
 /// earlier leg delivered. Every consumed posting still names a posting the
 /// commit transaction wrote first.
 ///
-/// The maps are ordered rather than hashed because a transfer id is the hash
-/// of its envelope. Candidate order decides which postings a selection
-/// consumes, so an unordered iteration would make the id depend on the memory
-/// layout.
+/// The two candidate maps are ordered rather than hashed because a transfer id
+/// is the hash of its envelope. Candidate order decides which postings a
+/// selection consumes, so an unordered iteration would make the id depend on
+/// the memory layout.
 #[derive(Debug, Clone, Default)]
 pub struct BatchOverlay {
     created: BTreeMap<PostingId, Posting>,
     consumed: BTreeSet<PostingId>,
-    deltas: BTreeMap<(AccountId, AssetId), Cent>,
+    /// The magnitude the batch has already consumed, per account, asset and
+    /// side. [`widen`](Self::widen) is what it is for.
+    ///
+    /// Hashed where the other two are ordered, because nothing iterates it. It
+    /// is read by one key at a time, so no transfer id depends on its order.
+    spent: HashMap<(AccountId, AssetId, Direction), Cent>,
 }
 
 impl BatchOverlay {
@@ -80,11 +86,10 @@ impl BatchOverlay {
     ///
     /// # Errors
     ///
-    /// Fails when a consumed id is in neither place, because the resulting
-    /// balance view would overstate what the account holds.
+    /// Fails when a consumed id is in neither place, because the candidate set
+    /// would then keep offering a posting the batch already spent.
     pub fn absorb(&mut self, plan: &Plan, from_store: &[Posting]) -> Result<(), BatchOverlayError> {
         for posting in &plan.postings_to_create {
-            self.fold(posting, Sign::Credit)?;
             self.created.insert(posting.id, posting.clone());
         }
 
@@ -93,13 +98,43 @@ impl BatchOverlay {
                 .iter()
                 .find(|p| p.id == *id)
                 .or_else(|| self.created.get(id))
-                .ok_or(BatchOverlayError::ConsumedPostingMissing(*id))?
-                .clone();
-            self.fold(&posting, Sign::Debit)?;
-            self.consumed.insert(*id);
+                .ok_or(BatchOverlayError::ConsumedPostingMissing(*id))?;
+            self.consumed.insert(posting.id);
+            let key = (posting.owner, posting.asset(), posting.direction());
+            let running = match self.spent.get(&key) {
+                Some(sum) => sum.checked_add(internals::magnitude(&posting.amount))?,
+                None => internals::magnitude(&posting.amount),
+            };
+            self.spent.insert(key, running);
         }
 
         Ok(())
+    }
+
+    /// `net` plus the magnitude this batch has already consumed on the same
+    /// account, asset and side.
+    ///
+    /// A narrowed store read answers the shortest prefix of the largest legs
+    /// that covers what it is asked for, and
+    /// [`candidates`](Self::candidates) then drops the legs the batch already
+    /// spent. A prefix that covered `net` exactly could lose a leg that way and
+    /// leave selection short of a net the account can in fact pay. Asking for
+    /// this much instead keeps the prefix long enough: it covers
+    /// `net + spent`, the drop takes at most `spent` out of it, and what
+    /// remains still covers `net`. The legs the batch created only ever reduce
+    /// what the store has to supply.
+    pub fn widen(
+        &self,
+        account: AccountId,
+        asset: AssetId,
+        take: Direction,
+        net: &Amount,
+    ) -> Result<Amount, BatchOverlayError> {
+        let Some(spent) = self.spent.get(&(account, asset, take)) else {
+            return Ok(net.clone().into_direction(take));
+        };
+        let widened = internals::magnitude(net).checked_add(*spent)?;
+        Ok(internals::directed(Arc::clone(net.asset()), take, widened))
     }
 
     /// The selection candidates for one `(account, asset)`: what `stored`
@@ -135,28 +170,6 @@ impl BatchOverlay {
         out
     }
 
-    /// The balance to validate the next request against: what the store reports
-    /// plus what the batch has moved so far.
-    ///
-    /// The stored balance alone would refuse the spend that an earlier request
-    /// in the same batch funded, because nothing is committed until the
-    /// transaction applies.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the sum overflows.
-    pub fn balance(
-        &self,
-        account: AccountId,
-        asset: AssetId,
-        stored: Cent,
-    ) -> Result<Cent, BatchOverlayError> {
-        match self.deltas.get(&(account, asset)) {
-            Some(delta) => Ok(stored.checked_add(*delta)?),
-            None => Ok(stored),
-        }
-    }
-
     /// The posting behind a consumed id that the batch itself created.
     ///
     /// The loader cannot fetch it: nothing the batch creates reaches the store
@@ -169,27 +182,6 @@ impl BatchOverlay {
     pub fn is_consumed(&self, id: &PostingId) -> bool {
         self.consumed.contains(id)
     }
-
-    fn fold(&mut self, posting: &Posting, sign: Sign) -> Result<(), BatchOverlayError> {
-        let value = internals::cent(&posting.amount);
-        let signed = match sign {
-            Sign::Credit => value,
-            Sign::Debit => value.checked_neg()?,
-        };
-        let key = (posting.owner, posting.asset());
-        let running = match self.deltas.remove(&key) {
-            Some(sum) => sum.checked_add(signed)?,
-            None => signed,
-        };
-        self.deltas.insert(key, running);
-        Ok(())
-    }
-}
-
-/// Which side of the envelope a posting folds in on.
-enum Sign {
-    Credit,
-    Debit,
 }
 
 #[cfg(test)]
@@ -199,7 +191,8 @@ mod tests {
     use std::sync::Arc;
 
     fn money(value: i64) -> Amount {
-        Amount::from((value, Arc::new(Asset::new(AssetId::new(1), "TEST", "$", 2))))
+        Amount::try_from((value, Arc::new(Asset::new(AssetId::new(1), "TEST", "$", 2))))
+            .expect("a non-negative test amount")
     }
 
     fn usd() -> AssetId {
@@ -214,8 +207,7 @@ mod tests {
     }
 
     fn posting(transfer: u8, index: u16, owner: i64, value: i64) -> Posting {
-        Posting::from_signed(pid(transfer, index), AccountId::new(owner), &money(value))
-            .expect("a test value fits the backing")
+        Posting::new(pid(transfer, index), AccountId::new(owner), money(value))
     }
 
     fn plan(create: Vec<Posting>, deactivate: Vec<PostingId>) -> Plan {
@@ -261,7 +253,7 @@ mod tests {
     /// so at the end of the batch it is neither a candidate nor double
     /// counted.
     #[test]
-    fn a_posting_created_then_consumed_is_spent_and_nets_to_zero() {
+    fn a_posting_created_then_consumed_leaves_the_candidate_set() {
         let funded = posting(1, 0, 7, 100);
         let mut overlay = BatchOverlay::new();
         overlay
@@ -273,42 +265,39 @@ mod tests {
 
         assert!(overlay.is_consumed(&funded.id));
         assert!(overlay.candidates(AccountId::new(7), usd(), &[]).is_empty());
-        assert_eq!(
-            overlay
-                .balance(AccountId::new(7), usd(), Cent::ZERO)
-                .unwrap(),
-            Cent::ZERO
-        );
-        assert_eq!(
-            overlay
-                .balance(AccountId::new(8), usd(), Cent::ZERO)
-                .unwrap(),
-            internals::cent(&money(100))
-        );
     }
 
+    /// A narrowed read asks for the net plus what the batch already spent, so
+    /// the prefix stays long enough to survive `candidates` dropping a leg.
     #[test]
-    fn the_balance_view_adds_the_batch_delta_to_the_stored_balance() {
+    fn widen_adds_what_the_batch_spent_on_that_side() {
+        let stored = posting(1, 0, 7, 100);
         let mut overlay = BatchOverlay::new();
         overlay
-            .absorb(&plan(vec![posting(1, 0, 7, 100)], vec![]), &[])
+            .absorb(
+                &plan(vec![], vec![stored.id]),
+                std::slice::from_ref(&stored),
+            )
             .unwrap();
 
-        let stored = internals::cent(&money(25));
-        assert_eq!(
-            overlay.balance(AccountId::new(7), usd(), stored).unwrap(),
-            internals::cent(&money(125))
-        );
-    }
+        let net = money(60);
+        let widened = overlay
+            .widen(AccountId::new(7), usd(), Direction::Credit, &net)
+            .unwrap();
+        assert_eq!(widened.minor_units(), 160);
+        assert_eq!(widened.direction(), Direction::Credit);
 
-    #[test]
-    fn an_untouched_key_reports_the_stored_balance() {
-        let overlay = BatchOverlay::new();
-        let stored = internals::cent(&money(42));
-        assert_eq!(
-            overlay.balance(AccountId::new(7), usd(), stored).unwrap(),
-            stored
-        );
+        // The other side, the other account and the other asset each spent
+        // nothing, so each asks for the net alone.
+        for (account, asset, take) in [
+            (AccountId::new(7), usd(), Direction::Debit),
+            (AccountId::new(8), usd(), Direction::Credit),
+            (AccountId::new(7), AssetId::new(2), Direction::Credit),
+        ] {
+            let untouched = overlay.widen(account, asset, take, &net).unwrap();
+            assert_eq!(untouched.minor_units(), 60);
+            assert_eq!(untouched.direction(), take);
+        }
     }
 
     #[test]

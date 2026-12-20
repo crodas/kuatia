@@ -55,7 +55,7 @@ pub struct Transfer {
     ///
     /// It is the real commit instant and never a chosen one: the ledger
     /// refuses a value that falls at or below a balance cache point that
-    /// already exists, because such a row would never be folded (ADR-0037).
+    /// already exists, because such a row would never be folded (ADR-0030).
     /// This is not [`value_date`](Self::value_date), which is the business day
     /// an entry takes effect and bounds no read of the cache.
     #[serde(default)]
@@ -182,7 +182,7 @@ impl TransferBuilder {
             }
         };
         match amount.try_into() {
-            Ok(amount) if amount.is_positive() => {
+            Ok(amount) if amount.direction().is_credit() && !amount.is_zero() => {
                 self.transfer.movements.push(Movement { from, to, amount })
             }
             Ok(amount) => self.remember(TransferError::NonPositiveAmount(amount)),
@@ -258,7 +258,7 @@ impl TransferBuilder {
     ///
     /// The ledger refuses a value that falls at or below a balance cache point
     /// an involved account already holds, because such a row would sit behind
-    /// a watermark and no balance read would ever fold it (ADR-0037). So an
+    /// a watermark and no balance read would ever fold it (ADR-0030). So an
     /// import runs before the reads that build those points, or into a fresh
     /// ledger.
     pub fn created_at(mut self, created_at: i64) -> Self {
@@ -337,16 +337,38 @@ mod tests {
         assert!(matches!(error, TransferError::Amount(_)));
     }
 
+    /// A movement of nothing names no transfer, and a negative value is not an
+    /// amount at all, so the two are refused at different points: one by this
+    /// builder and one by the conversion that never reaches it.
     #[test]
     fn an_amount_that_is_not_positive_is_refused() {
         let usd = usd();
-        for value in ["0.00", "-1.00"] {
-            let error = TransferBuilder::new()
-                .transfer(1, 2, (value, &usd))
-                .build()
-                .expect_err("only a positive amount names a transfer");
-            assert!(matches!(error, TransferError::NonPositiveAmount(_)));
-        }
+        let zero = TransferBuilder::new()
+            .transfer(1, 2, ("0.00", &usd))
+            .build()
+            .expect_err("only a positive amount names a transfer");
+        assert!(matches!(zero, TransferError::NonPositiveAmount(_)));
+
+        let negative = TransferBuilder::new()
+            .transfer(1, 2, ("-1.00", &usd))
+            .build()
+            .expect_err("a negative value is not an amount");
+        assert!(matches!(
+            negative,
+            TransferError::Amount(AmountError::NegativeMagnitude { .. })
+        ));
+    }
+
+    /// A debit amount reaches the builder only when a caller hands one over
+    /// already built, because no conversion makes one.
+    #[test]
+    fn a_debit_amount_names_no_movement() {
+        let usd = usd();
+        let error = TransferBuilder::new()
+            .transfer(1, 2, Amount::try_from((100, &usd)).unwrap().into_debit())
+            .build()
+            .expect_err("a movement states its direction by its two accounts");
+        assert!(matches!(error, TransferError::NonPositiveAmount(_)));
     }
 
     #[test]

@@ -19,11 +19,20 @@ use kuatia::ledger::{Ledger, MAX_BATCH_TRANSFERS};
 use kuatia::mem_store::InMemoryStore;
 use kuatia_core::*;
 
+/// A balance as a signed figure, so a net debit reads negative.
+/// [`Amount::minor_units`] is a magnitude now, so a fixture that means "net
+/// debit 50" has to say which way it points, and this is where it says it.
+fn net(amount: &Amount) -> i128 {
+    kuatia_core::internals::signed(amount).minor_units()
+}
+
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        .expect("a non-negative test amount")
 }
 
 fn usd() -> AssetId {
@@ -93,10 +102,7 @@ async fn a_batch_funds_an_account_and_spends_from_it() {
     );
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 0);
     assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 100);
-    assert_eq!(
-        ledger.balance(99, &usd()).await.unwrap().minor_units(),
-        -100
-    );
+    assert_eq!(net(&ledger.balance(99, &usd()).await.unwrap()), -100);
 }
 
 /// The same two movements in one transfer are simultaneous, so the payment has

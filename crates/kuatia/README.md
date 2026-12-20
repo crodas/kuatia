@@ -56,8 +56,9 @@ Every commit is **atomic**, in one store transaction:
 - `commit_envelope(envelope)`: the one commit path. It validates against loaded
   state in the pure core, then calls `store.commit_envelope(..)`. That one
   transaction spends the consumed postings, inserts the created ones, stores the
-  transfer and appends the committed event. It also re-checks double-spend,
-  freeze/close, and the balance floor and ceiling inside that same transaction.
+  transfer and appends the committed event. It also re-checks double-spend and
+  freeze/close inside that same transaction, and it reads no balance
+  (ADR-0034).
 - `reverse(id)`: builds a reversal envelope and runs the same path.
 
 A domain refusal (double-spend, frozen, closed, overdraft) comes back as a typed
@@ -101,14 +102,13 @@ let receipts = run_transfers(&ledger, &[
 
 ## Examples
 
-`quickstart`, `turnover` and `clearing_account` run on the in-memory store, so
+`quickstart` and `turnover` run on the in-memory store, so
 they need no feature and no database:
 
 ```sh
 cargo run -p kuatia --example quickstart          # register, fund, pay
 cargo run -p kuatia --example exchange            # a Bitcoin desk: custody, treasury, trades
 cargo run -p kuatia --example turnover            # the gross flow, and the normal side
-cargo run -p kuatia --example clearing_account    # a balance bounded at exactly zero
 ```
 
 The rest in [`examples/`](examples/) open a real SQLite-backed ledger with
@@ -118,7 +118,7 @@ The rest in [`examples/`](examples/) open a real SQLite-backed ledger with
 cargo run -p kuatia --features sqlite --example create_accounts   # user/system/external accounts
 cargo run -p kuatia --features sqlite --example fund_and_trade    # fund two assets, then swap
 cargo run -p kuatia --features sqlite --example withdraw          # withdraw out of the ledger
-cargo run -p kuatia --features sqlite --example overdraft         # the three balance bounds
+cargo run -p kuatia --features sqlite --example overdraft         # the two balance bounds
 cargo run -p kuatia --features sqlite --example compaction        # fold a live set into one posting
 cargo run -p kuatia --features sqlite --example inflight_hold     # authorize, confirm, void
 cargo run -p kuatia --features sqlite --example escrow            # per-agreement subaccounts

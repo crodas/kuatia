@@ -323,16 +323,31 @@ struct IssuedView {
 /// Render an amount at the scale and symbol of its own asset, with thousands
 /// separators in the integer part.
 ///
-/// Works from the minor units and the decimals of the asset, and not from any
-/// money type. The ledger hands out amounts, and the integer behind one is the
-/// only number a presentation layer needs.
+/// A debit prints with a minus, because a reader of a balance sheet expects one
+/// there. The amount carries no sign, so the direction is what decides it.
 fn fmt_amount(amount: &Amount) -> MoneyView {
+    let negative = amount.direction().is_debit();
+    MoneyView {
+        text: format!(
+            "{}{}",
+            if negative { "-" } else { "" },
+            fmt_magnitude(amount).text
+        ),
+        negative,
+    }
+}
+
+/// The magnitude alone. The column of an entry cell already carries its
+/// direction, so a minus sign there would read as a second one against it.
+fn fmt_magnitude(amount: &Amount) -> MoneyView {
     let decimals = usize::from(amount.asset().decimals);
-    let units = amount.minor_units();
-    let negative = units < 0;
 
     // Left-pad so a value smaller than one unit still has an integer digit.
-    let digits = format!("{:0>width$}", units.unsigned_abs(), width = decimals + 1);
+    let digits = format!(
+        "{:0>width$}",
+        amount.minor_units().unsigned_abs(),
+        width = decimals + 1
+    );
     let split = digits.len() - decimals;
     let grouped = group_thousands(&digits[..split]);
     let body = if decimals == 0 {
@@ -341,18 +356,8 @@ fn fmt_amount(amount: &Amount) -> MoneyView {
         format!("{grouped}.{}", &digits[split..])
     };
 
-    let sign = if negative { "-" } else { "" };
     MoneyView {
-        text: format!("{sign}{}{body}", amount.asset().symbol),
-        negative,
-    }
-}
-
-/// The magnitude alone. The column of an entry cell already carries its
-/// direction, so a minus sign there would read as a second one against it.
-fn fmt_magnitude(amount: &Amount) -> MoneyView {
-    MoneyView {
-        text: fmt_amount(amount).text.trim_start_matches('-').to_string(),
+        text: format!("{}{body}", amount.asset().symbol),
         negative: false,
     }
 }

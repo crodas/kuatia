@@ -37,25 +37,25 @@ fn make_account(id: i64, flags: AccountFlags) -> Account {
 /// and an amount compares by asset id, so the metadata here is filler.
 fn money<V>(asset: u32, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((
+    Amount::try_from((
         value,
         Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
     ))
+    .expect("a non-negative test amount")
 }
 
-/// Split a signed test value into the side it lands on and its magnitude, the
-/// way a stored row comes back. The fixtures here state a signed number,
-/// because that is what an amount column keeps.
-fn leg(asset: u32, value: Cent) -> (Side, Amount) {
-    if value.is_negative() {
-        let magnitude = value
-            .checked_neg()
-            .expect("a test value is not the backing minimum");
-        return (Side::Debit, money(asset, magnitude));
-    }
-    (Side::Credit, money(asset, value))
+/// A leg stated with the sign as the direction. Several fixtures here are about
+/// a debit leg, and `-40` reads better than a magnitude beside a direction. It
+/// goes through the integer seam, because a public conversion refuses a
+/// negative.
+fn signed_money(asset: u32, value: impl Into<Cent>) -> Amount {
+    internals::from_signed(
+        Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
+        value.into(),
+    )
 }
 
 fn make_posting(
@@ -65,15 +65,13 @@ fn make_posting(
     asset: u32,
     value: i64,
 ) -> Posting {
-    let (side, amount) = leg(asset, Cent::from(value));
     Posting {
         id: PostingId {
             transfer: TransferId(transfer_hash),
             index,
         },
         owner: AccountId::new(owner),
-        side,
-        amount,
+        amount: signed_money(asset, value),
     }
 }
 
@@ -85,23 +83,21 @@ fn make_posting_sub(
     asset: u32,
     value: i64,
 ) -> Posting {
-    let (side, amount) = leg(asset, Cent::from(value));
     Posting {
         id: PostingId {
             transfer: TransferId(transfer_hash),
             index,
         },
         owner: AccountId::with_sub(owner, sub),
-        side,
-        amount,
+        amount: signed_money(asset, value),
     }
 }
 
 fn make_envelope_with_book(book: BookId) -> (Envelope, TransferId) {
     let t = EnvelopeBuilder::new()
         .creates(vec![
-            NewPosting::new(AccountId::new(1), Side::Credit, money(1, Cent::from(100))),
-            NewPosting::new(AccountId::new(99), Side::Debit, money(1, Cent::from(100))),
+            NewPosting::new(AccountId::new(1), money(1, Cent::from(100))),
+            NewPosting::new(AccountId::new(99), money(1, Cent::from(100)).into_debit()),
         ])
         .book(book)
         .build();
@@ -115,8 +111,8 @@ fn make_envelope_with_book(book: BookId) -> (Envelope, TransferId) {
 fn make_envelope() -> (Envelope, TransferId) {
     let t = EnvelopeBuilder::new()
         .creates(vec![
-            NewPosting::new(AccountId::new(1), Side::Credit, money(1, Cent::from(100))),
-            NewPosting::new(AccountId::new(99), Side::Debit, money(1, Cent::from(100))),
+            NewPosting::new(AccountId::new(1), money(1, Cent::from(100))),
+            NewPosting::new(AccountId::new(99), money(1, Cent::from(100)).into_debit()),
         ])
         .build();
     // Use a fixed TransferId: a store test needs no content address.
@@ -178,7 +174,7 @@ async fn commit_as(
         .creates(
             create
                 .iter()
-                .map(|p| NewPosting::new(p.owner, p.side, p.amount.clone()))
+                .map(|p| NewPosting::new(p.owner, p.amount.clone()))
                 .collect(),
         )
         .book(book)
@@ -252,7 +248,6 @@ async fn commit_record(
                 index: i as u16,
             },
             owner: np.owner,
-            side: np.side,
             amount: np.amount.clone(),
         })
         .collect();
@@ -263,15 +258,17 @@ async fn commit_record(
 // AccountStore tests
 // ---------------------------------------------------------------------------
 
-/// Create an account and retrieve it.
+/// Create an account and retrieve it. A read takes a set, so one account is a
+/// set of one.
 pub async fn create_and_get_account(store: &(impl Store + 'static)) {
     let acc = make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT);
     assert_eq!(store.create_account(acc.clone()).await.unwrap(), 1);
-    let got = store.get_account(&AccountId::new(1)).await.unwrap();
-    assert_eq!(got.id, acc.id);
-    assert_eq!(got.version, 1);
+    let got = store.get_accounts(&[AccountId::new(1)]).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, acc.id);
+    assert_eq!(got[0].version, 1);
     // The balance constraint lives in `flags`; it must survive the round-trip.
-    assert_eq!(got.flags, acc.flags);
+    assert_eq!(got[0].flags, acc.flags);
 }
 
 /// Duplicate account creation lands nothing and reports 0.
@@ -281,27 +278,62 @@ pub async fn create_duplicate_account_reports_zero(store: &(impl Store + 'static
     assert_eq!(store.create_account(acc).await.unwrap(), 0);
 }
 
-/// Get non-existent account returns NotFound.
+/// An absent id fails the whole read, and the error names it. A caller that
+/// asked for a set must not be handed a shorter set and left to work out which
+/// one is missing.
 pub async fn get_missing_account_fails(store: &(impl Store + 'static)) {
-    let err = store.get_account(&AccountId::new(999)).await.unwrap_err();
-    assert!(matches!(err, StoreError::NotFound(_)));
-}
-
-/// Fetch multiple accounts in one call.
-pub async fn get_accounts_batch(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
         .await
         .unwrap();
-    store
-        .create_account(make_account(2, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
+    let err = store
+        .get_accounts(&[AccountId::new(999)])
         .await
-        .unwrap();
-    let accs = store
-        .get_accounts(&[AccountId::new(1), AccountId::new(2)])
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)));
+
+    // One present id does not rescue the read.
+    let err = store
+        .get_accounts(&[AccountId::new(1), AccountId::new(999)])
         .await
-        .unwrap();
-    assert_eq!(accs.len(), 2);
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)));
+}
+
+/// The whole contract a batched read answers to: input order, a repeated id
+/// answered twice, and an empty request answered with nothing.
+///
+/// Order is what every caller of this method leans on. `resolve_snapshots`
+/// builds the account snapshots of an envelope from the rows this returns, and
+/// those snapshots are hashed into the content address, so a backend that
+/// answered in storage order would move every transfer id it ever wrote.
+pub async fn get_accounts_batch(store: &(impl Store + 'static)) {
+    for id in [1, 2, 3] {
+        store
+            .create_account(make_account(id, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
+            .await
+            .unwrap();
+    }
+
+    // Deliberately not ascending, so storage order and input order differ.
+    let ids = [
+        AccountId::new(3),
+        AccountId::new(1),
+        AccountId::new(2),
+        AccountId::new(1),
+    ];
+    let accs = store.get_accounts(&ids).await.unwrap();
+    assert_eq!(accs.len(), ids.len(), "one row per id asked for");
+    assert_eq!(
+        accs.iter().map(|a| a.id).collect::<Vec<_>>(),
+        ids.to_vec(),
+        "a batched read answers in input order, repeats included"
+    );
+
+    assert!(
+        store.get_accounts(&[]).await.unwrap().is_empty(),
+        "an empty request reads nothing and is not an error"
+    );
 }
 
 /// Account history returns all versions.
@@ -379,20 +411,25 @@ pub async fn get_postings_by_account_filters(store: &(impl Store + 'static)) {
     seed_live(store, 200, &[p1, p2, p3]).await;
 
     let all = store
-        .get_postings_by_account(1, None, None, PostingFilter::All)
+        .get_postings_by_account(1, None, PostingScope::All, PostingFilter::All)
         .await
         .unwrap();
     assert_eq!(all.len(), 2);
 
     let filtered = store
-        .get_postings_by_account(1, None, Some(&AssetId::new(1)), PostingFilter::All)
+        .get_postings_by_account(
+            1,
+            None,
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::All,
+        )
         .await
         .unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].amount.minor_units(), 100);
 
     let active = store
-        .get_postings_by_account(1, None, None, PostingFilter::Live)
+        .get_postings_by_account(1, None, PostingScope::All, PostingFilter::Live)
         .await
         .unwrap();
     assert_eq!(active.len(), 2);
@@ -410,14 +447,24 @@ pub async fn get_postings_by_subaccount(store: &(impl Store + 'static)) {
 
     // sub = None spans every subaccount of base id 1.
     let all = store
-        .get_postings_by_account(1, None, Some(&AssetId::new(1)), PostingFilter::All)
+        .get_postings_by_account(
+            1,
+            None,
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::All,
+        )
         .await
         .unwrap();
     assert_eq!(all.len(), 3);
 
     // sub = Some(0) is the main account only.
     let main_only = store
-        .get_postings_by_account(1, Some(0), Some(&AssetId::new(1)), PostingFilter::All)
+        .get_postings_by_account(
+            1,
+            Some(0),
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::All,
+        )
         .await
         .unwrap();
     assert_eq!(main_only.len(), 1);
@@ -427,7 +474,12 @@ pub async fn get_postings_by_subaccount(store: &(impl Store + 'static)) {
     // sub = Some(7) is that subaccount only; its two postings are never folded
     // into the main account's figure.
     let sub_only = store
-        .get_postings_by_account(1, Some(7), Some(&AssetId::new(1)), PostingFilter::All)
+        .get_postings_by_account(
+            1,
+            Some(7),
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::All,
+        )
         .await
         .unwrap();
     assert_eq!(sub_only.len(), 2);
@@ -439,7 +491,7 @@ pub async fn get_postings_by_subaccount(store: &(impl Store + 'static)) {
 
     // A subaccount that was never used returns nothing.
     let empty = store
-        .get_postings_by_account(1, Some(9), None, PostingFilter::All)
+        .get_postings_by_account(1, Some(9), PostingScope::All, PostingFilter::All)
         .await
         .unwrap();
     assert!(empty.is_empty());
@@ -634,7 +686,7 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
     spend_live(store, 0xB3, &[spent.id]).await;
 
     let live = store
-        .get_postings_by_account(1, None, None, PostingFilter::Live)
+        .get_postings_by_account(1, None, PostingScope::All, PostingFilter::Live)
         .await
         .unwrap();
     let mut ids: Vec<PostingId> = live.iter().map(|p| p.id).collect();
@@ -644,7 +696,7 @@ pub async fn get_postings_by_account_live_filter(store: &(impl Store + 'static))
 
 /// An envelope that consumes a whole live set and creates one posting folds
 /// that set, and one that creates nothing empties it. A compaction of an
-/// account whose postings net to zero is the second shape (ADR-0024). The
+/// account whose postings net to zero is the second shape (ADR-0021). The
 /// store has to apply it like any other commit, so the consumed rows leave the
 /// live index and stay in the immutable one.
 pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'static)) {
@@ -668,8 +720,8 @@ pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'sta
 
     assert_eq!(store.live_posting_count(&account, &asset).await.unwrap(), 0);
     assert_eq!(
-        store.live_balance(&account, &asset).await.unwrap(),
-        money(1, 0)
+        store.live_balances(&[(account, asset)]).await.unwrap(),
+        vec![money(1, 0)]
     );
     for id in [first.id, second.id, third.id] {
         assert_eq!(state_of(store, id).await, PostingState::Spent);
@@ -677,7 +729,7 @@ pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'sta
     // The immutable record still holds every one of them.
     assert_eq!(
         store
-            .get_postings_by_account(72, None, Some(&asset), PostingFilter::All)
+            .get_postings_by_account(72, None, PostingScope::Asset(&asset), PostingFilter::All)
             .await
             .unwrap()
             .len(),
@@ -702,8 +754,8 @@ pub async fn commit_folds_a_live_set_into_one_posting(store: &(impl Store + 'sta
 
     assert_eq!(store.live_posting_count(&account, &asset).await.unwrap(), 1);
     assert_eq!(
-        store.live_balance(&account, &asset).await.unwrap(),
-        money(1, -350)
+        store.live_balances(&[(account, asset)]).await.unwrap(),
+        vec![signed_money(1, -350)]
     );
     assert_eq!(state_of(store, netted.id).await, PostingState::Live);
 }
@@ -752,9 +804,9 @@ pub async fn live_posting_count_counts_one_account_and_asset(store: &(impl Store
     );
 }
 
-/// `live_balance` agrees with a sum of the same live postings in Rust, and
+/// A live balance agrees with a sum of the same live postings in Rust, and
 /// keeps assets and subaccounts apart. This is the differential check on the
-/// backends that push the sum into the database (ADR-0016). The oracle is the
+/// backends that push the sum into the database (ADR-0013). The oracle is the
 /// `get_postings_by_account` plus `Cent::checked_sum` path the ledger used
 /// before.
 pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
@@ -767,8 +819,8 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
     }
 
     assert_eq!(
-        store.live_balance(&account, &asset).await.unwrap(),
-        money(1, 0)
+        store.live_balances(&[(account, asset)]).await.unwrap(),
+        vec![money(1, 0)]
     );
 
     let active = make_posting([0xC7; 32], 0, 70, 1, 900);
@@ -799,30 +851,33 @@ pub async fn live_balance_matches_rust_sum(store: &(impl Store + 'static)) {
             .get_postings_by_account(
                 account.id,
                 Some(account.sub),
-                Some(&asset),
+                PostingScope::Asset(&asset),
                 PostingFilter::Live,
             )
             .await
             .unwrap();
         let expected =
-            Cent::checked_sum(live.iter().map(|p| internals::cent(&p.signed()))).unwrap();
+            Cent::checked_sum(live.iter().map(|p| internals::signed(&p.amount))).unwrap();
         assert_eq!(
-            store.live_balance(&account, &asset).await.unwrap(),
-            money(asset.0, expected),
-            "live_balance disagreed for {account:?} / {asset:?}"
+            store.live_balances(&[(account, asset)]).await.unwrap(),
+            vec![signed_money(asset.0, expected)],
+            "the live balance disagreed for {account:?} / {asset:?}"
         );
     }
 
     assert_eq!(
-        store.live_balance(&account, &asset).await.unwrap(),
-        money(1, 650)
+        store.live_balances(&[(account, asset)]).await.unwrap(),
+        vec![money(1, 650)]
     );
 }
 
-/// The set read answers in input order, and it agrees with the per-key read at
-/// every key, a key with no live posting included. A grouped aggregate returns
-/// no row for an empty group, and that key is zero and not missing.
-pub async fn live_balances_agree_with_the_single_read(store: &(impl Store + 'static)) {
+/// The set read answers in input order and folds each key on its own.
+///
+/// The asset, the subaccount and the account are all part of the key, so a
+/// backend that grouped on too little would answer one key with another's sum.
+/// A grouped aggregate also returns no row at all for an empty group, and that
+/// key must read as zero rather than go missing or shift the rows after it.
+pub async fn live_balances_fold_each_key_on_its_own(store: &(impl Store + 'static)) {
     for id in [1, 2] {
         store.create_asset(seed_asset(id)).await.unwrap();
     }
@@ -846,16 +901,22 @@ pub async fn live_balances_agree_with_the_single_read(store: &(impl Store + 'sta
     ];
     let set = store.live_balances(&keys).await.unwrap();
 
-    assert_eq!(set.len(), keys.len());
-    for ((account, asset), balance) in keys.iter().zip(&set) {
-        assert_eq!(
-            *balance,
-            store.live_balance(account, asset).await.unwrap(),
-            "live_balances disagreed for {account:?} / {asset:?}"
-        );
-    }
-    assert_eq!(set[0], money(2, 77));
-    assert_eq!(set[3], money(1, 0));
+    assert_eq!(set.len(), keys.len(), "one balance per key asked for");
+    assert_eq!(
+        set,
+        vec![
+            money(2, 77),  // account 71, the other asset
+            money(1, 500), // subaccount 9, which the base account must not absorb
+            money(1, 650), // account 71 in asset 1: 900 less 250
+            money(1, 0),   // no live posting at all, so zero and not missing
+        ],
+        "a set read answers in input order, folding each key on its own"
+    );
+
+    assert!(
+        store.live_balances(&[]).await.unwrap().is_empty(),
+        "an empty request reads nothing and is not an error"
+    );
 }
 
 /// A commit indexes its transfer under exactly the `involved` set the caller
@@ -874,7 +935,6 @@ pub async fn commit_indexes_involved_accounts(store: &(impl Store + 'static)) {
         .consumes(vec![consumed])
         .creates(vec![NewPosting::new(
             AccountId::new(8),
-            Side::Credit,
             money(1, Cent::from(100)),
         )])
         .build();
@@ -1342,165 +1402,6 @@ pub async fn commit_atomic_rejects_closed(store: &(impl Store + 'static)) {
     assert!(store.get_transfer(&tid).await.unwrap().is_none());
 }
 
-/// The overdraft floor is strict inside the commit. A projected negative
-/// balance on an account that forbids overdraft is rejected, and nothing is
-/// applied.
-pub async fn commit_atomic_rejects_overdraft(store: &(impl Store + 'static)) {
-    store
-        .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
-        .await
-        .unwrap();
-    let tid = TransferId([0x0D; 32]);
-    // A debit leg on an overdraft-forbidding account drives its projected
-    // balance below zero; the store must refuse it.
-    let create = make_posting(tid.0, 0, 1, 1, -30);
-    let outcome = store
-        .commit_envelope(CommitRequest {
-            transfer_id: tid,
-            consume: &[],
-            create: std::slice::from_ref(&create),
-            record: TransferRecord {
-                envelope: EnvelopeBuilder::new().build(),
-                receipt: Receipt { transfer_id: tid },
-                created_at: 1000,
-                canonical_version: None,
-            },
-            involved: &[AccountId::new(1)],
-            event: committed_event(tid),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        outcome,
-        CommitOutcome::Rejected(CommitRejection::OverdraftExceeded {
-            account,
-            projected,
-            ..
-        }) if account == AccountId::new(1) && projected == Cent::from(-30)
-    ));
-    assert!(store.get_transfer(&tid).await.unwrap().is_none());
-    assert_eq!(state_of(store, create.id).await, PostingState::Missing);
-}
-
-/// The balance ceiling is strict inside the commit, and it is the mirror of the
-/// floor above. A projected positive balance on an account that forbids a
-/// surplus is rejected, and nothing is applied.
-pub async fn commit_atomic_rejects_surplus(store: &(impl Store + 'static)) {
-    store
-        .create_account(make_account(1, AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT))
-        .await
-        .unwrap();
-    let tid = TransferId([0x1E; 32]);
-    let create = make_posting(tid.0, 0, 1, 1, 30);
-    let outcome = store
-        .commit_envelope(CommitRequest {
-            transfer_id: tid,
-            consume: &[],
-            create: std::slice::from_ref(&create),
-            record: TransferRecord {
-                envelope: EnvelopeBuilder::new().build(),
-                receipt: Receipt { transfer_id: tid },
-                created_at: 1000,
-                canonical_version: None,
-            },
-            involved: &[AccountId::new(1)],
-            event: committed_event(tid),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        outcome,
-        CommitOutcome::Rejected(CommitRejection::SurplusExceeded {
-            account,
-            projected,
-            ..
-        }) if account == AccountId::new(1) && projected == Cent::from(30)
-    ));
-    assert!(store.get_transfer(&tid).await.unwrap().is_none());
-    assert_eq!(state_of(store, create.id).await, PostingState::Missing);
-}
-
-/// The clearing rule is re-checked inside the commit transaction, like the
-/// floor and the ceiling. A snapshot-time validation cannot be the only guard:
-/// a concurrent entry could leave value behind between the read and the apply.
-pub async fn commit_atomic_rejects_an_uncleared_balance(store: &(impl Store + 'static)) {
-    store
-        .create_account(make_account(1, AccountFlags::BALANCE_MUST_NET_TO_ZERO))
-        .await
-        .unwrap();
-    let tid = TransferId([0x2F; 32]);
-    let create = make_posting(tid.0, 0, 1, 1, 30);
-    let outcome = store
-        .commit_envelope(CommitRequest {
-            transfer_id: tid,
-            consume: &[],
-            create: std::slice::from_ref(&create),
-            record: TransferRecord {
-                envelope: EnvelopeBuilder::new().build(),
-                receipt: Receipt { transfer_id: tid },
-                created_at: 1000,
-                canonical_version: None,
-            },
-            involved: &[AccountId::new(1)],
-            event: committed_event(tid),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        outcome,
-        CommitOutcome::Rejected(CommitRejection::NotCleared {
-            account,
-            projected,
-            ..
-        }) if account == AccountId::new(1) && projected == Cent::from(30)
-    ));
-    assert!(store.get_transfer(&tid).await.unwrap().is_none());
-    assert_eq!(state_of(store, create.id).await, PostingState::Missing);
-}
-
-/// Value passes through a clearing account inside one entry. A credit in and a
-/// debit out net to zero, so the same transfer that fills it empties it and the
-/// guard stays quiet.
-pub async fn commit_atomic_lets_value_pass_through_a_clearing_account(
-    store: &(impl Store + 'static),
-) {
-    store
-        .create_account(make_account(1, AccountFlags::BALANCE_MUST_NET_TO_ZERO))
-        .await
-        .unwrap();
-    // A balance answers in an asset, so the read below needs the registry row.
-    store.create_asset(seed_asset(1)).await.unwrap();
-    let tid = TransferId([0x3F; 32]);
-    let create = [
-        make_posting(tid.0, 0, 1, 1, 30),
-        make_posting(tid.0, 1, 1, 1, -30),
-    ];
-    let outcome = store
-        .commit_envelope(CommitRequest {
-            transfer_id: tid,
-            consume: &[],
-            create: &create,
-            record: TransferRecord {
-                envelope: EnvelopeBuilder::new().build(),
-                receipt: Receipt { transfer_id: tid },
-                created_at: 1000,
-                canonical_version: None,
-            },
-            involved: &[AccountId::new(1)],
-            event: committed_event(tid),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(outcome, CommitOutcome::Committed(_)));
-    assert_eq!(
-        store
-            .live_balance(&AccountId::new(1), &AssetId::new(1))
-            .await
-            .unwrap(),
-        money(1, 0)
-    );
-}
-
 // ---------------------------------------------------------------------------
 // LedgerTx (the transaction a commit runs in) tests
 // ---------------------------------------------------------------------------
@@ -1572,63 +1473,14 @@ pub async fn tx_spend_live_reports_only_what_it_took(store: &(impl Store + 'stat
     let spent = tx.spend_live(&[live.id, never.id]).await.unwrap();
     drop(tx);
 
-    assert_eq!(spent.len(), 1);
-    assert_eq!(spent[0].id, live.id);
-    assert_eq!(spent[0].owner, AccountId::new(1));
-    assert_eq!(spent[0].asset, AssetId::new(1));
+    assert_eq!(spent, vec![live.id]);
 }
 
-/// A balance read inside the transaction sees the writes of that same
-/// transaction. The sequence checks the floor after it applies the spends and
-/// the creates. A backend that reported the committed balance instead would
-/// approve an overdraft.
-pub async fn tx_live_balance_sees_its_own_writes(store: &(impl Store + 'static)) {
-    store
-        .create_account(seed_account(AccountId::new(1)))
-        .await
-        .unwrap();
-    store.create_asset(seed_asset(1)).await.unwrap();
-
-    let mut tx = store.begin().await.unwrap();
-    let before = tx
-        .live_balance(&AccountId::new(1), &AssetId::new(1))
-        .await
-        .unwrap();
-    tx.create_postings(&[make_posting([0xD5; 32], 0, 1, 1, 90)])
-        .await
-        .unwrap();
-    let after = tx
-        .live_balance(&AccountId::new(1), &AssetId::new(1))
-        .await
-        .unwrap();
-    drop(tx);
-
-    assert_eq!(before, Cent::from(0));
-    assert_eq!(after, Cent::from(90));
-}
-
-/// The lock a transaction takes on an account reports its head version, which
-/// is the version every guard of the sequence reads.
-pub async fn tx_lock_account_reports_the_head(store: &(impl Store + 'static)) {
-    store
-        .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
-        .await
-        .unwrap();
-
-    let mut tx = store.begin().await.unwrap();
-    let locked = tx.lock_account(&AccountId::new(1)).await.unwrap();
-    let absent = tx.lock_account(&AccountId::new(404)).await.unwrap();
-    drop(tx);
-
-    let locked = locked.expect("account 1 was created");
-    assert_eq!(locked.version, 1);
-    assert!(locked.forbids_overdraft());
-    assert!(absent.is_none(), "an unknown account must not resolve");
-}
-
-/// The set form answers in input order, with a hole where an account is
-/// absent. So the sequence can name the id that is missing, and it guesses at
-/// none.
+/// The lock answers in input order, with a hole where an account is absent. So
+/// the sequence can name the id that is missing, and it guesses at none.
+///
+/// It also reports the head: the version a concurrent writer would have to
+/// follow, and the flags the guards read.
 pub async fn tx_lock_accounts_answers_in_input_order(store: &(impl Store + 'static)) {
     store
         .create_account(make_account(1, AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT))
@@ -1649,35 +1501,13 @@ pub async fn tx_lock_accounts_answers_in_input_order(store: &(impl Store + 'stat
     assert!(locked[1].is_none(), "an unknown account must not resolve");
     let first = locked[2].as_ref().expect("account 1 was created");
     assert_eq!(first.id, AccountId::new(1));
-    assert!(first.forbids_overdraft());
-}
+    assert_eq!(first.version, 1, "the lock reports the head version");
+    assert!(first.forbids_overdraft(), "and the flags the guards read");
 
-/// The set form inside the transaction sees that transaction's own writes,
-/// like the single read, and reports zero for a key with no live posting. The
-/// sequence reads every bounded key through it after it applies the postings.
-/// A backend that answered from the committed state would approve an
-/// overdraft.
-pub async fn tx_live_balances_see_their_own_writes(store: &(impl Store + 'static)) {
-    store
-        .create_account(seed_account(AccountId::new(1)))
-        .await
-        .unwrap();
-    for id in [1, 2] {
-        store.create_asset(seed_asset(id)).await.unwrap();
-    }
-
-    let keys = [
-        (AccountId::new(1), AssetId::new(1)),
-        (AccountId::new(1), AssetId::new(2)),
-    ];
     let mut tx = store.begin().await.unwrap();
-    tx.create_postings(&[make_posting([0xD6; 32], 0, 1, 1, 90)])
-        .await
-        .unwrap();
-    let balances = tx.live_balances(&keys).await.unwrap();
+    let none = tx.lock_accounts(&[]).await.unwrap();
     drop(tx);
-
-    assert_eq!(balances, vec![Cent::from(90), Cent::from(0)]);
+    assert!(none.is_empty(), "locking nothing is not an error");
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,7 +1546,7 @@ impl BatchLeg {
             .creates(
                 self.create
                     .iter()
-                    .map(|p| NewPosting::new(p.owner, p.side, p.amount.clone()))
+                    .map(|p| NewPosting::new(p.owner, p.amount.clone()))
                     .collect(),
             )
             .build();
@@ -1849,7 +1679,12 @@ pub async fn commit_batch_chains_a_funded_account(store: &(impl Store + 'static)
     assert_eq!(state_of(store, spend.id).await, PostingState::Live);
     assert!(
         store
-            .get_postings_by_account(1, None, Some(&AssetId::new(1)), PostingFilter::Live)
+            .get_postings_by_account(
+                1,
+                None,
+                PostingScope::Asset(&AssetId::new(1)),
+                PostingFilter::Live
+            )
             .await
             .unwrap()
             .is_empty()
@@ -1987,7 +1822,12 @@ pub async fn commit_batch_replay_moves_no_value(store: &(impl Store + 'static)) 
     assert_eq!(state_of(store, created.id).await, PostingState::Live);
     assert_eq!(
         store
-            .get_postings_by_account(1, None, Some(&AssetId::new(1)), PostingFilter::Live)
+            .get_postings_by_account(
+                1,
+                None,
+                PostingScope::Asset(&AssetId::new(1)),
+                PostingFilter::Live
+            )
             .await
             .unwrap()
             .len(),
@@ -2062,7 +1902,11 @@ pub async fn commit_transition_applies(store: &(impl Store + 'static)) {
         store.commit_transition(next, event).await.unwrap(),
         TransitionOutcome::Applied
     );
-    let account = store.get_account(&AccountId::new(1)).await.unwrap();
+    let account = store
+        .get_accounts(&[AccountId::new(1)])
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(account.version, 2);
     assert!(account.is_frozen());
     assert_eq!(store.get_events_since(0, 10).await.unwrap().len(), 1);
@@ -2094,7 +1938,7 @@ pub async fn commit_transition_idempotent_replay(store: &(impl Store + 'static))
         TransitionOutcome::AlreadyApplied
     );
     assert_eq!(
-        store.get_account(&AccountId::new(1)).await.unwrap().version,
+        store.get_accounts(&[AccountId::new(1)]).await.unwrap()[0].version,
         2
     );
     assert_eq!(store.get_events_since(0, 10).await.unwrap().len(), 1);
@@ -2205,7 +2049,11 @@ pub async fn commit_transition_carries_metadata(store: &(impl Store + 'static)) 
         TransitionOutcome::Applied
     );
 
-    let head = store.get_account(&AccountId::new(1)).await.unwrap();
+    let head = store
+        .get_accounts(&[AccountId::new(1)])
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(head.metadata.get("k").map(Vec::as_slice), Some(&b"v2"[..]));
 
     let history = store.get_account_history(&AccountId::new(1)).await.unwrap();
@@ -2327,7 +2175,7 @@ fn make_asset(id: u32, code: &str, decimals: u8) -> Asset {
 }
 
 /// An asset for a test that only needs one to exist. The code comes from the id
-/// because a code is unique (ADR-0022). A fixed one would collide the moment a
+/// because a code is unique (ADR-0019). A fixed one would collide the moment a
 /// test seeds two assets.
 fn seed_asset(id: u32) -> Asset {
     make_asset(id, &format!("T{id}"), 2)
@@ -2337,8 +2185,43 @@ fn seed_asset(id: u32) -> Asset {
 pub async fn create_and_get_asset(store: &(impl Store + 'static)) {
     let asset = make_asset(1, "USD", 2);
     store.create_asset(asset.clone()).await.unwrap();
-    let got = store.get_asset(&AssetId::new(1)).await.unwrap();
-    assert_eq!(got, asset);
+    let got = store.get_assets(&[AssetId::new(1)]).await.unwrap();
+    assert_eq!(got, vec![asset]);
+}
+
+/// The same contract the account read answers to: input order, a repeated id
+/// answered twice, an empty request answered with nothing.
+///
+/// A balance read turns a stored integer into an amount, and it needs the
+/// precision of the asset to do it. So this read sits inside the balance path
+/// and a per-id loop there would be a round trip per distinct asset.
+pub async fn get_assets_batch(store: &(impl Store + 'static)) {
+    for (id, code, decimals) in [(1u32, "USD", 2u8), (2, "EUR", 2), (3, "BTC", 8)] {
+        store
+            .create_asset(make_asset(id, code, decimals))
+            .await
+            .unwrap();
+    }
+
+    let ids = [
+        AssetId::new(3),
+        AssetId::new(1),
+        AssetId::new(3),
+        AssetId::new(2),
+    ];
+    let got = store.get_assets(&ids).await.unwrap();
+    assert_eq!(got.len(), ids.len(), "one row per id asked for");
+    assert_eq!(
+        got.iter().map(|a| a.id).collect::<Vec<_>>(),
+        ids.to_vec(),
+        "a set read answers in input order, repeats included"
+    );
+    assert_eq!(got[0].decimals, 8, "and each row carries its own precision");
+
+    assert!(
+        store.get_assets(&[]).await.unwrap().is_empty(),
+        "an empty request reads nothing and is not an error"
+    );
 }
 
 /// A register of a known id lands nothing and reports 0. So a caller tells a
@@ -2353,13 +2236,24 @@ pub async fn create_duplicate_asset_reports_zero(store: &(impl Store + 'static))
             .unwrap(),
         0
     );
-    assert_eq!(store.get_asset(&AssetId::new(1)).await.unwrap(), asset);
+    assert_eq!(
+        store.get_assets(&[AssetId::new(1)]).await.unwrap(),
+        vec![asset]
+    );
 }
 
 /// An unregistered asset is NotFound, which is what makes an amount of it
 /// impossible to build rather than silently zero-scaled.
 pub async fn get_missing_asset_fails(store: &(impl Store + 'static)) {
-    let err = store.get_asset(&AssetId::new(999)).await.unwrap_err();
+    store.create_asset(make_asset(1, "USD", 2)).await.unwrap();
+    let err = store.get_assets(&[AssetId::new(999)]).await.unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)));
+
+    // One present id does not rescue the read.
+    let err = store
+        .get_assets(&[AssetId::new(1), AssetId::new(999)])
+        .await
+        .unwrap_err();
     assert!(matches!(err, StoreError::NotFound(_)));
 }
 
@@ -2447,10 +2341,63 @@ pub async fn list_books(store: &(impl Store + 'static)) {
 /// No cache point yet reads back as `None`.
 pub async fn balance_projection_absent_is_none(store: &(impl Store + 'static)) {
     let got = store
-        .get_closest_balance_projection(&AccountId::new(1), &AssetId::new(1), i64::MAX)
+        .get_closest_balance_projections(&[(AccountId::new(1), AssetId::new(1))], i64::MAX)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(got.is_none());
+}
+
+/// The set read answers one key per key asked for, in input order, with `None`
+/// where a key has no cache point at all.
+///
+/// A `None` is a hole and never a missing row: a caller zips its own key list
+/// against the answer, so a short answer would silently shift every key after
+/// the absent one onto the wrong balance.
+pub async fn get_closest_balance_projections_batch(store: &(impl Store + 'static)) {
+    store.create_asset(seed_asset(1)).await.unwrap();
+    store
+        .append_balance_projection(&AccountId::new(1), cache_point(1, 100, 100, 0, 200))
         .await
         .unwrap();
-    assert!(got.is_none());
+    store
+        .append_balance_projection(&AccountId::new(2), cache_point(1, 700, 700, 0, 200))
+        .await
+        .unwrap();
+
+    let keys = [
+        (AccountId::new(2), AssetId::new(1)),
+        (AccountId::new(404), AssetId::new(1)),
+        (AccountId::new(1), AssetId::new(1)),
+    ];
+    let got = store
+        .get_closest_balance_projections(&keys, i64::MAX)
+        .await
+        .unwrap();
+
+    assert_eq!(got.len(), keys.len(), "one answer per key asked for");
+    assert_eq!(
+        got[0].as_ref().map(|p| p.account),
+        Some(AccountId::new(2)),
+        "a set read answers in input order"
+    );
+    assert!(
+        got[1].is_none(),
+        "a key with no cache point is a hole, not a missing row"
+    );
+    assert_eq!(
+        got[2].as_ref().map(|p| p.point.balance.clone()),
+        Some(money(1, 100))
+    );
+
+    assert!(
+        store
+            .get_closest_balance_projections(&[], i64::MAX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an empty request reads nothing and is not an error"
+    );
 }
 
 /// A cache point for `(account, asset)` with the three amounts and a watermark.
@@ -2462,9 +2409,12 @@ fn cache_point(
     watermark: i64,
 ) -> BalanceCachePoint {
     BalanceCachePoint {
-        balance: money(asset, balance),
-        debit_total: money(asset, debit),
-        credit_total: money(asset, credit),
+        // The balance takes its direction from the sign of the figure given.
+        // A turnover points the way its own field names, whatever the caller
+        // wrote, because a turnover never falls and never changes side.
+        balance: signed_money(asset, balance),
+        debit_total: money(asset, debit).into_debit(),
+        credit_total: money(asset, credit).into_credit(),
         watermark,
     }
 }
@@ -2478,9 +2428,10 @@ pub async fn balance_projection_append_and_get_closest(store: &(impl Store + 'st
         .await
         .unwrap();
     let got = store
-        .get_closest_balance_projection(&AccountId::new(1), &AssetId::new(1), i64::MAX)
+        .get_closest_balance_projections(&[(AccountId::new(1), AssetId::new(1))], i64::MAX)
         .await
         .unwrap()
+        .remove(0)
         .unwrap();
     assert_eq!(got.account, AccountId::new(1));
     assert_eq!(got.point.balance.asset_id(), AssetId::new(1));
@@ -2498,11 +2449,23 @@ pub async fn balance_projection_carries_the_turnover(store: &(impl Store + 'stat
         .await
         .unwrap();
     let got = store
-        .get_closest_balance_projection(&AccountId::new(2), &AssetId::new(1), i64::MAX)
+        .get_closest_balance_projections(&[(AccountId::new(2), AssetId::new(1))], i64::MAX)
         .await
         .unwrap()
+        .remove(0)
         .unwrap();
-    assert_eq!(got.point.debit_total, money(1, 900));
+    assert_eq!(
+        got.point.balance,
+        money(1, 250).into_debit(),
+        "a debit balance reads back on the side its own direction column names"
+    );
+    assert_eq!(got.point.balance.minor_units(), 250);
+    assert_eq!(
+        got.point.debit_total,
+        money(1, 900).into_debit(),
+        "a debit turnover reads back pointing the way its column names"
+    );
+    assert_eq!(got.point.debit_total.minor_units(), 900);
     assert_eq!(got.point.credit_total, money(1, 650));
     assert_eq!(got.point.debit_total.asset_id(), AssetId::new(1));
     assert_eq!(got.point.credit_total.asset_id(), AssetId::new(1));
@@ -2520,9 +2483,10 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
         .await
         .unwrap();
     let first = store
-        .get_closest_balance_projection(&acc, &asset, i64::MAX)
+        .get_closest_balance_projections(&[(acc, asset)], i64::MAX)
         .await
         .unwrap()
+        .remove(0)
         .unwrap();
 
     store
@@ -2532,9 +2496,10 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
 
     // As of a time at/after both, the freshest (watermark 400) is returned.
     let latest = store
-        .get_closest_balance_projection(&acc, &asset, 1000)
+        .get_closest_balance_projections(&[(acc, asset)], 1000)
         .await
         .unwrap()
+        .remove(0)
         .unwrap();
     assert!(
         latest.id > first.id,
@@ -2546,18 +2511,20 @@ pub async fn balance_projection_closest_at_or_before_as_of(store: &(impl Store +
     // As of a time between them, the watermark-400 point is excluded (it would
     // cover transfers after as_of), so the watermark-200 point is returned.
     let earlier = store
-        .get_closest_balance_projection(&acc, &asset, 300)
+        .get_closest_balance_projections(&[(acc, asset)], 300)
         .await
         .unwrap()
+        .remove(0)
         .unwrap();
     assert_eq!(earlier.point.balance, money(1, 100));
     assert_eq!(earlier.point.watermark, 200);
 
     // As of before any cache point, none is returned.
     let none = store
-        .get_closest_balance_projection(&acc, &asset, 100)
+        .get_closest_balance_projections(&[(acc, asset)], 100)
         .await
-        .unwrap();
+        .unwrap()
+        .remove(0);
     assert!(none.is_none());
 }
 
@@ -2596,8 +2563,17 @@ macro_rules! store_tests {
             spent_posting_remains_in_immutable_table,
             page_live_postings_walks_every_account,
             get_postings_by_account_live_filter,
+            cover_answers_one_side_only,
+            cover_stops_at_the_first_covering_prefix,
+            cover_orders_a_tie_by_posting_id,
+            cover_answers_everything_when_it_falls_short,
+            cover_crosses_a_backend_page,
+            cover_excludes_a_spent_posting,
+            cover_keeps_its_account_scope,
+            cover_of_a_zero_net_answers_nothing,
+            cover_answers_the_debit_side_in_magnitude_order,
             live_balance_matches_rust_sum,
-            live_balances_agree_with_the_single_read,
+            live_balances_fold_each_key_on_its_own,
             live_posting_count_counts_one_account_and_asset,
             commit_folds_a_live_set_into_one_posting,
             commit_indexes_involved_accounts,
@@ -2619,10 +2595,6 @@ macro_rules! store_tests {
             commit_atomic_double_spend_rejects_and_applies_nothing,
             commit_atomic_rejects_frozen,
             commit_atomic_rejects_closed,
-            commit_atomic_rejects_overdraft,
-        commit_atomic_rejects_surplus,
-            commit_atomic_rejects_an_uncleared_balance,
-            commit_atomic_lets_value_pass_through_a_clearing_account,
             // CommitStore (atomic batch)
             commit_batch_applies_every_request,
             commit_batch_chains_a_funded_account,
@@ -2640,15 +2612,13 @@ macro_rules! store_tests {
             tx_rolls_back_on_drop,
             tx_commit_persists_its_writes,
             tx_spend_live_reports_only_what_it_took,
-            tx_live_balance_sees_its_own_writes,
-            tx_lock_account_reports_the_head,
             tx_lock_accounts_answers_in_input_order,
-            tx_live_balances_see_their_own_writes,
             // EventStore
             append_and_query_events,
             events_sequence_ordering,
             // AssetStore
             create_and_get_asset,
+            get_assets_batch,
             get_asset_by_code,
             create_duplicate_asset_reports_zero,
             get_missing_asset_fails,
@@ -2660,6 +2630,7 @@ macro_rules! store_tests {
             list_books,
             // BalanceProjectionStore
             balance_projection_absent_is_none,
+            get_closest_balance_projections_batch,
             balance_projection_append_and_get_closest,
             balance_projection_carries_the_turnover,
             balance_projection_closest_at_or_before_as_of,
@@ -2676,4 +2647,363 @@ macro_rules! store_tests {
             )+
         }
     };
+}
+
+// ---------------------------------------------------------------------------
+// The cover read
+// ---------------------------------------------------------------------------
+
+/// The net a cover read asks for, built the way resolution builds one: the
+/// direction of the amount is the side to consume, so the two cannot be stated
+/// apart and cannot disagree.
+fn cover_net(take: Direction, asset: u32, net: i64) -> Amount {
+    money(asset, Cent::from(net)).into_direction(take)
+}
+
+/// The prefix cut on the debit side.
+///
+/// Every other cover test asks for the credit side, so the debit side had one
+/// test of its set and none of its cut. The two sides read the same order now,
+/// and this is what says so.
+pub async fn cover_answers_the_debit_side_in_magnitude_order(store: &(impl Store + 'static)) {
+    seed_live(
+        store,
+        0xAA,
+        &[
+            make_posting([0xAA; 32], 0, 41, 1, -100),
+            make_posting([0xAA; 32], 1, 41, 1, -500),
+            make_posting([0xAA; 32], 2, 41, 1, -300),
+        ],
+    )
+    .await;
+
+    let got = store
+        .get_postings_by_account(
+            41,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Debit, 1, 700)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&got),
+        vec![1, 2],
+        "the two largest debit legs cover 700, so the smallest is cut"
+    );
+    assert!(got.iter().all(|p| p.direction().is_debit()));
+}
+
+/// The ids of a read, in the order it answered.
+fn ids_of(postings: &[Posting]) -> Vec<u16> {
+    postings.iter().map(|p| p.id.index).collect()
+}
+
+/// A cover answers one side and never the other.
+///
+/// Selection discards the legs it may not consume, so a read that returns them
+/// hands it rows it is certain to throw away. The account this saves the most
+/// is the one at the boundary of the ledger: it holds debit legs only, so the
+/// credit side of it must answer nothing at all.
+pub async fn cover_answers_one_side_only(store: &(impl Store + 'static)) {
+    seed_live(
+        store,
+        0xA1,
+        &[
+            make_posting([0xA1; 32], 0, 30, 1, 100),
+            make_posting([0xA1; 32], 1, 30, 1, -40),
+            make_posting([0xA1; 32], 2, 30, 1, -70),
+        ],
+    )
+    .await;
+
+    // More than the credit side holds, so the answer is every eligible leg.
+    let credits = store
+        .get_postings_by_account(
+            30,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 1_000)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids_of(&credits), vec![0], "the credit side holds one leg");
+    assert!(
+        credits.iter().all(|p| p.direction().is_credit()),
+        "a read of one side must answer the rows of that side, and not the \
+         right ids for the wrong reason"
+    );
+
+    let debits = store
+        .get_postings_by_account(
+            30,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Debit, 1, 1_000)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&debits),
+        vec![2, 1],
+        "the debit side holds two, largest magnitude first"
+    );
+    assert!(
+        debits.iter().all(|p| p.direction().is_debit()),
+        "a read of one side must answer the rows of that side"
+    );
+
+    seed_live(store, 0xA2, &[make_posting([0xA2; 32], 0, 31, 1, -500)]).await;
+    let none = store
+        .get_postings_by_account(
+            31,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 10)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert!(
+        none.is_empty(),
+        "an account holding debit legs only answers no credit leg"
+    );
+}
+
+/// A cover answers the shortest prefix of the largest legs that reaches the
+/// net, and nothing after it.
+///
+/// Selection takes the largest first and stops once it is covered, so every leg
+/// past that prefix is a row it never looks at.
+pub async fn cover_stops_at_the_first_covering_prefix(store: &(impl Store + 'static)) {
+    seed_live(
+        store,
+        0xA3,
+        &[
+            make_posting([0xA3; 32], 0, 32, 1, 100),
+            make_posting([0xA3; 32], 1, 32, 1, 50),
+            make_posting([0xA3; 32], 2, 32, 1, 20),
+            make_posting([0xA3; 32], 3, 32, 1, 5),
+        ],
+    )
+    .await;
+
+    for (net, expected) in [
+        (60i64, vec![0u16]),
+        (100, vec![0]),
+        (101, vec![0, 1]),
+        (150, vec![0, 1]),
+        (151, vec![0, 1, 2]),
+        (170, vec![0, 1, 2]),
+    ] {
+        let got = store
+            .get_postings_by_account(
+                32,
+                Some(0),
+                PostingScope::Cover(&cover_net(Direction::Credit, 1, net)),
+                PostingFilter::Live,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids_of(&got), expected, "a net of {net}");
+    }
+}
+
+/// Equal magnitudes come back in posting-id order.
+///
+/// This is the one that protects the content address. Selection re-sorts stably
+/// by magnitude, so when the prefix cuts through a group of equal legs the
+/// posting id is what decides which of them an entry consumes. A backend that
+/// ordered a tie by its own storage order would give one intent two transfer
+/// ids.
+pub async fn cover_orders_a_tie_by_posting_id(store: &(impl Store + 'static)) {
+    seed_live(
+        store,
+        0xA4,
+        &[
+            make_posting([0xA4; 32], 2, 33, 1, 50),
+            make_posting([0xA4; 32], 0, 33, 1, 50),
+            make_posting([0xA4; 32], 3, 33, 1, 90),
+            make_posting([0xA4; 32], 1, 33, 1, 50),
+        ],
+    )
+    .await;
+
+    let got = store
+        .get_postings_by_account(
+            33,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 240)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&got),
+        vec![3, 0, 1, 2],
+        "the largest leg, then the equal ones in posting-id order"
+    );
+}
+
+/// Legs that fall short of the net come back whole, never cut.
+///
+/// `InsufficientFunds` reports the sum of every eligible leg, and selection
+/// computes that from the set this answers. A short answer on this path would
+/// understate what the account holds.
+pub async fn cover_answers_everything_when_it_falls_short(store: &(impl Store + 'static)) {
+    seed_live(
+        store,
+        0xA5,
+        &[
+            make_posting([0xA5; 32], 0, 34, 1, 30),
+            make_posting([0xA5; 32], 1, 34, 1, 20),
+            make_posting([0xA5; 32], 2, 34, 1, 10),
+        ],
+    )
+    .await;
+
+    let got = store
+        .get_postings_by_account(
+            34,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 61)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&got),
+        vec![0, 1, 2],
+        "one more than the legs hold, so every leg comes back"
+    );
+}
+
+/// A covering prefix longer than any page a backend reads in.
+///
+/// A cover names a net and never a row count, so the page a backend pages by is
+/// invisible here. Many small legs and a net near their total is the case that
+/// crosses it.
+pub async fn cover_crosses_a_backend_page(store: &(impl Store + 'static)) {
+    let legs: Vec<Posting> = (0..200u16)
+        .map(|i| make_posting([0xA6; 32], i, 35, 1, 10))
+        .collect();
+    seed_live(store, 0xA6, &legs).await;
+
+    let got = store
+        .get_postings_by_account(
+            35,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 1_995)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got.len(),
+        200,
+        "every leg of ten is needed to reach one thousand nine hundred and ninety five"
+    );
+    assert_eq!(ids_of(&got), (0..200u16).collect::<Vec<_>>());
+}
+
+/// A spent leg is no candidate, so the prefix is recomputed from what is left.
+pub async fn cover_excludes_a_spent_posting(store: &(impl Store + 'static)) {
+    let big = make_posting([0xA7; 32], 0, 36, 1, 100);
+    seed_live(
+        store,
+        0xA7,
+        &[
+            big.clone(),
+            make_posting([0xA7; 32], 1, 36, 1, 60),
+            make_posting([0xA7; 32], 2, 36, 1, 40),
+        ],
+    )
+    .await;
+    spend_live(store, 0xA7, &[big.id]).await;
+
+    let got = store
+        .get_postings_by_account(
+            36,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 70)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&got),
+        vec![1, 2],
+        "the largest leg is spent, so the next two cover the net"
+    );
+}
+
+/// A cover stays inside its own account, subaccount and asset (ADR-0020).
+///
+/// The asset comes from the net of the cover and from no second parameter, so
+/// the other asset here holds the larger leg. A read that took the whole live
+/// set would answer that leg first and cover the net with it alone.
+pub async fn cover_keeps_its_account_scope(store: &(impl Store + 'static)) {
+    for id in [1, 2] {
+        store.create_asset(seed_asset(id)).await.unwrap();
+    }
+    seed_live(
+        store,
+        0xA8,
+        &[
+            make_posting_sub([0xA8; 32], 0, 37, 0, 1, 100),
+            make_posting_sub([0xA8; 32], 1, 37, 9, 1, 900),
+            make_posting_sub([0xA8; 32], 2, 37, 0, 2, 900),
+            make_posting([0xA8; 32], 3, 38, 1, 900),
+        ],
+    )
+    .await;
+
+    let got = store
+        .get_postings_by_account(
+            37,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 500)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&got),
+        vec![0],
+        "another subaccount, another asset and another account are all absent"
+    );
+}
+
+/// A net of nothing needs no leg.
+///
+/// Resolution drops a zero net before it reads anything, so this is unreachable
+/// from a commit. It is pinned because the answer must be the same on every
+/// backend rather than whichever leg each one happens to see first.
+pub async fn cover_of_a_zero_net_answers_nothing(store: &(impl Store + 'static)) {
+    seed_live(store, 0xA9, &[make_posting([0xA9; 32], 0, 39, 1, 100)]).await;
+
+    let got = store
+        .get_postings_by_account(
+            39,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Credit, 1, 0)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert!(got.is_empty(), "nothing to cover takes no leg");
+
+    // A zero magnitude is a credit whichever side the caller asked for, so this
+    // read narrows to the credit side rather than the debit one. Nothing
+    // observes that: a zero net truncates to an empty prefix on either side,
+    // and resolution refuses a movement of zero before it builds a cover.
+    let debit_side = store
+        .get_postings_by_account(
+            39,
+            Some(0),
+            PostingScope::Cover(&cover_net(Direction::Debit, 1, 0)),
+            PostingFilter::Live,
+        )
+        .await
+        .unwrap();
+    assert!(debit_side.is_empty(), "nothing to cover takes no leg");
 }

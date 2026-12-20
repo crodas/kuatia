@@ -13,7 +13,7 @@ use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::mem_store::InMemoryStore;
 use kuatia_storage::store::{
     AccountStore, BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, CommitStore,
-    PostingStore, TransferRecord, TransferStore, TransitionOutcome,
+    PostingScope, PostingStore, TransferRecord, TransferStore, TransitionOutcome,
 };
 use kuatia_storage::store_tests::{seed_live, state_of};
 use kuatia_types::*;
@@ -23,12 +23,14 @@ use std::collections::BTreeMap;
 /// and an amount compares by asset id, so the metadata here is filler.
 fn money<V>(asset: u32, value: V) -> Amount
 where
-    Amount: From<(V, std::sync::Arc<Asset>)>,
+    Amount: TryFrom<(V, std::sync::Arc<Asset>)>,
+    <Amount as TryFrom<(V, std::sync::Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((
+    Amount::try_from((
         value,
         std::sync::Arc::new(Asset::new(AssetId::new(asset), "TEST", "$", 2)),
     ))
+    .expect("a non-negative test amount")
 }
 
 fn account(id: i64) -> Account {
@@ -46,15 +48,14 @@ fn account(id: i64) -> Account {
 /// commit that consumed and re-created the same posting id would leave it
 /// spendable again, and a second task could then win as well.
 fn funded() -> Posting {
-    Posting::from_signed(
+    Posting::new(
         PostingId {
             transfer: TransferId([0xAA; 32]),
             index: 0,
         },
         AccountId::new(1),
-        &money(1, 100),
+        money(1, 100),
     )
-    .expect("a test value fits the backing")
 }
 
 /// Many tasks commit transfers at once, and all of them consume the same
@@ -76,17 +77,14 @@ async fn concurrent_commits_spend_a_posting_once() {
         let store = Arc::clone(&store);
         handles.push(tokio::spawn(async move {
             let tid = TransferId([t; 32]);
-            let create = vec![
-                Posting::from_signed(
-                    PostingId {
-                        transfer: tid,
-                        index: 0,
-                    },
-                    AccountId::new(2),
-                    &money(1, 100),
-                )
-                .expect("a test value fits the backing"),
-            ];
+            let create = vec![Posting::new(
+                PostingId {
+                    transfer: tid,
+                    index: 0,
+                },
+                AccountId::new(2),
+                money(1, 100),
+            )];
             let involved = [AccountId::new(1), AccountId::new(2)];
             store
                 .commit_envelope(CommitRequest {
@@ -146,17 +144,14 @@ async fn concurrent_commit_and_transition_do_not_deadlock() {
         let store = Arc::clone(&store);
         tokio::spawn(async move {
             let tid = TransferId([21; 32]);
-            let create = vec![
-                Posting::from_signed(
-                    PostingId {
-                        transfer: tid,
-                        index: 0,
-                    },
-                    AccountId::new(2),
-                    &money(1, 100),
-                )
-                .expect("a test value fits the backing"),
-            ];
+            let create = vec![Posting::new(
+                PostingId {
+                    transfer: tid,
+                    index: 0,
+                },
+                AccountId::new(2),
+                money(1, 100),
+            )];
             let involved = [AccountId::new(1), AccountId::new(2)];
             store
                 .commit_envelope(CommitRequest {
@@ -294,40 +289,35 @@ async fn concurrent_batches_spend_a_posting_once() {
                     first,
                     vec![],
                     vec![
-                        Posting::from_signed(
+                        Posting::new(
                             PostingId {
                                 transfer: first,
                                 index: 0,
                             },
                             AccountId::new(2),
-                            &money(1, 50),
-                        )
-                        .expect("a test value fits the backing"),
-                        Posting::from_signed(
+                            money(1, 50),
+                        ),
+                        Posting::new(
                             PostingId {
                                 transfer: first,
                                 index: 1,
                             },
                             AccountId::new(99),
-                            &money(1, -50),
-                        )
-                        .expect("a test value fits the backing"),
+                            money(1, 50).into_debit(),
+                        ),
                     ],
                 ),
                 Leg::new(
                     second,
                     vec![p.id],
-                    vec![
-                        Posting::from_signed(
-                            PostingId {
-                                transfer: second,
-                                index: 0,
-                            },
-                            AccountId::new(3),
-                            &money(1, 100),
-                        )
-                        .expect("a test value fits the backing"),
-                    ],
+                    vec![Posting::new(
+                        PostingId {
+                            transfer: second,
+                            index: 0,
+                        },
+                        AccountId::new(3),
+                        money(1, 100),
+                    )],
                 ),
             ];
 
@@ -366,7 +356,12 @@ async fn concurrent_batches_spend_a_posting_once() {
 
     // Exactly one batch funded account 2, so the loser's credit is absent.
     let live = store
-        .get_postings_by_account(2, None, Some(&AssetId::new(1)), PostingFilter::Live)
+        .get_postings_by_account(
+            2,
+            None,
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::Live,
+        )
         .await
         .unwrap();
     assert_eq!(live.len(), 1, "the losing batch left a posting behind");
@@ -395,24 +390,22 @@ async fn concurrent_batches_sharing_an_account_do_not_deadlock() {
                         tid,
                         vec![],
                         vec![
-                            Posting::from_signed(
+                            Posting::new(
                                 PostingId {
                                     transfer: tid,
                                     index: 0,
                                 },
                                 AccountId::new(2),
-                                &money(1, 10),
-                            )
-                            .expect("a test value fits the backing"),
-                            Posting::from_signed(
+                                money(1, 10),
+                            ),
+                            Posting::new(
                                 PostingId {
                                     transfer: tid,
                                     index: 1,
                                 },
                                 AccountId::new(99),
-                                &money(1, -10),
-                            )
-                            .expect("a test value fits the backing"),
+                                money(1, 10).into_debit(),
+                            ),
                         ],
                     )
                 })
@@ -433,7 +426,12 @@ async fn concurrent_batches_sharing_an_account_do_not_deadlock() {
     }
 
     let live = store
-        .get_postings_by_account(2, None, Some(&AssetId::new(1)), PostingFilter::Live)
+        .get_postings_by_account(
+            2,
+            None,
+            PostingScope::Asset(&AssetId::new(1)),
+            PostingFilter::Live,
+        )
         .await
         .unwrap();
     assert_eq!(live.len(), 4);

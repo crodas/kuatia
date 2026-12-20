@@ -25,9 +25,11 @@ use kuatia_core::*;
 /// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        .expect("a non-negative test amount")
 }
 
 fn usd() -> AssetId {
@@ -380,13 +382,19 @@ async fn concurrent_overdraft_conserves_value() {
             let _ = h.await.unwrap();
         }
 
-        let mut total = ledger.balance(1, &usd()).await.unwrap().minor_units();
+        // Summed as amounts, not as integers: a debit and a credit are
+        // opposite, so the sum of every balance in play nets to nothing of
+        // its own accord.
+        let mut total = ledger.balance(1, &usd()).await.unwrap();
         for payee in 2..=(1 + PAYEES) {
             total = total
-                .checked_add(ledger.balance(payee, &usd()).await.unwrap().minor_units())
+                .checked_net(&ledger.balance(payee, &usd()).await.unwrap())
                 .unwrap();
         }
-        assert_eq!(total, 0, "value is conserved under concurrent overdraft");
+        assert!(
+            total.is_zero(),
+            "value is conserved under concurrent overdraft, got {total}"
+        );
     }
 }
 
@@ -398,7 +406,7 @@ async fn concurrent_overdraft_conserves_value() {
 /// live set, so the double-spend guard picks one winner and the loser applies
 /// nothing. Either way the balance is untouched: a compaction is balance
 /// neutral, and a lost compaction leaves the postings it meant to fold
-/// (ADR-0024).
+/// (ADR-0021).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_racing_a_spend_conserves_value() {
     for _ in 0..64 {
@@ -441,15 +449,13 @@ async fn compaction_racing_a_spend_conserves_value() {
             "one of the two must win"
         );
 
-        let mut total = 0i128;
-        for id in [1, 2, 99] {
-            total += ledger
-                .balance_exact(id, &usd())
-                .await
-                .unwrap()
-                .minor_units();
+        let mut total = ledger.balance_exact(1, &usd()).await.unwrap();
+        for id in [2, 99] {
+            total = total
+                .checked_net(&ledger.balance_exact(id, &usd()).await.unwrap())
+                .unwrap();
         }
-        assert_eq!(total, 0, "value is conserved");
+        assert!(total.is_zero(), "value is conserved, got {total}");
         assert_eq!(
             ledger.balance_exact(1, &usd()).await.unwrap().minor_units(),
             if spent.is_ok() { 350 } else { 600 },

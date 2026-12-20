@@ -1,7 +1,7 @@
 //! What a read and a compaction cost against the live-set size.
 //!
-//! ADR-0013 claims that a cache point plus a folded tail keeps a balance read
-//! cheap, and ADR-0024 claims that a compaction converges. Neither states a
+//! ADR-0011 claims that a cache point plus a folded tail keeps a balance read
+//! cheap, and ADR-0021 claims that a compaction converges. Neither states a
 //! figure, and both are claims about one number: how many live postings one
 //! `(account, asset)` pair holds.
 
@@ -12,8 +12,8 @@ use criterion::{BatchSize, BenchmarkId, Criterion};
 use kuatia::ledger::ProjectionConfig;
 use kuatia::prelude::*;
 
-/// The payer, which permits overdraft so it mints what it owes and reads no
-/// postings (ADR-0026).
+/// The payer, which permits overdraft so it mints whatever its own credit legs
+/// do not cover (ADR-0034).
 const EXTERNAL: i64 = 99;
 /// The account under measurement, which forbids overdraft so its live set is
 /// what selection reads.
@@ -71,8 +71,9 @@ async fn fund_live_set(ledger: &Arc<Ledger>, usd: &Arc<Asset>, count: usize) {
     }
 }
 
-/// Resolve reads the live set of a floored account and selects greedily.
-/// ADR-0026 calls that pass the hot loop.
+/// Resolve reads the live set of the account that owes a net and selects
+/// greedily. ADR-0034 puts every bound on that pass, so this is the whole cost
+/// of proving an entry correct.
 fn resolve(c: &mut Criterion) {
     let rt = runtime();
     let mut group = c.benchmark_group("resolve");
@@ -96,7 +97,7 @@ fn resolve(c: &mut Criterion) {
 
 /// `balance_exact` is one aggregate over the live set, and `balance` reads the
 /// closest cache point and folds the tail. With no cache point the two do the
-/// same work, which is the baseline the ADR-0013 claim is measured against.
+/// same work, which is the baseline the ADR-0011 claim is measured against.
 fn balance(c: &mut Criterion) {
     let rt = runtime();
     let mut group = c.benchmark_group("balance");
@@ -125,9 +126,9 @@ fn balance(c: &mut Criterion) {
 /// What live postings on *other* accounts cost a per-account read. They must
 /// cost nothing: a balance bounds one account, so it has no business reading
 /// the postings of another. `InMemoryStore` held every live posting in one map
-/// and filtered it, so every live posting in the store was on that path
-/// (ADR-0041). A read moves no value, so this measures in steady state and the
-/// curve carries no drift.
+/// and filtered it, so every live posting in the store was on that path. A read
+/// moves no value, so this measures in steady state and the curve carries no
+/// drift.
 fn balance_beside_other_accounts(c: &mut Criterion) {
     let rt = runtime();
     let mut group = c.benchmark_group("balance/other_accounts");

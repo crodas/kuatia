@@ -9,14 +9,23 @@ use kuatia::mem_store::InMemoryStore;
 use kuatia::workflow::run_transfers;
 use kuatia_core::*;
 
+/// A balance as a signed figure, so a net debit reads negative.
+/// [`Amount::minor_units`] is a magnitude now, so a fixture that means "net
+/// debit 50" has to say which way it points, and this is where it says it.
+fn net(amount: &Amount) -> i128 {
+    kuatia_core::internals::signed(amount).minor_units()
+}
+
 /// An amount of `asset` in minor units. An amount compares by asset id, and the
 /// tests register these same ids. So a row built here is equivalent to one read
 /// back from the registry.
 fn money<V>(asset: AssetId, value: V) -> Amount
 where
-    Amount: From<(V, Arc<Asset>)>,
+    Amount: TryFrom<(V, Arc<Asset>)>,
+    <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
 {
-    Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+    Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        .expect("a non-negative test amount")
 }
 
 fn usd() -> AssetId {
@@ -83,10 +92,7 @@ async fn workflow_happy_path() {
 
     assert_eq!(ledger.balance(1, &usd()).await.unwrap().minor_units(), 40);
     assert_eq!(ledger.balance(2, &usd()).await.unwrap().minor_units(), 60);
-    assert_eq!(
-        ledger.balance(99, &usd()).await.unwrap().minor_units(),
-        -100
-    );
+    assert_eq!(net(&ledger.balance(99, &usd()).await.unwrap()), -100);
 }
 
 /// The second movement overspends and fails. The first one, the deposit, is

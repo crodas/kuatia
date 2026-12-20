@@ -13,10 +13,10 @@ conformance macro, which any backend uses to validate its own implementation.
 | `AccountStore` | Account creation and version reads |
 | `PostingStore` | Posting reads and the live balance |
 | `TransferStore` | Committed transfer reads and queries |
-| `CommitStore` | The atomic commit boundary: `begin` returns the transaction, and `commit_envelope` / `commit_transition` are provided over it (ADR-0015, ADR-0028) |
+| `CommitStore` | The atomic commit boundary: `begin` returns the transaction, and `commit_envelope` / `commit_transition` are provided over it (ADR-0012, ADR-0023) |
 | `EventStore` | Append-only ledger event log (idempotent on a per-transfer dedup key) |
 | `BookStore` | Book (transfer policy scope) persistence |
-| `BalanceProjectionStore` | Append-only balance cache points (ADR-0013) |
+| `BalanceProjectionStore` | Append-only balance cache points (ADR-0011) |
 
 Every posting and account-version write goes through `CommitStore`. It applies
 a whole transfer or a whole transition in one transaction, and it re-checks

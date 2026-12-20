@@ -10,15 +10,19 @@
 //! A backend now opens a transaction and answers small mechanical questions.
 //! [`apply_envelope`], [`apply_batch`] and [`apply_transition`] hold the
 //! sequence, once, over [`LedgerTx`]. The transaction is still the store's, so
-//! a commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0015).
+//! a commit is still one `BEGIN..COMMIT` and still all-or-nothing (ADR-0012).
 //! What moved is who writes the order, not where the atomicity lives.
+//!
+//! The projected balance that paragraph describes is gone. A balance bound is
+//! a rule about which leg an account may create, so the pure core settles it
+//! from the envelope alone. What is left here is the state an envelope cannot
+//! carry: the account head, and whether the rows it spends were live.
 
 use std::collections::HashSet;
 
 use async_trait::async_trait;
 
-use kuatia_types::internals::Cent;
-use kuatia_types::{Account, AccountId, AssetId, Posting, PostingId, Receipt, TransferId};
+use kuatia_types::{Account, AccountId, Posting, PostingId, Receipt, TransferId};
 
 use crate::error::StoreError;
 use crate::events::LedgerEvent;
@@ -26,21 +30,6 @@ use crate::store::{
     BatchOutcome, CommitOutcome, CommitRejection, CommitRequest, TransferRecord, TransitionOutcome,
     TransitionRejection,
 };
-
-/// What a spend took: enough to name the row and the balance it moved.
-///
-/// The amount is deliberately absent. The sequence needs the key alone, and
-/// the claiming delete that reports these rows can name only its own table. So
-/// the asset registry is out of reach there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpentPosting {
-    /// The posting that was removed from the live index.
-    pub id: PostingId,
-    /// The account that owned it.
-    pub owner: AccountId,
-    /// The asset it was denominated in.
-    pub asset: AssetId,
-}
 
 /// One open store transaction, as the set of mechanical steps a commit needs.
 ///
@@ -58,64 +47,32 @@ pub trait LedgerTx: Send {
     /// idempotent. `None` means this id is new to the store.
     async fn transfer_receipt(&mut self, id: &TransferId) -> Result<Option<Receipt>, StoreError>;
 
-    /// The head version of one account, under the pessimistic lock that orders
-    /// two concurrent writers. `None` means no such account.
+    /// The head version of each account, under the pessimistic lock that
+    /// orders two concurrent writers, answered in `ids` order. A `None` is a
+    /// hole where no such account exists, so the caller can name the id that is
+    /// missing and guesses at none.
     ///
     /// The lock is what makes every later read in this transaction a decision
     /// and not a guess. The sequence takes it before it writes anything.
-    async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError>;
-
-    /// The same lock over a whole set, answered in `ids` order so the caller can
-    /// name the id that is missing.
     ///
-    /// A backend that overrides this must take the locks in ascending id order,
-    /// which is what keeps two commits over the same accounts from deadlocking.
-    /// The default inherits that from the caller's sorted set.
+    /// A backend must take the locks in ascending id order, which is what keeps
+    /// two commits over the same accounts from deadlocking against each other.
     async fn lock_accounts(
         &mut self,
         ids: &[AccountId],
-    ) -> Result<Vec<Option<Account>>, StoreError> {
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(self.lock_account(id).await?);
-        }
-        Ok(out)
-    }
+    ) -> Result<Vec<Option<Account>>, StoreError>;
 
-    /// Remove `ids` from the live index and return the rows actually removed.
+    /// Remove `ids` from the live index and return the ids actually removed.
     ///
-    /// The returned set is the single-winner claim: an id that is absent from it
-    /// was already spent, or a concurrent commit took it. The sequence compares
-    /// the two sets rather than trusting a prior read.
-    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError>;
+    /// The returned set is the single-winner claim, and it is the whole proof
+    /// that an account held what the entry spends. An id absent from it was
+    /// already spent, or a concurrent commit took it. The sequence compares the
+    /// two sets rather than trusting a prior read.
+    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<PostingId>, StoreError>;
 
     /// Write `postings` into the immutable record and the live index. A posting
     /// already recorded is left as it is, because the record is append-only.
     async fn create_postings(&mut self, postings: &[Posting]) -> Result<(), StoreError>;
-
-    /// Sum the live postings of one `(account, asset)` inside the transaction.
-    ///
-    /// Called after the spends and the creates are applied, so it reports the
-    /// balance the commit would leave behind.
-    async fn live_balance(
-        &mut self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Cent, StoreError>;
-
-    /// The same sum over a set of keys, answered in `keys` order. A key with no
-    /// live posting is zero and never absent, because the caller reads a bound
-    /// against it either way.
-    async fn live_balances(
-        &mut self,
-        keys: &[(AccountId, AssetId)],
-    ) -> Result<Vec<Cent>, StoreError> {
-        let mut out = Vec::with_capacity(keys.len());
-        for (account, asset) in keys {
-            out.push(self.live_balance(account, asset).await?);
-        }
-        Ok(out)
-    }
 
     /// Store the transfer record and index it under the accounts it involves.
     async fn record_transfer(
@@ -142,8 +99,9 @@ pub trait LedgerTx: Send {
 /// and drops it otherwise, so a rejection applies nothing.
 ///
 /// The order matters. The account locks come before any write, and the spend
-/// is the claim on the consumed postings. The balance bounds are read last,
-/// because only then does the live set hold what the commit would leave.
+/// is the claim on the consumed postings. No balance is read: a bound is a rule
+/// about which leg an account may create, which the pure core decided from the
+/// envelope alone, so the claim on those rows is the only state this needs.
 ///
 /// # Errors
 ///
@@ -158,7 +116,6 @@ pub async fn apply_envelope(
         return Ok(CommitOutcome::AlreadyCommitted(receipt));
     }
 
-    let mut bounded: Vec<Bounded> = Vec::new();
     for (id, locked) in req
         .involved
         .iter()
@@ -172,30 +129,11 @@ pub async fn apply_envelope(
         if account.is_closed() {
             return Ok(CommitOutcome::Rejected(CommitRejection::AccountClosed(*id)));
         }
-        let bounds = Bounded {
-            account: *id,
-            forbids_overdraft: account.forbids_overdraft(),
-            forbids_surplus: account.forbids_surplus(),
-            must_net_to_zero: account.must_net_to_zero(),
-        };
-        if bounds.any() {
-            bounded.push(bounds);
-        }
     }
 
-    // The rows this claim actually took name the accounts and assets whose
-    // balance moved, which is cheaper than a second read for the same answer.
     let spent = tx.spend_live(req.consume).await?;
-    let mut touched: Vec<(AccountId, AssetId)> = spent
-        .iter()
-        .map(|p| (p.owner, p.asset))
-        .chain(req.create.iter().map(|p| (p.owner, p.asset())))
-        .collect();
-    touched.sort();
-    touched.dedup();
-
     if spent.len() != req.consume.len() {
-        let taken: HashSet<PostingId> = spent.iter().map(|p| p.id).collect();
+        let taken: HashSet<PostingId> = spent.into_iter().collect();
         if let Some(missing) = req.consume.iter().find(|id| !taken.contains(id)) {
             return Ok(CommitOutcome::Rejected(CommitRejection::DoubleSpend(
                 *missing,
@@ -204,78 +142,10 @@ pub async fn apply_envelope(
     }
 
     tx.create_postings(req.create).await?;
-
-    // An account with no bound is not read here, which is the whole reason the
-    // loop above kept the flags instead of the account.
-    let bounded_keys: Vec<(Bounded, AssetId)> = bounded
-        .iter()
-        .flat_map(|bounds| {
-            touched
-                .iter()
-                .filter(move |(owner, _)| *owner == bounds.account)
-                .map(move |(_, asset)| (*bounds, *asset))
-        })
-        .collect();
-    let keys: Vec<(AccountId, AssetId)> = bounded_keys
-        .iter()
-        .map(|(bounds, asset)| (bounds.account, *asset))
-        .collect();
-
-    for ((bounds, asset), projected) in bounded_keys.iter().zip(tx.live_balances(&keys).await?) {
-        if let Some(rejection) = bounds.breached(*asset, projected) {
-            return Ok(CommitOutcome::Rejected(rejection));
-        }
-    }
-
     tx.record_transfer(&req.record, req.involved).await?;
     tx.append_event(&req.event).await?;
 
     Ok(CommitOutcome::Committed(req.record.receipt.clone()))
-}
-
-/// The balance bounds of one involved account, kept instead of the account so
-/// an account with no bound is never read in the aggregate below.
-#[derive(Debug, Clone, Copy)]
-struct Bounded {
-    account: AccountId,
-    forbids_overdraft: bool,
-    forbids_surplus: bool,
-    must_net_to_zero: bool,
-}
-
-impl Bounded {
-    /// Whether this account bounds its balance at all.
-    fn any(&self) -> bool {
-        self.forbids_overdraft || self.forbids_surplus || self.must_net_to_zero
-    }
-
-    /// The rejection `projected` earns under these bounds, or `None` when it
-    /// sits inside every one of them.
-    fn breached(&self, asset: AssetId, projected: Cent) -> Option<CommitRejection> {
-        let account = self.account;
-        if self.forbids_overdraft && projected.is_negative() {
-            return Some(CommitRejection::OverdraftExceeded {
-                account,
-                asset,
-                projected,
-            });
-        }
-        if self.forbids_surplus && projected.is_positive() {
-            return Some(CommitRejection::SurplusExceeded {
-                account,
-                asset,
-                projected,
-            });
-        }
-        if self.must_net_to_zero && !projected.is_zero() {
-            return Some(CommitRejection::NotCleared {
-                account,
-                asset,
-                projected,
-            });
-        }
-        None
-    }
 }
 
 /// Apply a whole batch of validated transfers inside `tx`, in the order given.
@@ -357,9 +227,13 @@ pub async fn apply_transition(
     next: &Account,
     event: &LedgerEvent,
 ) -> Result<TransitionOutcome, StoreError> {
-    let current = tx.lock_account(&next.id).await?.ok_or_else(|| {
-        StoreError::Internal(format!("transition: account {:?} missing", next.id))
-    })?;
+    let current = tx
+        .lock_accounts(std::slice::from_ref(&next.id))
+        .await?
+        .remove(0)
+        .ok_or_else(|| {
+            StoreError::Internal(format!("transition: account {:?} missing", next.id))
+        })?;
 
     if current.is_closed() {
         return Ok(TransitionOutcome::Rejected(

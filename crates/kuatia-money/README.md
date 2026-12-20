@@ -33,7 +33,7 @@ backing, and they are deliberately different:
 - `to_storage_bytes` / `from_storage_bytes`: the same bytes with the sign bit
   flipped. This is what the SQLite backend stores. A byte-wise comparison of two
   of them matches the numeric order of the amounts, so an amount column can be
-  ordered and range-filtered. See ADR-0016.
+  ordered and range-filtered. See ADR-0013.
 
 ## Features
 

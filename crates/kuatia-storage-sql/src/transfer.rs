@@ -12,7 +12,7 @@ use crate::row::{deserialize_json, transfer_id_to_hex};
 
 /// Decode the `canonical_version` column, which migration 018 added as
 /// nullable. A row written before it reads as `None`, and the audit walk calls
-/// such a row unverifiable rather than tampered (ADR-0038). The column is
+/// such a row unverifiable rather than tampered (ADR-0031). The column is
 /// `SMALLINT`, so it decodes through `i16` and narrows.
 fn canonical_version_of(row: &sqlx::any::AnyRow) -> Result<Option<u8>, StoreError> {
     let raw: Option<i16> = row
@@ -111,7 +111,7 @@ impl TransferStore for SqlStore {
         // Push every predicate into SQL so the database returns only the
         // requested page, not the whole table (or the account's whole history).
         // This is what bounds the `balance()` tail scan by the watermark
-        // (ADR-0013): `fold_tail` passes `from_ts = Some(watermark + 1)`, and
+        // (ADR-0011): `fold_tail` passes `from_ts = Some(watermark + 1)`, and
         // that lower bound now reaches the DB instead of being applied in Rust
         // after loading everything. Every bound is an `i64`, so they collect into
         // one ordered bind list. The account join is only added when an account

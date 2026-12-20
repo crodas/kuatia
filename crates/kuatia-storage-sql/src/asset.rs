@@ -1,4 +1,6 @@
-//! [`AssetStore`]: the asset registry, stored as JSON `TEXT` (ADR-0020).
+//! [`AssetStore`]: the asset registry, stored as JSON `TEXT` (ADR-0017).
+
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use sqlx::Row;
@@ -8,6 +10,7 @@ use kuatia_storage::store::*;
 use kuatia_types::*;
 
 use crate::SqlStore;
+use crate::posting::MAX_IDS_PER_QUERY;
 use crate::row::{deserialize_json, serialize_json};
 
 #[async_trait]
@@ -29,17 +32,48 @@ impl AssetStore for SqlStore {
         Ok(res.rows_affected())
     }
 
-    async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError> {
-        let row = sqlx::query("SELECT data FROM assets WHERE id = $1")
-            .bind(id.0 as i32)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?
-            .ok_or_else(|| StoreError::NotFound(format!("asset {id:?}")))?;
-        let data: String = row
-            .try_get("data")
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        deserialize_json(&data)
+    /// One statement per chunk, not one per id. A balance read needs the
+    /// precision of every asset it reports in, so this sits inside that path.
+    async fn get_assets(&self, ids: &[AssetId]) -> Result<Vec<Asset>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found: HashMap<AssetId, Asset> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(MAX_IDS_PER_QUERY) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("${}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id, data FROM assets WHERE id IN ({placeholders})");
+            let mut q = sqlx::query(&sql);
+            for id in chunk {
+                q = q.bind(id.0 as i32);
+            }
+            let rows = q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            for row in &rows {
+                let id: i32 = row
+                    .try_get("id")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                let data: String = row
+                    .try_get("data")
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                found.insert(AssetId::new(id as u32), deserialize_json(&data)?);
+            }
+        }
+        // Answered in input order, with the same `NotFound` a per-id lookup
+        // raised, so a repeated id is answered twice and an absent one fails
+        // the whole read.
+        ids.iter()
+            .map(|id| {
+                found
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound(format!("asset {id:?}")))
+            })
+            .collect()
     }
 
     async fn get_asset_by_code(&self, code: &str) -> Result<Option<Asset>, StoreError> {

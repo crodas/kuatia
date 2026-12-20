@@ -1,8 +1,8 @@
 //! Property tests over the pure core.
 //!
 //! `kuatia-core` is deterministic and does no IO, so a property holds over a
-//! generated range as cheaply as a single case holds over one example
-//! (ADR-0042). The branches here are the ones `posting_resolution.rs` flags as
+//! generated range as cheaply as a single case holds over one example. The
+//! branches here are the ones `posting_resolution.rs` flags as
 //! the most worth it: the greedy selection, and the content address.
 
 #![allow(missing_docs)]
@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kuatia_core::{
-    Account, AccountId, Amount, Asset, AssetId, MovementDraft, NewPosting, Posting, PostingId,
-    ResolveError, ResolveInput, Side, Transfer, TransferBuilder, TransferId, allocate,
+    Account, AccountId, Amount, Asset, AssetId, Direction, MovementDraft, NewPosting, Posting,
+    PostingId, ResolveError, ResolveInput, Transfer, TransferBuilder, TransferId, allocate,
     draft_movements, hash::envelope_id, internals, resolve_envelope, validate_and_plan,
 };
 use proptest::prelude::*;
@@ -25,7 +25,7 @@ fn usd() -> Arc<Asset> {
 }
 
 fn money(value: i64) -> Amount {
-    Amount::from((value, usd()))
+    Amount::try_from((value, usd())).expect("a non-negative test amount")
 }
 
 /// A live credit posting of `value`, numbered so two postings of one set never
@@ -37,10 +37,8 @@ fn credit(index: u16, value: i64) -> Posting {
             index,
         },
         AccountId::new(PAYER),
-        Side::Credit,
         money(value),
     )
-    .expect("a generated magnitude is not negative")
 }
 
 /// The payer forbids overdraft, so it must prove it holds what it owes and
@@ -74,18 +72,11 @@ fn resolve(transfer: &Transfer, live: &[Posting]) -> Result<kuatia_core::Envelop
     })
 }
 
-/// The signed sum of an envelope, which conservation says must be zero.
-fn net(envelope: &kuatia_core::Envelope, consumed: &[Posting]) -> i128 {
-    let created: i128 = envelope
-        .creates()
-        .iter()
-        .map(|p| match p.side {
-            Side::Debit => -p.amount.minor_units(),
-            Side::Credit => p.amount.minor_units(),
-        })
-        .sum();
-    let spent: i128 = consumed.iter().map(|p| p.amount.minor_units()).sum();
-    created - spent
+/// Whether an envelope conserves value, asked through the one check the commit
+/// path and the audit walk both use. A property test that folded its own sum
+/// could pass against a weaker rule than the ledger enforces.
+fn conserves(envelope: &kuatia_core::Envelope, consumed: &[Posting]) -> bool {
+    kuatia_core::conservation::check(envelope, consumed) == Ok(Vec::new())
 }
 
 proptest! {
@@ -127,7 +118,7 @@ proptest! {
                 "a created magnitude is never negative"
             );
         }
-        prop_assert_eq!(net(&envelope, &consumed), 0, "the envelope conserves value");
+        prop_assert!(conserves(&envelope, &consumed), "the envelope conserves value");
     }
 
     /// A debit above what the live set holds is refused, and the refusal names
@@ -189,7 +180,7 @@ proptest! {
         let mut balances = HashMap::new();
         balances.insert(
             (AccountId::new(PAYER), AssetId::new(1)),
-            internals::cent(&money(held)),
+            internals::signed(&money(held)),
         );
 
         let consumed: Vec<Posting> = envelope
@@ -207,7 +198,6 @@ proptest! {
             envelope: &envelope,
             consumed_postings: &consumed,
             accounts: &accounts,
-            balances: &balances,
             book: None,
         });
         prop_assert!(plan.is_ok(), "validation refused a resolved envelope: {plan:?}");
@@ -258,23 +248,60 @@ proptest! {
         prop_assert_eq!(envelope_id(&left), envelope_id(&right));
     }
 
-    /// A created posting of no value is still a posting, and a magnitude of
-    /// zero is not negative.
+    /// A magnitude is never negative, whichever way the amount points. That is
+    /// the invariant the whole directed model rests on, so it is asserted over
+    /// both directions.
     #[test]
-    fn a_created_magnitude_is_never_negative(value in 0i64..1_000_000) {
-        let posting = NewPosting::new(AccountId::new(PAYEE), Side::Credit, money(value));
-        prop_assert!(posting.amount.minor_units() >= 0);
+    fn a_magnitude_is_never_negative(value in 0i64..1_000_000) {
+        let credit = NewPosting::new(AccountId::new(PAYEE), money(value));
+        prop_assert!(credit.amount.minor_units() >= 0);
+        prop_assert_eq!(credit.amount.direction(), Direction::Credit);
+
+        let debit = NewPosting::new(AccountId::new(PAYEE), money(value).into_debit());
+        prop_assert!(debit.amount.minor_units() >= 0);
+    }
+
+    /// A debit and a credit of one magnitude come to nothing, and a sum of two
+    /// of one direction keeps it. This is the whole of the arithmetic the
+    /// directed amount exists for.
+    #[test]
+    fn opposite_amounts_net_to_nothing(a in 1i64..1_000_000, b in 1i64..1_000_000) {
+        let credit = money(a);
+        prop_assert!(credit.checked_net(&credit.clone().reversed()).unwrap().is_zero());
+
+        let sum = credit.checked_add(&money(b)).unwrap();
+        prop_assert_eq!(sum.direction(), Direction::Credit);
+        prop_assert_eq!(sum.minor_units(), i128::from(a) + i128::from(b));
+
+        let netted = money(a).into_debit().checked_net(&money(b)).unwrap();
+        prop_assert_eq!(netted.minor_units(), (i128::from(a) - i128::from(b)).abs());
+        // The larger operand keeps its own side, so the magnitude above is not
+        // the whole of the result.
+        let expected = if a > b {
+            Direction::Debit
+        } else {
+            Direction::Credit
+        };
+        prop_assert_eq!(netted.direction(), expected);
+
+        // A debit and a credit refuse to add, whichever way round they come.
+        prop_assert!(money(a).into_debit().checked_add(&money(b)).is_err());
+        prop_assert!(money(a).checked_add(&money(b).into_debit()).is_err());
     }
 }
 
 /// `MovementDraft` is consumed by `resolve_envelope`, so the helper above
 /// rebuilds it per call. This asserts the shape the helper relies on.
 #[test]
-fn a_draft_names_one_debit_per_movement() {
-    let MovementDraft { creates, debits } =
-        draft_movements(&payment(10)).expect("a drafted movement converts");
+fn a_draft_names_one_net_per_movement_on_each_side() {
+    let MovementDraft {
+        creates,
+        debits,
+        credits,
+    } = draft_movements(&payment(10)).expect("a drafted movement converts");
     assert_eq!(creates.len(), 1);
     assert_eq!(debits.len(), 1);
+    assert_eq!(credits.len(), 1);
 }
 
 proptest! {

@@ -1,9 +1,9 @@
 //! A deterministic simulation: fail one step of a commit transaction, then ask
 //! the audit walk whether the store still holds what the ledger claimed.
 //!
-//! ADR-0015 claims that a commit is all-or-nothing, so a crash leaves no
+//! ADR-0012 claims that a commit is all-or-nothing, so a crash leaves no
 //! half-applied state and the library needs no recovery. Nothing tested that
-//! claim. `Ledger::verify` states what a clean store looks like (ADR-0038), so
+//! claim. `Ledger::verify` states what a clean store looks like (ADR-0031), so
 //! it is the oracle a fault injection needs, and this is the other half of that
 //! record.
 //!
@@ -14,6 +14,11 @@
 //!
 //! Deterministic, so a failure reproduces from the step number alone. There is
 //! no random seed and nothing to re-run with.
+//!
+//! The same wrapper counts the reads a commit makes, which is the one way to
+//! assert how often the ledger talks to the store. A timing benchmark cannot:
+//! on a local file a round trip costs little, so a read the ledger should not
+//! make at all disappears into the noise of one that it should.
 
 #![allow(missing_docs)]
 
@@ -22,13 +27,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use kuatia::kuatia_storage::events::{EventStore, LedgerEvent};
-use kuatia::kuatia_storage::tx::{LedgerTx, SpentPosting};
-use kuatia::kuatia_types::internals::Cent;
+use kuatia::kuatia_storage::tx::LedgerTx;
 use kuatia::prelude::*;
 use kuatia::store::{
     AccountStore, AssetStore, BalanceCachePoint, BalanceProjection, BalanceProjectionStore,
-    BookStore, CommitStore, Page, PostingQuery, PostingStore, TransferQuery, TransferRecord,
-    TransferStore,
+    BookStore, CommitStore, Page, PostingQuery, PostingScope, PostingStore, TransferQuery,
+    TransferRecord, TransferStore,
 };
 use kuatia::store_error::StoreError;
 
@@ -47,10 +51,43 @@ fn never_fail(countdown: &Countdown) {
     countdown.store(usize::MAX, Ordering::SeqCst);
 }
 
-/// A store that fails one step of the transaction the commit path runs.
+/// How many times a path read each kind of key. A set read counts once however
+/// many keys it carries, which is the whole point of counting it.
+#[derive(Default)]
+struct Reads {
+    accounts: AtomicUsize,
+    assets: AtomicUsize,
+    projections: AtomicUsize,
+    postings: AtomicUsize,
+}
+
+impl Reads {
+    fn bump(counter: &AtomicUsize) {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn reset(&self) {
+        self.accounts.store(0, Ordering::SeqCst);
+        self.assets.store(0, Ordering::SeqCst);
+        self.projections.store(0, Ordering::SeqCst);
+        self.postings.store(0, Ordering::SeqCst);
+    }
+
+    fn accounts(&self) -> usize {
+        self.accounts.load(Ordering::SeqCst)
+    }
+
+    fn postings(&self) -> usize {
+        self.postings.load(Ordering::SeqCst)
+    }
+}
+
+/// A store that fails one step of the transaction the commit path runs, and
+/// counts the reads that reach it on the way.
 struct FaultyStore {
     inner: InMemoryStore,
     countdown: Countdown,
+    reads: Arc<Reads>,
 }
 
 /// One transaction of a [`FaultyStore`]. Every step asks the shared countdown
@@ -82,12 +119,15 @@ impl LedgerTx for FaultyTx<'_> {
         self.inner.transfer_receipt(id).await
     }
 
-    async fn lock_account(&mut self, id: &AccountId) -> Result<Option<Account>, StoreError> {
+    async fn lock_accounts(
+        &mut self,
+        ids: &[AccountId],
+    ) -> Result<Vec<Option<Account>>, StoreError> {
         self.step()?;
-        self.inner.lock_account(id).await
+        self.inner.lock_accounts(ids).await
     }
 
-    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<SpentPosting>, StoreError> {
+    async fn spend_live(&mut self, ids: &[PostingId]) -> Result<Vec<PostingId>, StoreError> {
         self.step()?;
         self.inner.spend_live(ids).await
     }
@@ -95,15 +135,6 @@ impl LedgerTx for FaultyTx<'_> {
     async fn create_postings(&mut self, postings: &[Posting]) -> Result<(), StoreError> {
         self.step()?;
         self.inner.create_postings(postings).await
-    }
-
-    async fn live_balance(
-        &mut self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Cent, StoreError> {
-        self.step()?;
-        self.inner.live_balance(account, asset).await
     }
 
     async fn record_transfer(
@@ -143,10 +174,8 @@ impl CommitStore for FaultyStore {
 
 #[async_trait]
 impl AccountStore for FaultyStore {
-    async fn get_account(&self, id: &AccountId) -> Result<Account, StoreError> {
-        self.inner.get_account(id).await
-    }
     async fn get_accounts(&self, ids: &[AccountId]) -> Result<Vec<Account>, StoreError> {
+        Reads::bump(&self.reads.accounts);
         self.inner.get_accounts(ids).await
     }
     async fn create_account(&self, account: Account) -> Result<u64, StoreError> {
@@ -169,11 +198,12 @@ impl PostingStore for FaultyStore {
         &self,
         id: i64,
         sub: Option<i64>,
-        asset: Option<&AssetId>,
-        filter: PostingFilter,
+        scope: PostingScope<'_>,
+        state: PostingFilter,
     ) -> Result<Vec<Posting>, StoreError> {
+        Reads::bump(&self.reads.postings);
         self.inner
-            .get_postings_by_account(id, sub, asset, filter)
+            .get_postings_by_account(id, sub, scope, state)
             .await
     }
     async fn get_posting_states(&self, ids: &[PostingId]) -> Result<Vec<PostingState>, StoreError> {
@@ -186,12 +216,11 @@ impl PostingStore for FaultyStore {
     ) -> Result<Vec<Posting>, StoreError> {
         self.inner.page_live_postings(after, limit).await
     }
-    async fn live_balance(
+    async fn live_balances(
         &self,
-        account: &AccountId,
-        asset: &AssetId,
-    ) -> Result<Amount, StoreError> {
-        self.inner.live_balance(account, asset).await
+        keys: &[(AccountId, AssetId)],
+    ) -> Result<Vec<Amount>, StoreError> {
+        self.inner.live_balances(keys).await
     }
     async fn live_posting_count(
         &self,
@@ -244,8 +273,9 @@ impl AssetStore for FaultyStore {
     async fn create_asset(&self, asset: Asset) -> Result<u64, StoreError> {
         self.inner.create_asset(asset).await
     }
-    async fn get_asset(&self, id: &AssetId) -> Result<Asset, StoreError> {
-        self.inner.get_asset(id).await
+    async fn get_assets(&self, ids: &[AssetId]) -> Result<Vec<Asset>, StoreError> {
+        Reads::bump(&self.reads.assets);
+        self.inner.get_assets(ids).await
     }
     async fn get_asset_by_code(&self, code: &str) -> Result<Option<Asset>, StoreError> {
         self.inner.get_asset_by_code(code).await
@@ -277,14 +307,14 @@ impl BalanceProjectionStore for FaultyStore {
     ) -> Result<(), StoreError> {
         self.inner.append_balance_projection(account, point).await
     }
-    async fn get_closest_balance_projection(
+    async fn get_closest_balance_projections(
         &self,
-        account: &AccountId,
-        asset: &AssetId,
+        keys: &[(AccountId, AssetId)],
         as_of: i64,
-    ) -> Result<Option<BalanceProjection>, StoreError> {
+    ) -> Result<Vec<Option<BalanceProjection>>, StoreError> {
+        Reads::bump(&self.reads.projections);
         self.inner
-            .get_closest_balance_projection(account, asset, as_of)
+            .get_closest_balance_projections(keys, as_of)
             .await
     }
 }
@@ -297,10 +327,18 @@ const BOB: i64 = 2;
 /// countdown comes back beside it, because arming a fault is a write to shared
 /// state and `Ledger::new` takes the store by value.
 async fn fixture() -> (Arc<Ledger>, Countdown, Arc<Asset>) {
+    let (ledger, countdown, _, usd) = counting_fixture().await;
+    (ledger, countdown, usd)
+}
+
+/// The same fixture, with the read counter the caller keeps a handle on.
+async fn counting_fixture() -> (Arc<Ledger>, Countdown, Arc<Reads>, Arc<Asset>) {
     let countdown: Countdown = Arc::new(AtomicUsize::new(usize::MAX));
+    let reads: Arc<Reads> = Arc::new(Reads::default());
     let ledger = Arc::new(Ledger::new(FaultyStore {
         inner: InMemoryStore::new(),
         countdown: countdown.clone(),
+        reads: Arc::clone(&reads),
     }));
     let usd = ledger.asset("USD", "$", 2).await.unwrap();
     ledger.create_account(Account::new(EXTERNAL)).await.unwrap();
@@ -314,7 +352,7 @@ async fn fixture() -> (Arc<Ledger>, Countdown, Arc<Asset>) {
         .transfer(EXTERNAL, ALICE, (1000i64, &usd), "float")
         .await
         .unwrap();
-    (ledger, countdown, usd)
+    (ledger, countdown, reads, usd)
 }
 
 fn payment(usd: &Arc<Asset>, amount: i64, reference: &str) -> Transfer {
@@ -339,7 +377,7 @@ async fn steps_in_a_commit() -> usize {
 }
 
 /// A fault at any step of a commit leaves the store exactly as it was. This is
-/// the claim ADR-0015 makes, and the audit walk is what checks it.
+/// the claim ADR-0012 makes, and the audit walk is what checks it.
 #[tokio::test]
 async fn a_fault_at_any_step_leaves_no_half_applied_state() {
     let steps = steps_in_a_commit().await;
@@ -418,7 +456,7 @@ async fn a_commit_after_a_fault_still_applies() {
 
 /// A fault inside a batch applies none of its transfers, including the ones
 /// whose own steps had already run. One transaction covers the whole batch
-/// (ADR-0029), so the guarantee is the same one, over more work.
+/// (ADR-0024), so the guarantee is the same one, over more work.
 #[tokio::test]
 async fn a_fault_inside_a_batch_applies_nothing() {
     let steps = steps_in_a_commit().await;
@@ -485,5 +523,103 @@ async fn the_oracle_reports_a_store_that_is_dirty() {
     assert!(
         !report.is_clean(),
         "the walk missed a posting spent outside a commit"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// How often a commit talks to the store
+// ---------------------------------------------------------------------------
+
+/// One commit reads the accounts it needs one time.
+///
+/// It used to read them three times: once per leg while resolving, again to pin
+/// the snapshots, and again when validation loaded its state. A plain transfer
+/// between two accounts therefore paid four reads. This is the assertion that
+/// keeps it at one, because nothing else can: a round trip against a local file
+/// costs so little that three of them vanish into the noise of a benchmark, and
+/// the cost this change is about is a round trip against a database over a
+/// network.
+#[tokio::test]
+async fn a_commit_reads_its_accounts_once() {
+    let (ledger, _countdown, reads, usd) = counting_fixture().await;
+
+    reads.reset();
+    ledger.commit(payment(&usd, 10, "one-read")).await.unwrap();
+    assert_eq!(
+        reads.accounts(),
+        1,
+        "a commit must read its accounts in one call"
+    );
+}
+
+/// A commit reads postings once for each account that owes a net, and for no
+/// other account.
+///
+/// The read is narrowed to one side and to the legs that cover the net, so the
+/// side an account settles on has to be decided one time. Counting the calls is
+/// what pins that: an account that takes its leg rather than consuming one
+/// reads nothing, and the account at the boundary of the ledger reads its own
+/// side exactly once even though that side holds nothing for it.
+#[tokio::test]
+async fn a_commit_reads_postings_once_per_account_that_owes_a_net() {
+    let (ledger, _countdown, reads, usd) = counting_fixture().await;
+
+    reads.reset();
+    ledger
+        .commit(payment(&usd, 10, "one-posting-read"))
+        .await
+        .unwrap();
+    assert_eq!(
+        reads.postings(),
+        1,
+        "the payer settles a net from its own legs, and the payee takes a leg"
+    );
+
+    reads.reset();
+    ledger
+        .transfer(EXTERNAL, ALICE, (25i64, &usd), "boundary-read")
+        .await
+        .unwrap();
+    assert_eq!(
+        reads.postings(),
+        1,
+        "the boundary account reads the side it may consume, and nothing reads twice"
+    );
+}
+
+/// A batch pays that once per transfer and not once per leg of each.
+#[tokio::test]
+async fn a_batch_reads_the_accounts_of_each_transfer_once() {
+    let (ledger, _countdown, reads, usd) = counting_fixture().await;
+    let transfers: Vec<Transfer> = (0..8)
+        .map(|n| payment(&usd, 1, &format!("batch-{n}")))
+        .collect();
+
+    reads.reset();
+    ledger.commit_all(&transfers).await.unwrap();
+    assert_eq!(
+        reads.accounts(),
+        transfers.len(),
+        "a batch must read the accounts of each transfer in one call"
+    );
+}
+
+/// A pre-resolved envelope reads no accounts while resolving, because it does
+/// not resolve. It must still read them only once: the snapshot backfill and
+/// the load share that read rather than taking one each.
+#[tokio::test]
+async fn committing_a_pre_resolved_envelope_reads_its_accounts_once() {
+    let (ledger, _countdown, reads, usd) = counting_fixture().await;
+    let envelope = ledger
+        .resolve(&payment(&usd, 10, "pre-resolved"))
+        .await
+        .unwrap();
+
+    reads.reset();
+    ledger.commit_envelope(envelope).await.unwrap();
+    assert_eq!(
+        reads.accounts(),
+        1,
+        "the snapshot backfill and the load must share one read"
     );
 }

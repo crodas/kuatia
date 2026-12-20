@@ -2,12 +2,13 @@
 //! applied, so a second run is a no-op.
 
 use kuatia_storage::error::StoreError;
+use sqlx::Row;
 
 use crate::SqlStore;
 use crate::dialect::Dialect;
 
 /// One migration's body. Most are the same DDL on both backends; the ones that
-/// touch a money column cannot be, because the native types differ (ADR-0024).
+/// touch a money column cannot be, because the native types differ (ADR-0013).
 enum Migration {
     /// The same statements on every backend.
     Shared(&'static str),
@@ -38,7 +39,7 @@ impl SqlStore {
     /// columns are text, which keeps a row legible for an audit:
     /// content-addressed ids as hex `TEXT`, JSON payloads as their `TEXT`
     /// serialization. Amounts are stored natively instead, so their DDL differs
-    /// by backend (ADR-0024).
+    /// by backend (ADR-0013).
     ///
     /// On SQLite this first checks that the money functions are installed.
     /// [`install_drivers`](crate::install_drivers) has to run before the pool
@@ -46,15 +47,33 @@ impl SqlStore {
     /// such function" partway through a migration.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         if self.dialect == Dialect::Sqlite {
-            sqlx::query("SELECT kuatia_i128_to_text(kuatia_i128_from_text('1'))")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| {
-                    StoreError::Misconfigured(format!(
-                        "the SQLite money functions are missing on this connection ({e}); call \
-                         kuatia_storage_sql::install_drivers() before connecting the pool"
-                    ))
-                })?;
+            // One statement names every money function, so a missing
+            // installation fails when this prepares. The value is checked as
+            // well, because the direction codes live in Rust, in a PostgreSQL
+            // `CASE` and behind this FFI boundary, and nothing but this
+            // compares the three. A debit of one that does not come back as -1
+            // would otherwise invert every balance in production.
+            let row = sqlx::query(
+                "SELECT kuatia_i128_to_text(kuatia_i128_directed_sum(\
+                   kuatia_i128_abs(kuatia_i128_from_text('-1')), 0)) AS probe",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                StoreError::Misconfigured(format!(
+                    "the SQLite money functions are missing on this connection ({e}); call \
+                     kuatia_storage_sql::install_drivers() before connecting the pool"
+                ))
+            })?;
+            let probe: String = row
+                .try_get("probe")
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if probe != "-1" {
+                return Err(StoreError::Misconfigured(format!(
+                    "the SQLite money functions disagree with Direction: a debit of one summed \
+                     to {probe} instead of -1"
+                )));
+            }
         }
 
         sqlx::query("CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY)")
@@ -140,6 +159,23 @@ impl SqlStore {
             (
                 "018_canonical_version",
                 Migration::Shared(include_str!("migrations/018_canonical_version.sql")),
+            ),
+            (
+                "019_live_cover_index",
+                Migration::Shared(include_str!("migrations/019_live_cover_index.sql")),
+            ),
+            (
+                "020_magnitude_and_direction",
+                Migration::PerDialect {
+                    postgres: include_str!("migrations/020_magnitude_and_direction.postgres.sql"),
+                    sqlite: include_str!("migrations/020_magnitude_and_direction.sqlite.sql"),
+                },
+            ),
+            (
+                "021_live_cover_direction_index",
+                Migration::Shared(include_str!(
+                    "migrations/021_live_cover_direction_index.sql"
+                )),
             ),
         ];
 

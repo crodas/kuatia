@@ -32,14 +32,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // it mints a debit leg for whatever it owes and proves nothing.
     ledger.create_account(Account::new(50)).await?;
 
-    // A clearing or suspense account: the balance must be exactly zero, so
-    // value passes through and settles in none of it. The bound is on the
-    // balance and not on a posting, which is what lets one transfer credit the
-    // account and debit it at once.
-    ledger
-        .create_account(Account::balance_must_net_to_zero(60))
-        .await?;
-
     // A liability: it holds what the ledger owes someone, so it is normally net
     // credited. The flag bounds nothing. It is what makes
     // `balance_in_normal_side` state a positive figure for the account, and a
@@ -61,23 +53,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     ledger.create_account(external).await?;
 
-    // Two combinations are refused, and each says a different thing. The floor
-    // with the ceiling would leave an account unable to hold a posting of
-    // either side. The clearing rule beside a bound is redundant rather than
-    // contradictory: a bound that permits a range could never reject anything
-    // the clearing rule admits.
-    for (id, flags, why) in [
-        (
-            101,
-            AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT | AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT,
-            "the floor with the ceiling",
-        ),
-        (
-            102,
-            AccountFlags::BALANCE_MUST_NET_TO_ZERO | AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT,
-            "the clearing rule with the floor",
-        ),
-    ] {
+    // One combination is refused. The floor with the ceiling forbids both
+    // created legs, so such an account could create no leg at all and could
+    // take part in no entry.
+    for (id, flags, why) in [(
+        101,
+        AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT | AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT,
+        "the floor with the ceiling",
+    )] {
         let mut account = Account::new(id);
         account.flags = flags;
         match ledger.create_account(account).await {

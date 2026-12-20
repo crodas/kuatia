@@ -3,11 +3,11 @@
 //! Formance states a percentage split in Numscript. Here the caller owns the
 //! arithmetic, which means the caller owns the remainder rule, and a remainder
 //! rule chosen twice is two different answers to the same question. This is
-//! that rule, written once (ADR-0043).
+//! that rule, written once (ADR-0033).
 //!
 //! There is no new transfer verb. `allocate` returns the parts and the caller
 //! feeds each one to `TransferBuilder::transfer`, which stays the only verb
-//! (ADR-0025).
+//! (ADR-0022).
 
 use std::error::Error;
 use std::fmt;
@@ -25,9 +25,6 @@ pub enum AllocateError {
     /// Every weight is zero, so no party has a share and the whole amount would
     /// have nowhere to go.
     NoWeight,
-    /// The amount is below zero. A split distributes value, and a negative
-    /// share is a claim against a party rather than a payment to one.
-    NegativeTotal,
     /// The weighted arithmetic left the range of the money backing.
     Overflow,
 }
@@ -37,7 +34,6 @@ impl fmt::Display for AllocateError {
         match self {
             Self::NoParties => write!(f, "an allocation needs at least one party"),
             Self::NoWeight => write!(f, "an allocation needs at least one non-zero weight"),
-            Self::NegativeTotal => write!(f, "an allocation needs an amount at or above zero"),
             Self::Overflow => write!(f, "monetary amount overflow"),
         }
     }
@@ -60,15 +56,13 @@ impl Error for AllocateError {}
 ///
 /// [`AllocateError::NoParties`] on an empty weight list, and
 /// [`AllocateError::NoWeight`] when every weight is zero. Both would otherwise
-/// destroy the amount rather than distribute it.
+/// destroy the amount rather than distribute it. Every part points the way the
+/// total does.
 pub fn allocate(total: &Amount, weights: &[u64]) -> Result<Vec<Amount>, AllocateError> {
     if weights.is_empty() {
         return Err(AllocateError::NoParties);
     }
     let value = total.minor_units();
-    if value < 0 {
-        return Err(AllocateError::NegativeTotal);
-    }
 
     let sum: u128 = weights.iter().map(|w| u128::from(*w)).sum();
     if sum == 0 {
@@ -101,12 +95,15 @@ pub fn allocate(total: &Amount, weights: &[u64]) -> Result<Vec<Amount>, Allocate
         left -= 1;
     }
 
+    // Every part points the way the total does, so a split of a debit hands
+    // back debits and the parts sum to the total rather than against it.
     let asset = total.asset().clone();
+    let direction = total.direction();
     parts
         .into_iter()
         .map(|p| {
             Cent::try_from(p)
-                .map(|value| internals::amount(asset.clone(), value))
+                .map(|value| internals::directed(asset.clone(), direction, value))
                 .map_err(|_| AllocateError::Overflow)
         })
         .collect()
@@ -115,7 +112,7 @@ pub fn allocate(total: &Amount, weights: &[u64]) -> Result<Vec<Amount>, Allocate
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kuatia_types::{Asset, AssetId};
+    use kuatia_types::{Asset, AssetId, Direction};
     use std::sync::Arc;
 
     fn usd() -> Arc<Asset> {
@@ -123,7 +120,7 @@ mod tests {
     }
 
     fn money(value: i64) -> Amount {
-        Amount::from((value, usd()))
+        Amount::try_from((value, usd())).expect("a non-negative test amount")
     }
 
     fn units(parts: &[Amount]) -> Vec<i128> {
@@ -196,12 +193,16 @@ mod tests {
         assert_eq!(allocate(&money(100), &[0, 0]), Err(AllocateError::NoWeight));
     }
 
+    /// A magnitude is never negative, so a debit total splits into debits of
+    /// the same magnitude rather than being refused.
     #[test]
-    fn a_negative_total_is_refused() {
-        assert_eq!(
-            allocate(&money(-100), &[1, 1]),
-            Err(AllocateError::NegativeTotal)
-        );
+    fn a_debit_total_splits_into_debits() {
+        let parts = allocate(&money(100).into_debit(), &[1, 1]).expect("splits");
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            assert_eq!(part.direction(), Direction::Debit);
+            assert_eq!(part.minor_units(), 50);
+        }
     }
 
     #[test]

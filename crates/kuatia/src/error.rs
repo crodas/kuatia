@@ -10,19 +10,18 @@ use std::fmt;
 use kuatia_core::internals::OverflowError;
 use kuatia_core::{
     AccountId, Amount, AmountError, AssetId, BatchOverlayError, BookId, InsufficientFunds,
-    ParseAccountIdError, PostingError, PostingId, ResolveError, TransferError, TransferId,
-    ValidationError,
+    ParseAccountIdError, PostingId, ResolveError, TransferError, TransferId, ValidationError,
 };
 use kuatia_storage::error::StoreError;
 
 /// Unified error type for the async ledger API.
 ///
 /// `Clone`, so a multi-transfer workflow can box the error that triggered its
-/// unwind and still return the real variant to the caller. An
-/// [`OverdraftExceeded`] found at commit stays an [`OverdraftExceeded`], and
-/// does not become a stringified internal fault.
+/// unwind and still return the real variant to the caller. A [`Selection`]
+/// failure found part way through stays one, and does not become a stringified
+/// internal fault.
 ///
-/// [`OverdraftExceeded`]: ValidationError::OverdraftExceeded
+/// [`Selection`]: LedgerError::Selection
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum LedgerError {
@@ -53,11 +52,6 @@ pub enum LedgerError {
     /// positive balance. So such an account could hold no posting of either
     /// sign, and it could take part in no transfer.
     ConflictingBalanceConstraints(AccountId),
-    /// An account named the clearing rule beside a balance constraint. The
-    /// clearing rule permits one balance where a constraint permits a range on
-    /// one side. So the constraint could never reject anything, and a reader
-    /// would still take it for a live rule.
-    RedundantBalanceConstraint(AccountId),
     /// An account-version append did not land. The head was not at
     /// `expected - 1` when the append ran, because a concurrent transition
     /// moved it. Carries the version this call aimed at.
@@ -69,8 +63,6 @@ pub enum LedgerError {
     },
     /// An amount could not be built, or two assets were combined.
     Amount(AmountError),
-    /// A posting could not be built from its side and its magnitude.
-    Posting(PostingError),
     /// A transfer named an amount that is zero or negative. A movement states
     /// a magnitude and the side it lands on carries the direction, so a caller
     /// never writes a negative one.
@@ -124,7 +116,7 @@ pub enum LedgerError {
     /// A supplied commit time falls at or below a balance cache point that this
     /// account already holds. The row would sit behind the watermark, so no
     /// balance read would ever fold it and the two balance reads would disagree
-    /// (ADR-0037).
+    /// (ADR-0030).
     CommitTimeBehindWatermark {
         /// The account whose cache point the time falls behind.
         account: AccountId,
@@ -137,16 +129,6 @@ pub enum LedgerError {
     },
     /// Monetary arithmetic overflow.
     Overflow,
-    /// The loader under-fetched. A balance key `validate_and_plan` reads was
-    /// not loaded. Validation would read an absent key as zero and could
-    /// approve an overdraft, so this fails loudly instead. A bug at the load
-    /// and validate seam, and not a user error. Carries the key that is absent.
-    UnderFetchedState {
-        /// Account whose balance was not loaded.
-        account: AccountId,
-        /// Asset whose balance was not loaded.
-        asset: AssetId,
-    },
     /// A batch carried no transfer. A batch is an atomic unit of work, and an
     /// empty one names none.
     EmptyBatch,
@@ -198,19 +180,13 @@ impl fmt::Display for LedgerError {
             Self::AccountAlreadyExists(id) => write!(f, "account already exists: {id:?}"),
             Self::ConflictingBalanceConstraints(id) => write!(
                 f,
-                "account {id:?} forbids both overdraft and surplus, so it could hold no posting"
-            ),
-            Self::RedundantBalanceConstraint(id) => write!(
-                f,
-                "account {id:?} names the clearing rule beside a balance constraint, so one of \
-                 the two could never reject anything"
+                "account {id:?} forbids both overdraft and surplus, so it could create no leg"
             ),
             Self::AccountVersionConflict { account, expected } => write!(
                 f,
                 "account version conflict for {account:?}: could not append version {expected}"
             ),
             Self::Amount(e) => write!(f, "amount: {e}"),
-            Self::Posting(e) => write!(f, "posting: {e}"),
             Self::NonPositiveAmount(a) => write!(f, "amount must be positive, got {a}"),
             Self::AccountCode(e) => write!(f, "account: {e}"),
             Self::AssetNotFound(id) => write!(f, "asset not registered: {id:?}"),
@@ -253,10 +229,6 @@ impl fmt::Display for LedgerError {
                  of account {account:?} asset {asset:?}"
             ),
             Self::Overflow => write!(f, "monetary amount overflow"),
-            Self::UnderFetchedState { account, asset } => write!(
-                f,
-                "loader under-fetched balance for account {account:?} asset {asset:?}"
-            ),
             Self::EmptyBatch => write!(f, "batch carried no transfer"),
             Self::BatchTooLarge { len, max } => {
                 write!(f, "batch of {len} transfers is over the limit of {max}")
@@ -286,7 +258,6 @@ impl Error for LedgerError {
             Self::Store(e) => Some(e),
             Self::Selection(e) => Some(e),
             Self::Amount(e) => Some(e),
-            Self::Posting(e) => Some(e),
             Self::NonPositiveAmount(_) => None,
             Self::AccountCode(e) => Some(e),
             Self::Overflow => Some(&OverflowError),
@@ -294,12 +265,6 @@ impl Error for LedgerError {
             Self::CompensationFailed { original, .. } => Some(original.as_ref()),
             _ => None,
         }
-    }
-}
-
-impl From<PostingError> for LedgerError {
-    fn from(e: PostingError) -> Self {
-        LedgerError::Posting(e)
     }
 }
 

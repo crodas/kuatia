@@ -18,8 +18,8 @@ use axum::{
 use kuatia::error::LedgerError;
 use kuatia::ledger::Ledger;
 use kuatia_core::{
-    Account, AccountId, Amount, Asset, AssetId, DEFAULT_BOOK, Envelope, NewPosting, Posting,
-    PostingId, PostingState, REFERENCE_KEY, Side, is_compaction,
+    Account, AccountId, Amount, Asset, AssetId, DEFAULT_BOOK, Direction, Envelope, NewPosting,
+    Posting, PostingId, PostingState, REFERENCE_KEY, is_compaction,
 };
 use kuatia_storage::events::{LedgerEvent, LedgerEventKind};
 use kuatia_storage::store::{TransferQuery, TransferRecord};
@@ -313,28 +313,34 @@ fn created_kind(posting: &NewPosting, compaction: bool) -> EntryLineKind {
     match posting.payer {
         _ if compaction => EntryLineKind::Netted,
         Some(_) => EntryLineKind::Receive,
-        None if posting.side.is_debit() => EntryLineKind::Offset,
+        None if posting.amount.direction().is_debit() => EntryLineKind::Offset,
         None => EntryLineKind::Change,
     }
 }
 
 /// The column a line belongs in. Consuming a credit leg takes value out of an
 /// account, and so does creating a debit leg, so both are debits of the entry.
-/// A line's own [`Side`] therefore flips when the entry consumes it.
+/// A line's own direction therefore flips when the entry consumes it.
 ///
 /// The two column totals are equal only as a consequence of per-asset
 /// conservation, which compares the signed sums of the two sides of the
 /// envelope.
-fn entry_side(consumed: bool, side: Side) -> EntrySide {
-    match (consumed, side) {
-        (true, Side::Credit) | (false, Side::Debit) => EntrySide::Debit,
-        (true, Side::Debit) | (false, Side::Credit) => EntrySide::Credit,
+fn entry_side(consumed: bool, direction: Direction) -> EntrySide {
+    match (consumed, direction) {
+        (true, Direction::Credit) | (false, Direction::Debit) => EntrySide::Debit,
+        (true, Direction::Debit) | (false, Direction::Credit) => EntrySide::Credit,
     }
 }
 
-/// Sum one column. Every line carries a magnitude, because the column already
-/// names the direction.
-fn magnitude_sum<'a>(
+/// Sum one column.
+///
+/// One column mixes a consumed credit leg with a created debit leg, so the
+/// lines are normalized to one side before they get here. A strict
+/// `checked_add` is what holds that: a line that kept the direction its posting
+/// carries would cancel the column instead of totalling it, and a deposit's
+/// debit column would come to nothing while `balanced` reported the opposite of
+/// the truth.
+fn quantity_sum<'a>(
     asset: &Arc<Asset>,
     lines: impl Iterator<Item = &'a EntryLineDto>,
 ) -> Result<Amount, ApiError> {
@@ -369,12 +375,14 @@ fn entry_dto(
             ))
         })?;
         lines.push(EntryLineDto {
-            side: entry_side(true, posting.side),
+            side: entry_side(true, posting.amount.direction()),
             kind: EntryLineKind::Spend,
             posting: posting_id(id),
             owner: posting.owner,
             label: account_label(posting.owner),
-            amount: posting.amount.clone(),
+            // The column above names the direction, so the line carries a
+            // quantity. See `quantity_sum`.
+            amount: posting.amount.clone().into_credit(),
             payer: None,
             payer_label: None,
         });
@@ -388,12 +396,12 @@ fn entry_dto(
             index: index as u16,
         };
         lines.push(EntryLineDto {
-            side: entry_side(false, posting.side),
+            side: entry_side(false, posting.amount.direction()),
             kind: created_kind(posting, is_compaction(envelope)),
             posting: posting_id(&id),
             owner: posting.owner,
             label: account_label(posting.owner),
-            amount: posting.amount.clone(),
+            amount: posting.amount.clone().into_credit(),
             payer: posting.payer,
             payer_label: posting.payer.and_then(account_label),
         });
@@ -419,9 +427,9 @@ fn entry_dto(
     for (asset, group) in groups {
         let (debits, credits): (Vec<EntryLineDto>, Vec<EntryLineDto>) =
             group.into_iter().partition(|l| l.side == EntrySide::Debit);
-        let debit_total = magnitude_sum(&asset, debits.iter())?;
-        let credit_total = magnitude_sum(&asset, credits.iter())?;
-        let moved = magnitude_sum(
+        let debit_total = quantity_sum(&asset, debits.iter())?;
+        let credit_total = quantity_sum(&asset, credits.iter())?;
+        let moved = quantity_sum(
             &asset,
             credits.iter().filter(|l| l.kind == EntryLineKind::Receive),
         )?;
@@ -515,15 +523,13 @@ pub async fn overview(state: &AppState) -> Result<OverviewDto, ApiError> {
         .query_transfers(&TransferQuery::default())
         .await?;
 
-    // Total issued per asset = the negative of the external account's balance;
-    // deposits push the offset (negative) side onto External, so its balance
-    // mirrors everything in circulation.
+    // Total issued per asset = the flip of the external account's balance;
+    // deposits push the offset onto External as a debit, so its balance mirrors
+    // everything in circulation and the flip states that as a credit.
     let mut issued = Vec::new();
     for asset in state.assets.iter() {
         let external = state.ledger.balance(&EXTERNAL, asset).await?;
-        let issued_value = external
-            .checked_neg()
-            .map_err(|_| ApiError::internal("overflow"))?;
+        let issued_value = external.reversed();
         if !issued_value.is_zero() {
             issued.push(issued_value);
         }
@@ -682,8 +688,9 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kuatia_core::internals;
     use kuatia_core::{
-        BookId, COMPACTION_KEY, EnvelopeBuilder, Metadata, Receipt, Side, TransferId, ValueDate,
+        BookId, COMPACTION_KEY, EnvelopeBuilder, Metadata, Receipt, TransferId, ValueDate,
     };
 
     fn pyg() -> Arc<Asset> {
@@ -694,31 +701,31 @@ mod tests {
         Arc::new(Asset::new(AssetId::new(2), "USD", "$", 2))
     }
 
+    /// A leg stated with the sign as the direction. The fixtures below are
+    /// about which side a leg landed on, and `-100` reads better than a
+    /// magnitude beside a direction. It goes through the integer seam, because
+    /// a public conversion refuses a negative.
     fn amount(value: i64, asset: &Arc<Asset>) -> Amount {
-        Amount::from((value, Arc::clone(asset)))
+        internals::from_signed(Arc::clone(asset), internals::Cent::from(value))
     }
 
     fn created(owner: i64, value: i64, asset: &Arc<Asset>, payer: Option<i64>) -> NewPosting {
-        let (side, magnitude) =
-            Side::split(&amount(value, asset)).expect("a test value fits the backing");
         NewPosting {
             owner: AccountId::new(owner),
-            side,
-            amount: magnitude,
+            amount: amount(value, asset),
             payer: payer.map(AccountId::new),
         }
     }
 
     fn consumed(owner: i64, value: i64, asset: &Arc<Asset>, index: u16) -> Posting {
-        Posting::from_signed(
+        Posting::new(
             PostingId {
                 transfer: TransferId([index as u8; 32]),
                 index,
             },
             AccountId::new(owner),
-            &amount(value, asset),
+            amount(value, asset),
         )
-        .expect("a test value fits the backing")
     }
 
     fn record(consumes: Vec<PostingId>, creates: Vec<NewPosting>) -> TransferRecord {
@@ -908,6 +915,45 @@ mod tests {
         assert_eq!(asset.credit_total.minor_units(), 28_075_117);
         assert_eq!(asset.moved.minor_units(), 429_153);
         assert!(asset.balanced);
+    }
+
+    /// One column mixes a consumed credit leg with a created debit leg. Those
+    /// point opposite ways on the postings they come from, so a column that
+    /// kept the posting's own direction would cancel instead of totalling. A
+    /// funding entry is the smallest case: both of its lines land in a column
+    /// of their own, and the debit column must read the offset and not nothing.
+    #[test]
+    fn a_funding_entry_totals_its_columns_rather_than_cancelling_them() {
+        let pyg = pyg();
+        let entry = entry_dto(
+            &record(
+                vec![],
+                vec![
+                    created(1, 500, &pyg, Some(99)),
+                    created(99, -500, &pyg, None),
+                ],
+            ),
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let asset = &entry.assets[0];
+        assert_eq!(
+            asset.debit_total.minor_units(),
+            500,
+            "the offset leg is the debit column, and it must not cancel to nothing"
+        );
+        assert_eq!(asset.credit_total.minor_units(), 500);
+        assert!(asset.balanced);
+
+        // And every line reports a quantity, because its column names the side.
+        for line in asset.debits.iter().chain(asset.credits.iter()) {
+            assert_eq!(
+                line.amount.direction(),
+                Direction::Credit,
+                "a line carries a quantity, never a direction of its own"
+            );
+        }
     }
 
     #[test]

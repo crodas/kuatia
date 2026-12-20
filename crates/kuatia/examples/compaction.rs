@@ -74,11 +74,8 @@ async fn print_live(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (posting, state) in ledger.postings_with_state(account).await? {
         if posting.amount.asset_id() == asset.id && state == PostingState::Live {
-            println!(
-                "    {:<6} {:>12}",
-                posting.side.to_string(),
-                posting.amount.to_string()
-            );
+            // The amount names its own direction now.
+            println!("    {:>16}", posting.amount.to_string());
         }
     }
     Ok(())

@@ -11,6 +11,7 @@
 //! double-spend guard protects it like any other.
 
 use kuatia_core::plan_compaction;
+use kuatia_storage::store::PostingScope;
 use kuatia_types::{AccountId, AssetId, PostingFilter, Receipt};
 use tracing::instrument;
 
@@ -51,11 +52,11 @@ impl Ledger {
             .get_postings_by_account(
                 account.id,
                 Some(account.sub),
-                Some(asset),
+                PostingScope::Asset(asset),
                 PostingFilter::Live,
             )
             .await?;
-        let book = self.store.get_account(account).await?.book;
+        let book = self.get_account(*account).await?.book;
         let Some(envelope) = plan_compaction(&live, book, self.projection.compaction_limit)? else {
             return Ok(None);
         };

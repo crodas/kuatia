@@ -1,12 +1,11 @@
 //! The floor and the ceiling, and the default that has neither.
 //!
-//! An account with no flag is unbounded in both directions. It proves nothing,
-//! so it mints a debit leg for whatever it owes. An account that forbids
-//! overdraft must cover its debit from its own credit postings. One that
-//! forbids a surplus must hold no value at the end.
-//!
-//! The third bound is the clearing rule, which pins a balance at exactly zero.
-//! See the `clearing_account` example for it.
+//! A bound names the leg an entry may not create on the account, and nothing
+//! else. An account with no flag may create either, so it spends the credit
+//! legs it holds and mints a debit leg for the rest. An account that forbids
+//! overdraft creates no debit leg, so it must cover its whole debit from those
+//! credit legs. One that forbids a surplus creates no credit leg, so it absorbs
+//! a credit only by consuming a debit leg it issued.
 //!
 //! Run with:
 //! ```sh
@@ -59,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  commit succeeded, balance {}",
         ledger.balance(treasury, &usd).await?
     );
-    println!("  it proved nothing, so the 30.00 credit stands and a 70.00 debit was minted:");
+    println!("  it spent the 30.00 it held and minted a 40.00 debit for the rest:");
     print_postings(&ledger, treasury, &usd).await?;
 
     println!("\nwallet forbids overdraft (Account::debit_must_not_exceed_credit):");
@@ -91,9 +90,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
 
     match refused {
-        Err(LedgerError::Validation(ValidationError::SurplusExceeded { projected, .. })) => {
-            println!("  commit refused: that is a surplus of {projected} minor units")
-        }
+        // A credit to such an account cancels value it issued, so it consumes
+        // one of its own debit legs. It holds none, so there is nothing to
+        // cancel and the shortfall names what it would have needed.
+        Err(LedgerError::Selection(shortfall)) => println!(
+            "  commit refused: issued {}, asked to absorb {}",
+            shortfall.available, shortfall.requested,
+        ),
         Err(other) => println!("  commit refused for another reason: {other}"),
         Ok(_) => println!("  commit succeeded, which it should not have"),
     }
@@ -116,12 +119,9 @@ async fn print_postings(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (posting, state) in ledger.postings_with_state(account).await? {
         if posting.amount.asset_id() == asset.id {
-            println!(
-                "    {:<6} {:>12}  {:?}",
-                posting.side.to_string(),
-                posting.amount.to_string(),
-                state
-            );
+            // The amount names its own direction now, so the listing does not
+            // repeat it in a column of its own.
+            println!("    {:>16}  {:?}", posting.amount.to_string(), state);
         }
     }
     Ok(())

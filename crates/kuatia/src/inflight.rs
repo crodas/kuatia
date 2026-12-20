@@ -13,7 +13,7 @@
 //! entry. So a reader takes the lifecycle from recorded fields and infers
 //! nothing.
 //!
-//! See `doc/adr/0009-inflight-holds-via-holding-accounts.md`.
+//! See `doc/adr/0008-inflight-holds-via-holding-accounts.md`.
 
 use kuatia_core::{
     Account, AccountFlags, AccountId, Amount, AssetId, BookId, InsufficientFunds, Receipt,
@@ -153,7 +153,7 @@ impl Ledger {
     ///
     /// The expiry is a permission to sweep, and not a schedule. Nothing in the
     /// ledger runs a timer, for the same reason the balance cache does not
-    /// (ADR-0013). A caller decides when to sweep, and an expired hold keeps
+    /// (ADR-0011). A caller decides when to sweep, and an expired hold keeps
     /// its funds parked until something asks.
     pub async fn authorize_until(
         &self,
@@ -242,7 +242,7 @@ impl Ledger {
     /// holds to its destination, and closes the drained holds.
     ///
     /// Every sweep settles in one transaction, so a failure on any leg leaves
-    /// the whole confirmation unapplied (ADR-0040).
+    /// the whole confirmation unapplied (ADR-0032).
     pub async fn confirm_all(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
@@ -251,7 +251,7 @@ impl Ledger {
         for group in group_holds(&legs, *inflight)? {
             for asset in group.assets {
                 let bal = self.balance(&group.hold, &asset).await?;
-                if bal.is_positive() {
+                if !bal.is_zero() {
                     settlements.push(Settlement {
                         hold: group.hold,
                         target: group.destination,
@@ -283,7 +283,7 @@ impl Ledger {
     /// impossible in any case. A hold is closed once it is fully drained.
     ///
     /// Every movement settles in one transaction, so a failure on any one of
-    /// them leaves none of them applied (ADR-0040). Two movements that draw the
+    /// them leaves none of them applied (ADR-0032). Two movements that draw the
     /// same hold are checked against what that hold holds once, and not each
     /// against the same figure.
     ///
@@ -320,7 +320,16 @@ impl Ledger {
             let wanted = claim
                 .checked_add(m.amount.minor_units())
                 .ok_or(LedgerError::Overflow)?;
-            if wanted > held.minor_units() {
+            // `minor_units` is a magnitude, so a direction check has to stand
+            // beside it. A hold forbids overdraft and its balance is a credit
+            // or nothing, and a debit would mean nothing is available rather
+            // than that much of it.
+            let available = if held.direction().is_credit() {
+                held.minor_units()
+            } else {
+                0
+            };
+            if wanted > available {
                 return Err(LedgerError::Selection(InsufficientFunds {
                     available: held,
                     requested: m.amount.clone(),
@@ -352,7 +361,7 @@ impl Ledger {
     /// holds to the funders the leg table records, and closes the holds.
     ///
     /// Every return settles in one transaction, so a failure on any funder
-    /// leaves the whole void unapplied (ADR-0040).
+    /// leaves the whole void unapplied (ADR-0032).
     pub async fn void(&self, inflight: &TransferId) -> Result<Vec<Receipt>, LedgerError> {
         let (record, legs) = self.load_inflight(inflight).await?;
         let book = record.envelope.book();
@@ -599,7 +608,7 @@ fn inflight_subaccount(transfer: &Transfer) -> i64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash[..8]);
     // Keep only the low SUB_BITS so the hold's subaccount id fits the account
-    // code's encodable range (ADR-0010). The result is always positive.
+    // code's encodable range (ADR-0009). The result is always positive.
     let mask = (1u64 << SUB_BITS) - 1;
     (u64::from_be_bytes(first) & mask) as i64
 }
@@ -614,9 +623,11 @@ mod tests {
     /// a row built here is equivalent to one read back from the registry.
     fn money<V>(asset: AssetId, value: V) -> Amount
     where
-        Amount: From<(V, Arc<Asset>)>,
+        Amount: TryFrom<(V, Arc<Asset>)>,
+        <Amount as TryFrom<(V, Arc<Asset>)>>::Error: std::fmt::Debug,
     {
-        Amount::from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+        Amount::try_from((value, Arc::new(Asset::new(asset, "TEST", "$", 2))))
+            .expect("a non-negative test amount")
     }
 
     fn pay_trade(amount: i64) -> Transfer {
