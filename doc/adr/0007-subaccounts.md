@@ -1,6 +1,6 @@
 # Extend account identity with a subaccount dimension
 
-* Status: accepted (`TransferBuilder` clause superseded by ADR-0018)
+* Status: accepted (`TransferBuilder` clause superseded by ADR-0015)
 * Authors: Cesar Rodas
 * Date: 2026-07-05
 * Targeted modules: `kuatia-types`, `kuatia-core`, `kuatia-storage`,

@@ -8,11 +8,12 @@ Auditable, multi-asset UTXO-style ledger in Rust.
 ## Overview
 
 kuatia models value as **postings**. Each posting is a quantity of one asset on
-one side of the book, and exactly one account owns it. A `Side` says whether the
+one side of the book, and exactly one account owns it. A `Direction` on its
+amount says whether the
 entry is a debit or a credit, and the amount is a magnitude. Every transfer
 enforces per-asset conservation. This gives the same safety guarantee as
 double-entry bookkeeping (`Σ debits = Σ credits`), expressed as
-`sum(consumed) == sum(created)` per asset over the signed form of each leg.
+`sum(consumed) == sum(created)` per asset, where a sum of amounts subtracts a debit from a credit.
 There are no mutable balance fields, and an account's balance is always the sum
 of its live postings.
 
@@ -42,18 +43,19 @@ that log rebuilds every balance, so the ledger is auditable by construction. See
 
 ## Two ways value moves
 
-A transfer resolves one of two ways, and the balance constraint of the debit
-account decides which.
+A bound names the leg an account may not create, and selection is how the
+account settles a net it cannot create that leg for.
 
-| What resolve does | The debit account | The postings |
+| The account | Covers a net debit by | Covers a net credit by |
 |---|---|---|
-| Moves postings that exist | forbids overdraft | Selects its live credit postings largest-first, consumes them, and returns any change |
-| Creates a debit and credit pair | permits overdraft | Creates one debit leg for the whole debit, and consumes none |
+| forbids overdraft | consuming its credit legs largest-first, or failing | taking a credit leg |
+| forbids a surplus | taking a debit leg | consuming its debit legs largest-first, or failing |
+| neither | consuming its credit legs, then minting the rest | taking a credit leg |
 
-Per-asset conservation holds either way. A created pair satisfies it as zero
+Per-asset conservation holds every way. A minted pair satisfies it as zero
 against zero, because it consumes nothing and the two new legs cancel. The code
-and the records call the second path a mint, or the offset
-([ADR-0026](doc/adr/0026-mint-the-offset-for-an-unfloored-account.md)). The
+and the records call that a mint, or the offset
+([ADR-0034](doc/adr/0034-a-bound-is-a-rule-about-a-leg.md)). The
 [balance bounds example](doc/examples/overdraft.md) runs both paths and prints
 the postings.
 
@@ -80,7 +82,7 @@ the pure core with no async layer at all.
 
 ```toml
 [dependencies]
-kuatia = "0.4"
+kuatia = "0.5"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -134,7 +136,7 @@ That is `crates/kuatia/examples/quickstart.rs` verbatim. Run it with
 The SQLite and PostgreSQL backend is a feature of the same crate:
 
 ```toml
-kuatia = { version = "0.4", features = ["sqlite"] }
+kuatia = { version = "0.5", features = ["sqlite"] }
 ```
 
 ```rust
@@ -148,6 +150,9 @@ installs the driver, sizes the pool and applies the schema.
 
 [`doc/`](doc/README.md) holds the full documentation: the model, the accounting
 mapping, the crate and SQL schema reference, and the ADR log.
+
+[Beside TigerBeetle and Formance](doc/comparison.md) takes one currency trade
+and shows where each debit lands in each of the three.
 
 It is also an mdbook, so the same files render with a table of contents,
 search, and the mermaid diagrams drawn rather than printed. That needs `mdbook`

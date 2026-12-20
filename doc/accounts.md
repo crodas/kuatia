@@ -14,7 +14,7 @@ immutable table.
 |-------|------|-------------|
 | `id` | `AccountId { id: i64, sub: i64 }` | Stable identity: a base id plus a subaccount (`sub = 0` is the main account) |
 | `version` | `u64` | Starts at 1, increments on every mutation |
-| `flags` | `AccountFlags` | Lifecycle (`FROZEN`, `CLOSED`, `INFLIGHT`), the three balance bounds, the declared normal side (`CREDIT_NORMAL`), and user-defined bits |
+| `flags` | `AccountFlags` | Lifecycle (`FROZEN`, `CLOSED`, `INFLIGHT`), the two balance bounds, the declared normal side (`CREDIT_NORMAL`), and user-defined bits |
 | `book` | `BookId` | Book this account belongs to |
 | `metadata` | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form data |
 
@@ -56,7 +56,7 @@ with a default, and `set_id_seed` configures it.
 A parse validates the checksum, so the ledger rejects a mistyped identifier.
 This is obfuscation and not security, because the seed decodes it. The form is
 for display and for routes only, and storage keeps the two `i64` legs. The fixed
-width is what caps the subaccount at `SUB_BITS`. See ADR-0010.
+width is what caps the subaccount at `SUB_BITS`. See ADR-0009.
 
 The ledger always reports a balance per subaccount and never sums balances
 across subaccounts:
@@ -76,71 +76,56 @@ a base account admits every subaccount of that account. See
 
 ## Balance constraint
 
-An account carries one balance rule, and its flags hold that rule:
+A bound states which leg an entry may create on the account, and nothing else:
 
-| State | Balance | Debit legs |
-|-------|---------|------------|
-| default (no flag) | unbounded in both directions | yes |
-| `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | no |
-| `CREDIT_MUST_NOT_EXCEED_DEBIT` | `<= 0` | yes |
-| `BALANCE_MUST_NET_TO_ZERO` | `== 0` | yes |
-| floor with ceiling | refused at creation | n/a |
-| clearing rule with either bound | refused at creation | n/a |
+| State | Creates a debit leg | Creates a credit leg | Pays or absorbs by |
+|-------|---------------------|----------------------|--------------------|
+| default (no flag) | yes | yes | consuming its credit legs, then minting the rest |
+| `DEBIT_MUST_NOT_EXCEED_CREDIT` | no | yes | consuming its credit legs, or failing |
+| `CREDIT_MUST_NOT_EXCEED_DEBIT` | yes | no | consuming its debit legs, or failing |
+| floor with ceiling | refused at creation | refused at creation | n/a |
 
-By default an account is unbounded. It proves nothing when it is debited. So
-resolve creates one debit leg for the whole debit, and it consumes none of the
-credit postings the account holds (ADR-0026). The ledger records the transfer if
-it conserves value per asset.
+The balance bound follows from the rule, and no balance read enforces it.
 
-`DEBIT_MUST_NOT_EXCEED_CREDIT` forbids that. The account's debits must never
-exceed its credits, so its balance must not go negative and it must not take a
-debit leg. Validation rejects any transfer that creates a debit leg on such an
-account, and any transfer that projects its balance below zero. Such an account
-is also the only one resolve selects postings for, so it is the only one that
-can fail with `InsufficientFunds`.
+`DEBIT_MUST_NOT_EXCEED_CREDIT` forbids a created debit leg. So every live
+posting the account owns is a credit leg, whose magnitude is never negative, and
+their sum cannot fall below zero. The account pays by consuming those legs and
+taking back the change, and it fails with `InsufficientFunds` when they do not
+cover the debit.
 
-`CREDIT_MUST_NOT_EXCEED_DEBIT` is the mirror, and it is a ceiling at zero. The
-account's credits must never exceed its debits, so its balance must not go
-positive. Set it on the account at the boundary of the ledger. It says that the
-ledger must never owe value to the outside world, so no transfer can take out
-more than went in.
+`CREDIT_MUST_NOT_EXCEED_DEBIT` is the exact mirror. It forbids a created credit
+leg, so the account owns debit legs only and its balance cannot rise above zero.
+Set it on the account at the boundary of the ledger. It says that the ledger
+must never owe value to the outside world, so no transfer can take out more than
+went in.
 
-The ceiling bounds the balance alone, and not a posting. A credit leg is what
-every credit creates, so an account that could hold none could never receive
-value at all.
+A withdrawal is the case that rule exists for. It does not credit the boundary
+account: it consumes the debit leg the account issued and returns the remainder
+as a smaller debit leg. A withdrawal of 200 against a boundary at -1000 consumes
+the 1000 and creates 800, so the account ends at -800 and holds no credit leg.
+Past what it issued there is nothing left to consume, and the entry is refused.
 
-`BALANCE_MUST_NET_TO_ZERO` is the clearing rule, and it bounds the balance at
-exactly zero. Set it on a clearing or a suspense account, where value passes
-through and must not settle. An entry that would leave any value behind is
-refused as `NotCleared`.
+An account with no flag consumes the credit legs it holds and mints one debit leg
+for whatever they do not cover. That is how value enters the ledger: an account
+with nothing to spend mints the whole debit, and the envelope conserves value as
+zero against zero.
 
-Like the ceiling, the clearing rule bounds the balance and never a posting. That
-is what lets value pass through the account at all. A credit in and a debit out
-net to zero, and one transfer writes both, because the movements of one transfer
-are simultaneous. A single movement into a clearing account is always refused,
-so a caller routes value through it and never parks value in it. See
-[ADR-0033](adr/0033-a-clearing-account-nets-to-zero.md).
+So an entry proves its own correctness. Conservation is checkable from the
+content of the envelope, and the one fact that content cannot carry, whether the
+consumed rows were live, is settled by the claiming delete inside the commit
+transaction. See [ADR-0034](adr/0034-a-bound-is-a-rule-about-a-leg.md).
 
-`Ledger::create_account` refuses two combinations.
+`Ledger::create_account` refuses the floor beside the ceiling, as
+`LedgerError::ConflictingBalanceConstraints`. The pair forbids both created legs,
+so such an account could create no leg at all and could take part in no entry.
 
-The floor with the ceiling is `LedgerError::ConflictingBalanceConstraints`. A
-balance pinned at zero sounds like a clearing account, and the asymmetry above
-makes it an inert one. The floor forbids a debit leg too, so such an account
-could hold no posting of either side. It could take part in no transfer. The
-clearing rule is the flag for that intent, and it is why the pair stays refused.
-
-The clearing rule beside either bound is `LedgerError::RedundantBalanceConstraint`.
-The pair is redundant, and not contradictory. Each bound permits a range on one
-side where the clearing rule permits one point. So the bound could never reject
-anything, and a reader would still take it for a live rule.
-
-The convenience constructors `Account::debit_must_not_exceed_credit(id)`,
-`Account::credit_must_not_exceed_debit(id)` and
-`Account::balance_must_net_to_zero(id)` name the invariant directly, and
-`forbids_overdraft()`, `forbids_surplus()` and `must_net_to_zero()` report it.
-There is no bounded "credit line" floor and no bounded ceiling. The application
-above the ledger enforces a limit if it needs one. See
-[ADR-0027](adr/0027-a-balance-ceiling.md).
+The convenience constructors `Account::debit_must_not_exceed_credit(id)` and
+`Account::credit_must_not_exceed_debit(id)` name the invariant directly, and
+`forbids_overdraft()` and `forbids_surplus()` report it. There is no bounded
+"credit line" floor and no bounded ceiling. The application above the ledger
+enforces a limit if it needs one. An earlier record held that a ceiling cannot
+bound a leg, and
+[ADR-0034](adr/0034-a-bound-is-a-rule-about-a-leg.md) reverses that.
 
 ## The declared normal side
 
@@ -148,9 +133,9 @@ above the ledger enforces a limit if it needs one. See
 It enforces nothing, it conflicts with no bound, and it is the one flag a report
 reads rather than a guard. Debit normal is the default, which is the flag unset.
 
-A signed balance is a net credit position, because a credit leg signs positive
-and a debit leg signs negative. That is the arithmetic a bound and a conservation
-sum need, and not how a report reads. A chart of accounts states every balance
+A balance names the side it stands on, because an amount carries its direction
+and `checked_net` subtracts a debit from a credit. That is the arithmetic a bound
+and a conservation sum need, and not how a report reads. A chart of accounts states every balance
 as a positive figure on the account's own normal side. It states a figure on the
 other side as a contra balance.
 
@@ -159,9 +144,10 @@ account is returned as it stands, and a debit-normal account is negated. So a
 boundary account that mints its debits states 500 where `balance` says -500. A
 figure that comes back negative from that read is a contra balance.
 
-The flag is not the [`Side`](glossary.md#side) of a posting. A `Side` names one
-leg, and a credit-normal account still takes debit legs. See
-[ADR-0031](adr/0031-an-account-declares-its-normal-side.md).
+The flag is not the [`Direction`](glossary.md#direction) of an amount. A
+direction names one leg or one balance, and a credit-normal account still takes
+debit legs. See
+[ADR-0025](adr/0025-an-account-declares-its-normal-side.md).
 
 ## The turnover
 
@@ -173,17 +159,27 @@ magnitudes and neither ever falls.
 
 It counts what the account transacted and not which postings carried it. Change
 counts on neither side, a compaction counts as nothing, and value routed through
-a clearing account counts on both. A cache point stores the pair beside the
-balance, so the read costs what the balance read costs and stays bounded by one
-account. See [ADR-0032](adr/0032-the-turnover-of-an-account.md).
+an account counts on both. Change is what names its own owner as its payer, and
+that marker is what tells it from a leg the account issued. A cache point stores
+the pair beside the balance, so the read costs what the balance read costs and
+stays bounded by one account. See
+[ADR-0026](adr/0026-the-turnover-of-an-account.md).
 
-The commit transaction re-checks a bound over the live rows that survive the
-spend, so the check is strict and not best-effort. An account with neither flag
-is not read there at all. Double-spend safety comes
-from the same transaction. The delete of a consumed live row is the atomic
-single-winner claim, so nothing can consume a posting twice. See
+A reversal records flow on both sides, because value moved a second time. It
+moves once per account, so the gross of a reversal is its net: the account that
+gets value back records that much credit, and the account that gives it back
+records that much debit. Nothing cancels, and neither total falls. A reversal
+re-creates a leg the original consumed and names no payer on it, which is the
+shape of a minted leg, so the envelope carries a marker and the fold reads it
+([ADR-0039](adr/0039-a-reversal-records-its-flow.md)).
+
+The commit transaction reads no balance. A bound follows from the legs the
+account can own, which the pure core settles from the envelope alone, so the
+only state a commit reads is the account head and whether the rows it claims
+were live. The delete of a consumed live row is the atomic single-winner claim,
+so nothing can consume a posting twice. See
 [accounting-mapping.md](accounting-mapping.md) and the ADR at
-[adr/0015-atomic-storage-commit.md](adr/0015-atomic-storage-commit.md).
+[adr/0012-atomic-storage-commit.md](adr/0012-atomic-storage-commit.md).
 
 ## Lifecycle
 
@@ -214,7 +210,7 @@ account refuses it, because `CLOSED` is terminal. A holding account of an
 inflight transaction refuses it as `LedgerError::InflightMetadataIsFixed`: its
 map carries the leg table and the deadline that `expire_due` reads back, so a
 replacement would move a deadline that cannot drift. See
-[ADR-0035](adr/0035-the-metadata-of-an-account-can-change.md).
+[ADR-0028](adr/0028-the-metadata-of-an-account-can-change.md).
 
 The whole map is replaced and not merged. A caller that wants to add one key
 reads the account first, which is what the version chain already asks of any
@@ -296,12 +292,12 @@ guarantees](architecture.md#what-a-read-guarantees).
 A read returns an [`Amount`](glossary.md#amount). The asset travels with the
 value, so a caller that holds two balances of different assets cannot add them.
 The money type underneath is not public. A caller gets the amount's own
-`Display`, its checked arithmetic, or `minor_units()` (ADR-0021). The asset must
+`Display`, its checked arithmetic, or `minor_units()` (ADR-0018). The asset must
 be registered, because an unregistered one has no precision to report at.
 
 `balance_as_of(account, asset, as_of)` answers the same question at a past
 instant. It folds only the transfers that committed up to `as_of` onto the
-newest cache point at or before it (ADR-0013). `as_of` is a commit instant in
+newest cache point at or before it (ADR-0011). `as_of` is a commit instant in
 unix milliseconds and not a value date.
 
 The commit clock watermarks the cache points that a read folds against. So an
@@ -311,7 +307,7 @@ postings themselves, because a posting carries no timestamp.
 
 ## Account Types in Practice
 
-The single flag divides accounts into two kinds. Intent is a matter of how you
+The two flags divide accounts into three kinds. Intent is a matter of how you
 use the account, not a distinct type. A wallet, a boundary and a system account
 are all intents, not types.
 
@@ -322,8 +318,19 @@ for an end-user wallet, a merchant account, and any account that must never
 spend value it does not hold. Construct one with
 `Account::debit_must_not_exceed_credit(id)`.
 
-This is the only kind resolve selects postings for. A debit of one reads its
-live set, consumes credit postings largest-first, and returns any change.
+A debit of one reads the credit legs it holds, largest first, and returns any
+change. The store answers that prefix and not the whole live set (ADR-0037).
+Short of the debit, the entry is refused.
+
+### Accounts that forbid a surplus (`CREDIT_MUST_NOT_EXCEED_DEBIT`)
+
+These hold debit postings only, and their balance cannot go positive. Use one at
+the boundary of the ledger, where value enters and leaves. Construct one with
+`Account::credit_must_not_exceed_debit(id)`.
+
+It issues value by taking a debit leg, and it takes value back by consuming one.
+So a deposit grows its issuance and a withdrawal shrinks it, and it can never
+give back more than it issued.
 
 ### Accounts that permit overdraft (default)
 
@@ -331,28 +338,19 @@ An ordinary `Account::new(id)` is unbounded in both directions. This covers:
 
 - **Issuance and system balance**: a revenue, COGS or fee account, or an
   internal account that carries the counter-entry.
-- **Ledger boundary**: the counterparty of the transfer that brings value into
-  the ledger or takes it out. It takes on a negative balance to offset the value
-  that the ledger credits elsewhere. This is normal and not a bug. Add
-  `CREDIT_MUST_NOT_EXCEED_DEBIT` to state that its balance must stay there.
 - **Credit-like accounts**: an account whose balance can go below zero. The
   ledger enforces no upper bound on the overdraft. A specific credit limit is
   the application's responsibility.
+- **A boundary with no stated ceiling**: add `CREDIT_MUST_NOT_EXCEED_DEBIT` when
+  the balance must stay below zero.
 
-Such an account collects postings that nothing consumes. Resolve never selects
-for it, so its own debits add a debit leg and spend no credit one. That is the
-path by which value enters and leaves the ledger, and it reads no live set at
-all. Its live set grows with every transfer that touches it. `ledger.compact(account, asset)` folds that set into one posting of its net sum, and a balance read compacts on its own once the set is past `compaction_threshold`. The fold moves no money. See [ADR-0024](adr/0024-compaction-of-an-accounts-live-postings.md) and the compaction section of [architecture.md](architecture.md#compaction).
-
-### Clearing accounts (`BALANCE_MUST_NET_TO_ZERO`)
-
-Value passes through and settles in none of it. Use one for a suspense account,
-a settlement account, or any point a payment routes through on its way
-somewhere. A transfer credits it and debits it at once, so a caller routes value
-and never parks it. Construct one with
-`Account::balance_must_net_to_zero(id)`.
-
-Its balance is always zero, so only `turnover` says it did anything.
+Such an account consumes the credit legs it holds and mints a debit leg for
+whatever they do not cover. So it nets its own set down as it pays, and the
+debit legs it mints are what nothing consumes. `ledger.compact(account, asset)`
+folds that set into one posting of its net sum, and a balance read compacts on
+its own once the set is past `compaction_threshold`. The fold moves no money.
+See [ADR-0021](adr/0021-compaction-of-an-accounts-live-postings.md) and the
+compaction section of [architecture.md](architecture.md#compaction).
 
 ## Accounts carry no accounting class
 

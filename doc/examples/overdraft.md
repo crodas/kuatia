@@ -17,9 +17,6 @@ An account from `Account::credit_must_not_exceed_debit` carries the mirror flag,
 `AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`. Its balance must not go positive,
 so it refuses the credit that would leave it holding value.
 
-An account from `Account::balance_must_net_to_zero` carries the third bound,
-`AccountFlags::BALANCE_MUST_NET_TO_ZERO`, and its balance must be exactly zero.
-The [clearing account example](runnable.md#a-clearing-account) shows it.
 
 See [accounts](../accounts.md#balance-constraint) for the rule, and
 [transfers](../transfers.md#resolve-algorithm) for the point in resolve where it
@@ -49,7 +46,7 @@ vault forbids a surplus (Account::credit_must_not_exceed_debit):
 
 The minted debit leg is the reason the balance reads -40.00, and no field
 changed. The treasury holds two live postings, a credit of 30.00 and a debit of
-70.00, and the balance is the sum of their signed forms. The merchant's credit
+70.00, and the balance is their sum, which nets the debit against the credit. The merchant's credit
 of 70.00 makes the transfer conserve: nothing consumed, and 70.00 against -70.00
 created.
 

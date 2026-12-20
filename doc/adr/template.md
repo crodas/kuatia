@@ -57,5 +57,5 @@ which meets k.o. criterion decision driver | which resolves force force | …
 ## Links <!-- optional -->
 
 * [Link type] [Link to ADR]
-  <!-- example: Refined by [ADR-0001](0005-example.md) -->
+  <!-- example: Refined by [ADR-0001](0001-intent-api-movements-vs-envelopes.md) -->
 * … <!-- numbers of links can vary -->

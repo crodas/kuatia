@@ -7,14 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Amount::checked_add` and `checked_sub` refuse an amount of the other side,
+  as `AmountError::DirectionMismatch`. Each took a signed integer before, so a
+  debit added to a credit cancelled it, and the result read as a sum of one
+  side. `checked_net` is the one operation that crosses sides: a debit of 500
+  netted against a credit of 300 comes to a debit of 200, and the larger
+  operand keeps its own side. A zero magnitude stands on no side, so it
+  combines with either. `Amount::checked_sum` is `checked_net_sum` now, and it
+  nets where it added.
+
+- The decision records are trimmed from 48 to 39, and renumbered so the
+  sequence has no gap. Six records went because the design they decided exists
+  nowhere in the code, or because they decided a document or a test suite and
+  the document is the record. Six more were three subjects split over two
+  records each, and each pair is now one record: the leg rule with the
+  clearing-rule removal and the balance ceiling, the directed amount with the
+  direction as a field, and the covering prefix with the cover as one amount.
+  A consolidated record keeps the representation that was tried first as the
+  option it was. `doc/adr/README.md` records where each retired design went.
+  Every citation in the code and the documents moves with the numbers, and the
+  comments of a migration that shipped keep the numbering of the day, because
+  such a file is never edited.
+
+### Added
+
+- `kuatia_core::conservation` holds the per-asset conservation check, and the
+  commit path and the audit walk both call it. Each had its own body before:
+  validation compared two bare integers, and the walk folded a raw value
+  through the signed view, so a break named neither the asset nor the side of
+  either figure. The check settles in two steps now. Step 1 cancels the created
+  legs that offset each other, so a funding entry's minted pair is gone before
+  anything is summed. Step 2 sums both sides and compares them as amounts.
+  `ConservationBreak` reports the two figures as amounts, in asset-id order,
+  and `RecordFault::Amount` carries an asset mismatch the walk could not report
+  before.
+
+## [0.5.0] - 2026-12-19
+
 ### Upgrading from 0.4.0
 
 In this order, before the first commit against an upgraded database:
 
-1. **Apply migrations 016, 017 and 018.** 017 is per-dialect, because the
-   turnover columns hold money and the column types differ. 018 is shared and
-   adds a nullable `canonical_version` to `transfers`. The runner records each
-   one, so a second run is a no-op.
+1. **Apply migrations 016 to 021.** 017 and 020 are per-dialect, because the
+   columns they touch hold money and the column types differ. 018 is shared and
+   adds a nullable `canonical_version` to `transfers`. 019 adds `idx_live_cover`
+   to `live_postings`, which posting selection seeks, and 021
+   rebuilds that index over the columns 020 leaves behind. The runner records
+   each one, so a second run is a no-op.
+
+   **A database written before this release cannot be read by it, whatever the
+   migrations do.** `transfers.transfer` holds the whole envelope as JSON, and a
+   leg in it holds an amount, whose serialized form is now a magnitude and a
+   direction where it was one signed value. Such a row fails to decode on a
+   missing field. That is loud, and it is the point: the shape it replaces would
+   have dropped a key it did not know and read every debit leg as a credit.
+   Migration 020 still converts every column rather than dropping a row, so it
+   destroys nothing on the way.
 2. **Expect every row written before 018 to read as unverifiable.**
    `Ledger::verify` recomputes a transfer id from the canonical bytes, and the
    version byte is part of that preimage. A row that records no version cannot
@@ -23,33 +73,392 @@ In this order, before the first commit against an upgraded database:
 3. **Move off the four builder verbs.** `pay`, `deposit`, `withdraw` and
    `movement` are gone. A caller writes `transfer(debit, credit, amount)`, and
    the amount must be positive, because the side the posting lands on carries
-   the direction (ADR-0017).
+   the direction (ADR-0022).
 4. **Take a `Result` from `TransferBuilder::build`.** The verb converts an
    account as well as an amount, so either argument can fail.
 5. **Rename `kuatia_core::floor_balance_keys` to `constrained_balance_keys`.**
 6. **Set `DEBIT_MUST_NOT_EXCEED_CREDIT` on any account whose
-   `InsufficientFunds` you relied on.** Only an account with that flag returns
-   it now. An account with no balance flag mints the offset it owes instead, and
-   it reads no postings (ADR-0018, ADR-0026).
+   `InsufficientFunds` you relied on.** Only a bounded account returns it. An
+   account with no bound spends the credit legs it holds and mints the part
+   they do not cover, so it never runs short (ADR-0034).
 7. **Add a wildcard arm to every `match` on a library error.** `LedgerError`,
    `ValidationError`, `StoreError`, `PostingError`, `AmountError`, `InvalidDate`
    and `ParseDecimalError` are `#[non_exhaustive]` now, so a later refusal is no
-   longer a breaking change (ADR-0036).
+   longer a breaking change (ADR-0029).
 8. **Fill the new fields of any struct literal you build.** `TransferRecord`
    gained `canonical_version` and `Transfer` gained `created_at`. The builder
    and `Default` are unaffected.
 9. **Implement `begin`, the steps of `LedgerTx`, and `page_live_postings` in a
    hand-written `Store`.** `commit_envelope` and `commit_transition` are
-   provided methods now, and so is `commit_batch` (ADR-0028). The whole batch
+   provided methods now, and so is `commit_batch` (ADR-0023). The whole batch
    therefore needs no backend code.
 10. **Split a settlement of more than `MAX_BATCH_TRANSFERS` legs.** `confirm`,
     `confirm_all` and `void` settle in one transaction now, so a longer
     settlement is refused with `BatchTooLarge`. A refusal inside one arrives as
     `BatchRejected`, which names the position of the leg and carries the error
-    it would have produced alone (ADR-0040).
+    it would have produced alone (ADR-0032).
+
+11. **Build a debit with `into_debit` and stop writing a negative.** Every
+    public conversion refuses a negative value now, so `Amount::from((-500,
+    usd))` is `Amount::try_from((500, usd))?.into_debit()`. The signed integer
+    tuples are `TryFrom` and answer `AmountError::NegativeMagnitude`, while the
+    unsigned ones stay `From`. `usd.amount(500)?` is unchanged.
+12. **Replace `flipped()` and `with_direction(d)`.** They are `reversed(self)`
+    and `into_direction(self, d)`, and both consume the amount, as do
+    `into_debit` and `into_credit`.
+13. **Pass one `Amount` as a cover.** `Cover` and `Cover::new` are gone, and
+    `PostingScope::Cover` carries the net alone. Orient it with
+    `into_direction(side_to_consume(..))` before the read: a net pointing the
+    other way answers the wrong side of the book, and no backend can tell.
+14. **Expect a reversal to carry a `reversal` metadata key, and to hash
+    differently.** The turnover of an account that holds one changes on the next
+    read, and it changes toward the figure ADR-0026 always claimed.
+15. **Name the new columns in any SQL of your own.** `postings.value` and
+    `live_postings.value` are `magnitude` with a `direction` beside them, and
+    `balance_projection.balance` is `balance_magnitude` with
+    `balance_direction`. A stale `SELECT` fails when it prepares, which is why
+    the column was renamed rather than reused.
 
 `CANONICAL_VERSION` stays 6, so a stored transfer id still reproduces. The
 0.4.0 section had to say the opposite.
+
+### Changed
+
+- An amount holds its direction as a field, beside a non-negative magnitude
+  (ADR-0035). It held one signed integer, so a debit was a negative number that
+  `direction()` read back, and the convention leaked out of the type: a cover
+  carried a side beside an amount that already pointed that way, the SQL
+  selection predicate restated the sign as a comparison against zero once per
+  backend, and a dashboard branch read a sign `minor_units` had stopped
+  returning.
+
+  A negative value is not an amount at any public entry point now, so there is
+  one way to build a debit. `into_debit`, `into_credit`, `into_direction` and
+  `reversed` all consume the amount, because the direction is a field and not a
+  view of one. A zero magnitude is always a credit, which keeps equality a field
+  compare and a sum associative under it. `checked_add` still adds one integer,
+  so no normalization branch can invert a direction.
+
+  The serialized form is `{ asset, magnitude, direction }`. The preimage is
+  untouched: it still writes the asset id and one 16-byte directed value, so
+  `CANONICAL_VERSION` stays 6 and the golden vector passes with no edit.
+
+- An amount is 24 bytes where it was 16, because a direction is a field and the
+  alignment rounds one byte to eight. A `Posting` follows, from 72 bytes to 80.
+  Nothing that folds a set notices. A resolve over a single leg costs 1.28 µs
+  against 1.08 µs on `master`, which is 18 percent, and over a set of 1024 it is
+  39.52 µs against 47.44 µs. The 8 bytes come back only by putting the direction
+  into the sign of the value, which is what this release removes.
+
+- A reversal records its flow, and the gross of a reversal is its net
+  (ADR-0039). A turnover fell, which ADR-0026 says cannot happen: a payer that
+  funded 500, paid 100 and had that payment reversed read a debit of 100 before
+  the reversal and nothing after it. `reverse` re-creates each consumed leg and
+  names no payer on it, and the fold counts a created credit leg only when it
+  carries one, so the value that came back counted on neither side.
+
+  `REVERSAL_KEY` marks the envelope now, beside `COMPACTION_KEY`, and
+  `kuatia_core::is_reversal` reads it. **The content address of a reversal
+  moves**, because metadata is inside the preimage, so a caller that recorded
+  the id of a reversal and recomputes it from the original will not reproduce
+  it. `CANONICAL_VERSION` stays 6, because the format did not change.
+
+  The turnover figures of a ledger that holds a reversal change on the next
+  read. A cache point written before this is stale in its pair and correct in
+  its balance, and the audit walk checks the balance alone.
+
+- A cover is one amount (ADR-0037). `Cover { take, net }` stated the side two
+  times and `Cover::new` existed to reconcile them, which the commit path
+  bypassed with a struct literal. `PostingScope::Cover` carries the net alone.
+  The orientation becomes the caller's obligation and nothing can check it, so
+  the conformance test for the side asserts the direction of every leg it was
+  answered rather than its id, and a new test covers the prefix cut on the debit
+  side.
+
+- Every money column is a magnitude, with a direction column beside it
+  (ADR-0038, migrations 020 and 021). A column held the directed value, so its
+  sign was the direction, and a cache point held three money columns that did
+  not mean the same thing with nothing in the schema to say so. Each column
+  carries a `CHECK` that it is non-negative now, and a `SMALLINT` direction
+  column names the side of a posting and of a cached balance. A turnover column
+  needs none, because its own name carries the side.
+
+  The column is renamed and not reused. A SQL string is not checked when this
+  crate compiles, so its name is the only protection a stale `SELECT` has.
+
+  The balance sum applies the direction: a `CASE` inside `SUM()` on PostgreSQL,
+  and the new `kuatia_i128_directed_sum` aggregate on SQLite. So the grouped sum
+  is the one directed value left in SQL. `migrate` asks SQLite for a debit of one
+  and refuses to run unless it comes back as -1, because the direction code lives
+  in Rust, in a PostgreSQL `CASE` and behind an FFI boundary, and nothing else
+  compares the three.
+
+  The selection read is simpler for it: an equality on the direction column and
+  `ORDER BY magnitude DESC`, the same on both sides of the book. Before, the
+  credit side compared `>= 0` and read the index descending while the debit side
+  compared `< 0` and read it ascending.
+
+- A selection read answers a covering prefix of one side (ADR-0037).
+  `PostingStore::get_postings_by_account` takes a `PostingScope` and a state,
+  in place of an asset, a filter and a cover. A scope is every asset, one asset,
+  or a cover, which is one `Amount`: its direction is the side selection may
+  consume and its magnitude is the net it owes (ADR-0037). The net carries the
+  asset, so a cover read needs no second one, and the side and the magnitude
+  cannot be stated apart. A backend answers the shortest magnitude-descending
+  prefix whose legs reach that net, or every eligible leg when they reach less.
+  **Every implementor outside this tree breaks**, and the scope is not optional
+  for a correct answer.
+
+  The order is part of the contract: magnitude descending, then posting id
+  ascending. Selection re-sorts stably by magnitude, so the posting id is what
+  decides which of two equal legs an entry consumes, and that decides the
+  content address. `kuatia_storage::query::cover_order` is the one place that
+  rule lives, so two backends cannot answer a tie differently.
+
+  A caller that asks for an asset, or for every asset, still reads the whole set
+  in posting-id order. Compaction, the lifecycle check and the paginated query
+  each ask for that.
+
+- The amount column of the live set is indexed (migration 019). The
+  selection read is an order and a limit, and `idx_live_owner` answered neither,
+  so a backend sorted the whole account bucket and the limit stopped nothing.
+  `idx_live_cover` makes it a seek, over
+  `(owner, subaccount, asset, direction, magnitude DESC)` since migration 021.
+  The SQLite figures return past where they stood before the leg rule: a commit
+  from 7.91 ms to 1.02 ms, and an atomic batch of 32 from 245.62 ms to 12.29 ms.
+  Against `master` the batch is seven percent cheaper and a single commit is
+  within one percent, because a commit is one `fsync` and the sort was never the
+  larger half of it. The loop of 32 opens a fresh ledger per iteration now,
+  because the fixture grew its own live set and the benchmark measured no fixed
+  quantity. It is flat against `master` under that fixture. See
+  [doc/performance.md](doc/performance.md).
+
+- A `Store` read takes a set and never one key (ADR-0036). It answers in input
+  order, one row per id asked for, and a repeated id answered twice. An absent
+  id fails the whole read as `StoreError::NotFound` naming that id, so a caller
+  is never handed a shorter set and left to work out which is missing. The two
+  reads where absence is ordinary return a hole in its own slot instead: a key
+  with no live posting reads as zero, and a key with no cache point reads as
+  `None`.
+
+  **The singular lives on `Ledger`, not on `Store`.** `Ledger::get_account` and
+  `Ledger::asset_by_id` are unchanged, so a caller that wants one account or one
+  asset asks exactly as before. What is gone is the storage contract's singular,
+  where reaching for it inside a loop cost a round trip per item.
+
+- A commit reads its accounts once. It read them three times: once per leg while
+  resolving, again to pin the snapshots, and again when validation loaded its
+  state. A batch reads them once per transfer rather than once per leg of each,
+  and an envelope that arrives already resolved reads them once too, because the
+  snapshot backfill and the loader share that read.
+
+- The commit-time guard, the audit walk's cache-point check and the
+  registered-asset check each read their whole key set in one call.
+
+- The SQL `live_balances` no longer fetches one asset at a time inside its own
+  grouped statement.
+
+- `Ledger::assets_by_id` is new: several registered assets, in one store read for
+  whatever the process cache does not already hold.
+
+### Removed
+
+Six trait methods. Every implementor outside this tree breaks, and the compiler
+names each one.
+
+- `AccountStore::get_account`, `PostingStore::live_balance` and
+  `LedgerTx::lock_account`. Each had a plural already, and the plural of the last
+  two was a provided default that looped the singular, so a backend could satisfy
+  the set form without ever answering a set. Both defaults are gone, so a backend
+  implements the set form itself.
+- `AssetStore::get_asset` and
+  `BalanceProjectionStore::get_closest_balance_projection`, replaced by
+  `get_assets` and `get_closest_balance_projections`. These two were the
+  singulars actually read per item on a real path.
+- `get_asset_by_code` stays. A code is a different key, not the singular of the
+  same one.
+
+### Notes
+
+- `CANONICAL_VERSION` holds at 6 and the golden vector does not move. Resolution
+  may fetch a superset of the accounts an envelope references, and the snapshots
+  stay exactly what it references, in that order, because they are hashed.
+- The figures are small and the record says so. A control run on the commit
+  before this change put a durable commit at 7.11 ms against 6.55 ms here, and
+  every other benchmark sat inside the noise: against a local SQLite file a round
+  trip is a file read. Three tests count the reads instead of timing them.
+
+
+### Breaking: a database written before this change cannot be read by it
+
+Recreate the database. There is no migration and no compatibility shim.
+
+The stored envelope kept the side of a leg beside a magnitude, as
+`"side":"Debit"` next to `"value":"250"`. Nothing in the workspace sets
+`deny_unknown_fields`, so a reader of the new shape drops that key in silence and
+takes every stored debit leg for a credit of the same magnitude. The postings
+table would stay correct, because it is columns and it is directed, so
+`balance_exact` and the live index would agree while every derived read
+disagreed, and the audit walk would call every transfer with a debit leg
+tampered with. The inflight metadata is the same hazard: an open hold would
+report `NotInflightTransaction` and the funds would sit in the hold subaccount.
+
+### Changed
+
+- An `Amount` carries its direction. It presents a non-negative magnitude plus a
+  `Direction`, which is `Debit` or `Credit`, and `checked_add` nets one against
+  the other: a debit of 500 and a credit of 300 come to a debit of 200, and two
+  opposite amounts of one magnitude come to nothing. A balance is therefore
+  itself a directed amount, which is the objection the posting side as a type raised against this
+  shape and the answer to it (ADR-0035).
+
+  A bare quantity is a credit, because that is what a movement already means:
+  this much arrives. `(500, usd)` and `("5.00", usd)` are five dollars arriving,
+  and a negative integer builds the debit of its magnitude. A movement whose
+  amount is not a credit is refused.
+
+- `Amount::minor_units()` is the magnitude and is never negative. **It keeps
+  compiling everywhere and its meaning changed**, so read every call site that
+  relied on a sign. `direction()` says which way, and `flipped()` is a total
+  negation.
+
+- `Amount`'s `Display` names the direction: `250.00 USD Dr`, `250.00 USD Cr`. A
+  printed amount must not lose what `minor_units` no longer carries.
+
+- `Posting` and `NewPosting` lost their `side` field. `direction()` reads it off
+  the amount, so a leg states its direction one time. `Posting::new` is
+  infallible and no longer takes a side.
+
+- `kuatia_types::internals` gained two names. `cent` and `amount` became
+  `signed`, `magnitude`, `from_signed` and `directed`, because a caller must now
+  say whether it wants the directed value or the magnitude and both are a
+  `Cent`.
+
+- `Totals` is directed. Each field points the way its name says, so the pair
+  reads as a journal entry and their sum is the net: nothing for an envelope that
+  conserves value, and the balance for an account over its whole history. Both
+  are asserted by tests.
+
+- `Ledger::balance_in_normal_side` flips instead of negating, and no longer
+  fails. **The direction of what it returns is not the direction of a leg**: a
+  credit means the account stands on its normal side, and a debit is a contra
+  balance.
+
+- A cache point keeps its `balance` column as a directed value and its two
+  turnover columns as a magnitude. The schema does not say so and both are the
+  same type, so the conformance fixture is what holds it.
+
+- A dashboard entry line carries a quantity, which is what its published shape
+  already promised. One column holds a consumed credit leg beside a created
+  debit leg, so a column that kept the posting's own direction would cancel
+  instead of totalling, and a funding entry would report nothing in its debit
+  column and call itself balanced.
+
+### Fixed
+
+- The per-account delta applied a debit to every consumed leg whatever side that
+  leg was created on. Deleting a debit leg raises a balance, so an envelope where
+  an account that forbids a surplus consumes its own debit leg folded the wrong
+  way. It reached only the text of a `ConservationViolation`, so nothing failed
+  and no test covered it.
+
+### Removed
+
+- `Side`, with `Side::applied_to`, `Side::split`, `Posting::signed`,
+  `NewPosting::signed` and `Posting::from_signed`. The direction is on the
+  amount and nothing derives or splits a sign.
+- `Amount::is_positive`, `Amount::is_negative` and `Amount::checked_neg`. A
+  magnitude is never negative. Use `is_zero`, `direction()` and `flipped()`.
+- `PostingError`, `ValidationError::Posting`, `ValidationError::NegativeMagnitude`
+  and `LedgerError::Posting`. A directed amount cannot carry a negative
+  magnitude, so there was nothing left to refuse.
+- `AllocateError::NegativeTotal`. A split of a debit total hands back debits.
+
+### Notes
+
+- `CANONICAL_VERSION` holds at 6 and the golden vector does not move. The
+  preimage never wrote a side byte: it writes one 16-byte directed value, so
+  there was nothing to add or remove. That is a property of the preimage and not
+  a test result to hope for.
+
+### Changed
+
+- A balance bound is a rule about which leg an entry may create on the account,
+  and nothing else. An account that forbids overdraft creates no debit leg, so
+  every live posting it owns is a credit leg and their sum cannot fall below
+  zero. An account that forbids a surplus creates no credit leg, so it owns
+  debit legs only and its balance cannot rise above zero. Each bound then holds
+  from the content of one envelope, and the claiming delete settles the liveness
+  that content cannot carry. So neither validation nor the commit transaction
+  reads a balance (ADR-0034).
+
+  A withdrawal is the case the ceiling needed that for. It does not credit the
+  boundary account: it consumes the debit leg the account issued and returns the
+  remainder as a smaller debit leg, so the balance moves towards zero and never
+  past it. An earlier record held that a ceiling could not bound a leg, because
+  every credit creates a credit leg. Such an account receives value by consuming its
+  own issuance instead.
+
+- Every account selects its postings. One with no floor spends the credit legs
+  it holds and mints only the part they do not cover, where it used to mint the
+  whole debit and consume nothing. Its live set therefore nets down instead of
+  only growing. This reverses the minted offset and restores the two costs that record
+  removed: a funding entry reads the live set of the boundary account, and two
+  concurrent entries that debit it claim the same legs, so one is rejected as a
+  double spend. See `doc/performance.md`, which carries the figures and a
+  measured regression on the SQLite path.
+
+- `TransferBuilder::deposit` does not come back. That verb was a workaround for
+  a cost and not for a correctness gap, and the shortfall branch covers a funding
+  entry on its own.
+
+- Change names its own owner as its `payer`. A ceiling account returning part of
+  a consumed issuance and one issuing fresh value both create a debit leg with
+  the same owner, and a turnover read that cannot tell them apart reports value
+  that never moved.
+
+- `ValidationError::DebitLegForbidden` becomes `ValidationError::LegForbidden`,
+  which carries the `side` and states both bounds.
+
+- `LedgerTx::spend_live` returns `Vec<PostingId>`. `SpentPosting` is gone: its
+  owner and asset existed only to key the balance aggregate, so the SQL
+  `RETURNING` list narrows to the two id columns.
+
+### Removed
+
+- `AccountFlags::BALANCE_MUST_NET_TO_ZERO`, the clearing rule, with
+  `Account::balance_must_net_to_zero`, `must_net_to_zero`,
+  `ValidationError::NotCleared` and `CommitRejection::NotCleared`. It bounded a
+  balance at exactly one point, which no rule about a leg can state (ADR-0034).
+
+  **An account stored with bit 6 set becomes unbounded, and nothing warns you.**
+  Bit 6 is now `RESERVED_6` and keeps its value, so the row still reads back,
+  but the rule is gone. No column changes and no migration runs. Find those
+  accounts before upgrading.
+
+- `LedgerError::RedundantBalanceConstraint`. It existed only to refuse the
+  clearing rule beside a bound.
+- `LedgerError::UnderFetchedState`, `kuatia_core::constrained_balance_keys`, the
+  balance key set of `RequiredState`, and `PlanInput::balances`. Validation reads
+  no balance, so there is nothing to under-fetch.
+- `ValidationError::OverdraftExceeded` and `::SurplusExceeded`, with
+  `CommitRejection::OverdraftExceeded` and `::SurplusExceeded`. A breach is
+  refused as `LegForbidden` or as `InsufficientFunds`, before a transaction
+  opens.
+- `LedgerTx::live_balance` and `::live_balances`. `PostingStore` keeps both,
+  because `balance_exact` and the projection fold read them.
+- `BatchOverlay::balance`, with the per-key delta map behind it.
+- The `clearing_account` example.
+
+### Notes
+
+- `CANONICAL_VERSION` holds at 6 and the golden vector does not move. No field
+  is added to, removed from or reordered in the canonical preimage, and renaming
+  bit 6 changes no bit value, so no stored id and no account snapshot hash
+  changes.
+- An intent does resolve to a different envelope, so the same `TransferBuilder`
+  call now yields a different `TransferId`. An idempotency key derived from an
+  intent rather than from a stored receipt is not stable across this upgrade.
 
 ### Added
 
@@ -61,21 +470,21 @@ In this order, before the first commit against an upgraded database:
   remainder, ties broken by position, so the parts sum to the total exactly,
   each part is within one minor unit of its exact share, and the same input
   always gives the same split. There is no split verb: the caller feeds each
-  part to `TransferBuilder::transfer`, which stays the only one (ADR-0043).
+  part to `TransferBuilder::transfer`, which stays the only one (ADR-0033).
 - An example, `split`, which divides one dollar between three parties.
 - A deterministic fault injection in `crates/kuatia/tests/simulation.rs`. A
   store wrapper fails the nth step of a commit transaction, and `Ledger::verify`
   is the assertion, so the invariant is the library's own and not the test's.
-  ADR-0015 claims a commit is all-or-nothing and removed the whole recovery
+  ADR-0012 claims a commit is all-or-nothing and removed the whole recovery
   subsystem on that claim, and no test asserted it. The sweep covers every step
   of one commit and three points inside a batch, and the step number is the
-  whole reproduction (ADR-0042).
+  whole reproduction.
 - Property tests in `kuatia-core` and `kuatia-money`, over the greedy selection,
   the agreement between resolve and validate, the content address, the 16-byte
   storage codec, the checked arithmetic and the decimal round trip. The codec is
-  the one piece whose failure is silent: ADR-0016 lets the database order an
+  the one piece whose failure is silent: ADR-0013 lets the database order an
   amount column directly, and one inversion would corrupt `MIN`, `MAX` and every
-  range predicate with no error (ADR-0042).
+  range predicate with no error.
 - `Finding::MissingLivePosting`, a sixth kind of finding for the audit walk. A
   posting a transfer created that is neither live nor consumed is value that
   left the ledger with no entry for it.
@@ -84,7 +493,7 @@ In this order, before the first commit against an upgraded database:
   carried a figure, so each was argued from the shape of the code. The targets
   are `commit`, `reads`, `audit` and `durability`, the last behind the `sqlite`
   feature. No record quotes a number, because a record outlives the machine that
-  produced it (ADR-0041).
+  produced it.
 
 ### Fixed
 
@@ -95,8 +504,7 @@ In this order, before the first commit against an upgraded database:
   which is the exact shape a half-applied transaction would leave, and the one
   fault class the walk existed to catch was the one it missed. The fix costs no
   new store read, because a created posting's id is the transfer plus its
-  position in the envelope. Found by the fault injection on its first run
-  (ADR-0042).
+  position in the envelope. Found by the fault injection on its first run.
 - `InMemoryStore` indexes its event log by dedup key. An append deduplicates on
   that key and used to find it by walking the whole stream, formatting a key per
   stored event, so every commit paid for every event the ledger ever recorded.
@@ -111,8 +519,8 @@ In this order, before the first commit against an upgraded database:
   an index makes.
 
   Both were in the reference store and in neither backend's design: the SQL
-  backend always had both indexes. The benchmarks of ADR-0041 found them on
-  their first run.
+  backend always had both indexes. The benchmarks found them on their first
+  run.
 
 ### Added
 
@@ -126,10 +534,10 @@ In this order, before the first commit against an upgraded database:
   `VerifyReport` of what it read and a `Vec<Finding>` of what it could not
   reconcile, and it repairs nothing. `kuatia_core::verify` holds the pure half
   as `check_conservation` and `check_id` over a `RecordFault`. The walk crosses
-  every account, which ADR-0023 forbids of a request-path read, so ADR-0038
+  every account, which ADR-0020 forbids of a request-path read, so ADR-0031
   states the exemption for an administrative operation. It is point-in-time:
   the transfer log pages by a commit time that is not unique, so a commit
-  landing during the walk can be read twice or missed (ADR-0038).
+  landing during the walk can be read twice or missed (ADR-0031).
 - `PostingStore::page_live_postings`, which pages the whole live index by
   posting id with no account filter. It exists for the audit walk, and it is
   the only read on the trait that no account bounds.
@@ -145,14 +553,14 @@ In this order, before the first commit against an upgraded database:
   clock, which is every native commit. The instant is outside the content
   address, so an entry imported with its original movements, reference and
   value date keeps the `TransferId` it had, and `CANONICAL_VERSION` holds at 6.
-  ADR-0019 rejected this feature and named the hazard: a row behind a cache
+  ADR-0016 rejected this feature and named the hazard: a row behind a cache
   watermark that `balance` never folds while `balance_exact` counts it. The
   ledger now refuses a supplied instant at or below the newest cache point of
   any `(account, asset)` the commit touches, as
   `LedgerError::CommitTimeBehindWatermark`, which makes that case unreachable.
   An import therefore runs into a fresh ledger or before the reads that build
   those points. The event stream still orders by `seq`, so imported history
-  reaches a subscriber as new (ADR-0037).
+  reaches a subscriber as new (ADR-0030).
 - `Ledger::set_metadata`, which replaces the metadata of an account as a new
   version. The metadata was create-only, so a correction needed a second
   account and split one entity's history across two ids. The `accounts` row is
@@ -162,7 +570,7 @@ In this order, before the first commit against an upgraded database:
   transfer and not a record-keeping change. A closed account refuses it. A
   holding account of an inflight transaction refuses it as
   `LedgerError::InflightMetadataIsFixed`, because its map carries the deadline
-  that `expire_due` reads back (ADR-0035).
+  that `expire_due` reads back (ADR-0028).
 - `LedgerEventKind::AccountMetadataChanged`, emitted by `set_metadata` and
   keyed on `(account, version)` like the other account transitions.
 - `Ledger::commit_each`, which commits each transfer on its own and returns one
@@ -173,7 +581,7 @@ In this order, before the first commit against an upgraded database:
   `Result`, because no failure of the call is global and an empty slice commits
   nothing. No cap applies either: the cap on a batch bounds how long one
   transaction holds the account-head locks, and this verb holds one
-  transaction at a time (ADR-0034).
+  transaction at a time (ADR-0027).
 - `Side`, which is `Debit` or `Credit`. A `Posting` and a `NewPosting` now
   carry one beside an `Amount` that is a magnitude. A caller names the side,
   and the stored sign comes from it. Arithmetic can produce a wrong magnitude
@@ -181,19 +589,19 @@ In this order, before the first commit against an upgraded database:
   `signed()` applies the side where a signed value is still what the work
   needs, and `Side::split` reverses it on a storage read. Nothing stored moves:
   the preimage writes the same bytes, so `CANONICAL_VERSION` holds at 6 and no
-  `TransferId` changes (ADR-0030).
+  `TransferId` changes (the posting side as a type).
 - `AccountFlags::CREDIT_NORMAL`, which declares that an account is normally net
   credited and enforces nothing. `Ledger::balance_in_normal_side` orients a
   balance onto that side. So a boundary account states a positive figure where
   `balance` reads negative, and a figure that comes back negative is a contra
-  balance. Debit normal is the default (ADR-0031).
+  balance. Debit normal is the default (ADR-0025).
 - `Ledger::turnover`, the gross debit and credit of one account over its whole
   history. A balance says where an account stands and only this says how much
   passed through it. Both totals are magnitudes and neither falls. It counts
   the legs that face a counterparty. So change counts on neither side, a
   compaction counts as nothing, and value routed through a clearing account
   counts on both. A cache point stores the pair beside the balance, and
-  migration 017 adds the two columns (ADR-0032).
+  migration 017 adds the two columns (ADR-0026).
 - `AccountFlags::BALANCE_MUST_NET_TO_ZERO`, which bounds a balance at exactly
   zero. Value passes through a clearing or suspense account inside one
   transfer, and settles in none of it. An entry that would leave value behind
@@ -201,7 +609,7 @@ In this order, before the first commit against an upgraded database:
   transaction. It bounds the balance and never a posting, which is what lets
   one transfer credit the account and debit it at once. `create_account`
   refuses it beside either balance bound, as
-  `LedgerError::RedundantBalanceConstraint` (ADR-0033).
+  `LedgerError::RedundantBalanceConstraint` (the clearing rule).
 - `kuatia_core::totals`, which holds what an envelope moves: the signed change
   per account, and the gross debit and credit per asset. The two sides of an
   envelope are not the two sides of the book, so a deposit satisfies
@@ -222,7 +630,7 @@ In this order, before the first commit against an upgraded database:
   inside the transaction arrives as `LedgerError::BatchRejected`, which names
   the position of the leg and carries the error it would have produced alone.
   `confirm` also compares the running claim on one hold against what that hold
-  holds, rather than each movement against the same balance (ADR-0040).
+  holds, rather than each movement against the same balance (ADR-0032).
 - `TransferRecord` gained a `canonical_version` field, so a struct literal
   needs it. This breaks a third-party `Store` implementation that constructs
   the record.
@@ -238,7 +646,7 @@ In this order, before the first commit against an upgraded database:
   `ResolveError` and `TransferError` stay open, because a caller matches the
   `LedgerError` they convert into. The store outcome enums stay open as a
   closed protocol, and `Side`, `PostingState`, `PostingFilter` and
-  `InflightState` stay open as closed domains (ADR-0036).
+  `InflightState` stay open as closed domains (ADR-0029).
 - `LedgerEventKind` and `LedgerError` each gained a variant, so an exhaustive
   match over either one needs a new arm. The event kind is
   `AccountMetadataChanged` and the error is `InflightMetadataIsFixed`.
@@ -268,7 +676,7 @@ In this order, before the first commit against an upgraded database:
   keeps working. A key with no live posting reads as zero and never as missing,
   because a caller asks for it to check a bound against it. A grouped balance
   is one account and one asset per group, so no read folds value across
-  accounts (ADR-0023). The sums stay the exact ones (ADR-0016).
+  accounts (ADR-0020). The sums stay the exact ones (ADR-0013).
 - A create no longer probes for the row it is about to insert. `SELECT ... FOR
   UPDATE` locks nothing on PostgreSQL when the row is absent, and that is the
   only state a create races on. So the lock was nothing, and the `ON CONFLICT
@@ -289,7 +697,7 @@ In this order, before the first commit against an upgraded database:
   reads inside it. A backend that can apply a whole transfer more cheaply can
   still override either provided method. *(breaking for a hand-written `Store`
   outside the workspace, which now implements `begin` and the `LedgerTx` steps
-  instead of the two commit methods)* (ADR-0028)
+  instead of the two commit methods)* (ADR-0023)
 
 ### Added
 
@@ -305,7 +713,7 @@ In this order, before the first commit against an upgraded database:
   than `MAX_BATCH_TRANSFERS`, and for the case where the progress of the
   earlier legs must survive a later failure. `commit_batch` is provided over
   `CommitStore::begin`, like the single commit, so no backend writes batch code
-  and none can make one non-atomic (ADR-0028, ADR-0029)
+  and none can make one non-atomic (ADR-0023, ADR-0024)
 - `BatchOverlay` in `kuatia-core`, the state a batch folds forward between its
   legs. Resolve and validate run before the commit transaction, so neither sees
   what the batch itself planned. It carries the consumed posting ids, the
@@ -319,7 +727,7 @@ In this order, before the first commit against an upgraded database:
   `Ledger::commit` for a book, a value date, or a compound entry.
 - `AccountFlags::CREDIT_MUST_NOT_EXCEED_DEBIT`, a balance ceiling at zero, with
   `Account::credit_must_not_exceed_debit(id)` and `Account::forbids_surplus()`.
-  ADR-0012 recorded the missing mirror of the floor, and this closes it. Set it
+  the single balance-constraint flag recorded the missing mirror of the floor, and this closes it. Set it
   on the account at the boundary of the ledger to say that the ledger must
   never owe value to the outside world. It bounds the balance alone and never a
   posting, because a positive posting is what every credit creates. That
@@ -341,7 +749,7 @@ In this order, before the first commit against an upgraded database:
   background once the live set passes `compaction_threshold`, on the trigger
   that already appends a cache point. `ProjectionConfig` carries that threshold
   and `compaction_limit`, which caps one call so a long-neglected account
-  converges over several. See ADR-0024.
+  converges over several. See ADR-0021.
 - `PostingStore::live_posting_count(account, asset)` counts the live rows of one
   pair. It counts rows and not money, so it is a plain `COUNT(*)`.
 - `kuatia` is now the only crate an application names in `Cargo.toml`. It
@@ -521,7 +929,7 @@ In this order, before the first commit against an upgraded database:
   the assets to ask about. Assets the account has no live posting of are absent
   rather than reported as zero. No read aggregates across accounts. So a trial
   balance, a balance sheet and a P&L are the application's to build. The event
-  stream is where a cache can hold them (ADR-0023). `holdings` and `balances`
+  stream is where a cache can hold them (ADR-0020). `holdings` and `balances`
   are bounded by one account, which is what lets the store be sharded on it
   later.
 - Amounts are what the ledger stores and what it hands back. `Movement`,
@@ -530,13 +938,13 @@ In this order, before the first commit against an upgraded database:
   definition, so a stored record decodes with no registry to consult. The
   content address is unchanged: it still hashes the asset's id and the value,
   and a golden vector in `kuatia-core` asserts it. The amount columns are
-  unchanged too, so ADR-0016's exact sums and indexes still work. A posting
+  unchanged too, so ADR-0013's exact sums and indexes still work. A posting
   read left-joins the registry to rebuild the amount. It fails loudly on a
   missing asset, and it drops no row. `Cent` no longer appears in any public
   signature. An `Amount` gives up `Display`, checked arithmetic that refuses
   two assets, and `minor_units() -> i128`. The other crates reach the integer
   through `kuatia_types::internals`. `AssetId` stays public as the name of an
-  asset. *(breaking throughout)* (ADR-0021)
+  asset. *(breaking throughout)* (ADR-0018)
 - An asset registry, and an `Amount` that carries its asset. `Asset { id, code,
   symbol, decimals }` is a row written once and never updated; `AssetStore`
   adds `create_asset`/`get_asset`/`list_assets` and migration `014_assets`.
@@ -553,7 +961,7 @@ In this order, before the first commit against an upgraded database:
   asset's side (`usd.amount("100.00")?`), so one handle serves several
   movements and no clone is needed. `Arc<Asset>` stops at the public API, so
   nothing stored moves and `CANONICAL_VERSION` stays at 6. *(breaking: every
-  balance read, and any caller matching on `InsufficientFunds`)* (ADR-0020)
+  balance read, and any caller matching on `InsufficientFunds`)* (ADR-0017)
 - `Cent: TryFrom<i128>`, the range-checked conversion that previously existed
   only inside the canonical and storage byte decoders.
 - `Ledger::balance_as_of(account, asset, as_of)`, the balance as it stood at a
@@ -564,7 +972,7 @@ In this order, before the first commit against an upgraded database:
   postings, which carry no timestamp, so the read folds transfers. With no
   cache point below `as_of`, it folds the whole history up to it. An as-of read
   appends no cache point. No new storage method and no decision of its own: the
-  storage lookup already took an `as_of` (ADR-0013).
+  storage lookup already took an `as_of` (ADR-0011).
 - `TransferBuilder::value_date(..)` and the `ValueDate` calendar-day type, for
   an entry booked on a different day than it belongs to. That is a correction,
   a late settlement, or a future-dated order. `TransferQuery` gains
@@ -574,7 +982,7 @@ In this order, before the first commit against an upgraded database:
   are two transfers. `CANONICAL_VERSION` moves to 6, and a content address
   computed under an earlier version does not reproduce. `created_at` is
   unchanged and still not caller-supplied. Migration `013_value_date`.
-  (ADR-0019)
+  (ADR-0016)
 - `TransferBuilder::reference(..)`, which writes a caller-supplied reference
   under the reserved `REFERENCE_KEY` metadata key. A transfer's id is the hash
   of its content. So a transfer that consumes nothing (a deposit, an issuance)
@@ -596,7 +1004,7 @@ In this order, before the first commit against an upgraded database:
   delete's affected count is the atomic single-winner claim), freeze and close,
   and the no-overdraft floor. Multi-transfer composition is a plain LIFO runner
   over `commit` and `reverse` instead of a saga interpreter. *(breaking for
-  `Store` implementors, and `Ledger::recover` is gone)* (ADR-0015)
+  `Store` implementors, and `Ledger::recover` is gone)* (ADR-0012)
 - Amount columns are native integers the database can add up exactly:
   `NUMERIC(39,0)` on PostgreSQL and a 16-byte order-preserving `BLOB` on
   SQLite, through migrations `011`. An amount used to be stored in a form only
@@ -608,7 +1016,7 @@ In this order, before the first commit against an upgraded database:
   a wrap. Ordering and range predicates work on the column directly. No
   floating point goes near an amount. Everything that is not an exact aggregate
   over one of these columns is still computed in Rust, with checked arithmetic.
-  *(on-disk format change)* (ADR-0016)
+  *(on-disk format change)* (ADR-0013)
 - `payer` is provenance and no longer part of a transfer's identity, so it left
   the content-address preimage. Two transfers that differ only in who paid are
   now one transfer, and the second commit is reported as a replay. That is the
@@ -624,7 +1032,7 @@ In this order, before the first commit against an upgraded database:
   `015_asset_code_unique`), and `AssetStore` gains `get_asset_by_code`. The
   by-id lookup is now `asset_by_id`, and `create_asset` stays for a caller that
   wants to choose the id. *(breaking: `Ledger::asset` has a new meaning)*
-  (ADR-0022)
+  (ADR-0019)
 - Anything that names an asset takes `impl Into<AssetId>`:
   `BookBuilder::allow_asset` and the `Ledger` reads (`asset`, `balance`,
   `balance_exact`, `balance_as_of`, `balances`). An `Asset`, an `Arc<Asset>`, a
@@ -653,12 +1061,12 @@ In this order, before the first commit against an upgraded database:
   `amount` is anything convertible into an `Amount`. A failed conversion is
   held until `build`, which now returns `Result<Transfer, AmountError>`. That
   retires `deposit`'s mid-chain `Result`, which was the one verb that broke the
-  fluent chain. *(breaking for every builder call site)* (ADR-0020)
+  fluent chain. *(breaking for every builder call site)* (ADR-0017)
 - `kuatia_money::Amount` is `Scale` and `ParseAmountError` is
   `ParseDecimalError`. The old name described a decimal-place count that parsed
   and formatted and was never stored, and it is the name the asset-carrying
   value wants. An asset's scale is reachable as `asset.scale()`. *(breaking)*
-  (ADR-0020)
+  (ADR-0017)
 - `SubAccountBalance::value` is `amount`, and carries an `Amount`. *(breaking)*
 - The dashboard's hardcoded asset table is gone: it registers its assets in the
   ledger and reads precision back from there. Its `/api/overview` issued
@@ -667,17 +1075,17 @@ In this order, before the first commit against an upgraded database:
   `reverse`, the inflight entry points and `workflow::run_transfers` take
   `&self`, so `Ledger::new(store)` is usable directly. An `Arc<Ledger>` still
   derefs, so a caller that wants to share one still can. *(breaking only for
-  code naming the receiver type)* (ADR-0018)
+  code naming the receiver type)* (ADR-0015)
 - `EnvelopeId` is `TransferId` and `EnvelopeRecord` is `TransferRecord`, so the
   public surface speaks of transfers throughout. `Envelope`, `EnvelopeBuilder`
   and `commit_envelope` keep their names as the resolved form. Nothing stored
   changes: no migration, no content address and no dedup key moves.
-  *(breaking)* (ADR-0018)
+  *(breaking)* (ADR-0015)
 - `Ledger::compute_balance` is `balance_exact`, beside `balance`, so a call site
   says whether it took the cached read or the authoritative one. *(breaking)*
-  (ADR-0018)
+  (ADR-0015)
 - `Ledger::with_snapshot_interval` and `with_projection_grace_ms` become one
-  `with_projection_config(ProjectionConfig { .. })`. *(breaking)* (ADR-0018)
+  `with_projection_config(ProjectionConfig { .. })`. *(breaking)* (ADR-0015)
 - `kuatia::saga` is now `kuatia::workflow`, and `run_movements` is
   `run_transfers`, which takes the transfers themselves. Its own `Movement`,
   `PayInput` and `DepositInput` described legs it then rebuilt with
@@ -693,23 +1101,23 @@ In this order, before the first commit against an upgraded database:
 
 - `TransferBuilder::movement_ref` and `pay_ref`. Both pushed the same `Movement`
   as `movement` and `pay`: ADR-0007 meant them for subaccount endpoints, but
-  every endpoint is a full `AccountId` already. *(breaking)* (ADR-0018)
+  every endpoint is a full `AccountId` already. *(breaking)* (ADR-0015)
 - `Ledger::append_cache_point` moves to
   `ledger.projection().append_cache_point(..)`, since it maintains the balance
-  cache and reads no balance. *(breaking)* (ADR-0018)
-- The reservation protocol, which the atomic commit of ADR-0015 had left without
+  cache and reads no balance. *(breaking)* (ADR-0015)
+- The reservation protocol, which the atomic commit of ADR-0012 had left without
   a producer. `PostingState::Reserved`, `PostingFilter::{Active, Reserved}`,
   `ReservationId` and `TransitionId` are gone, and `live_postings.reservation` is
   dropped by migration `012_drop_reservation`. A posting is live or spent, with
   nothing in between. *(breaking: `PostingState::Active` is now `Live`, which
   also changes its serde representation, and the dashboard reports a posting's
-  status as "Live" rather than "Active")* (ADR-0017)
+  status as "Live" rather than "Active")* (ADR-0014)
 - Six `Store` write methods: `reserve_postings`, `release_postings`,
   `deactivate_postings`, `insert_postings`, `append_account_version` and
   `store_transfer`. Nothing called them. `Ledger::store()` returns the trait,
   so they were a public route to spend a posting or append a version. None of
   the guards the commit transaction enforces applied. `CommitStore` is now the
-  only way either is written. *(breaking for out-of-tree backends)* (ADR-0017)
+  only way either is written. *(breaking for out-of-tree backends)* (ADR-0014)
 
 
 ## [0.3.0] - 2026-07-30
@@ -723,15 +1131,15 @@ In this order, before the first commit against an upgraded database:
   never summed across subaccounts. (ADR-0007)
 - Inflight holds: authorize, confirm, and void value through per-destination
   holding subaccounts. An authorization reserves funds and commits none of
-  them, and a void returns them. (ADR-0009)
+  them, and a void returns them. (ADR-0008)
 - IBAN-style account identifiers. `AccountId` has a fixed 20-character
   `Display`/`FromStr` form for presentation and routing, which is a base-36
   body plus two mod-97 check digits. Storage keeps the two integer legs.
-  (ADR-0010)
+  (ADR-0009)
 - Cached balance projection. An append-only balance snapshot, refreshed lazily
   off the read path once enough activity accrues, shortens the everyday balance
   read. The authoritative live-posting sum stays the source of truth.
-  (ADR-0013)
+  (ADR-0011)
 - `SagaStore::get_saga`, a keyed read for a single write-ahead record, so
   recovery no longer scans every pending record.
 - Continuous integration now runs the storage conformance suite against
@@ -746,13 +1154,13 @@ In this order, before the first commit against an upgraded database:
   roll-forward crash recovery in place of a monolithic commit transaction.
   (the dumb-storage saga recovery) *(breaking for `Store` implementors)*
 - Account balance constraint collapsed to the single
-  `DEBIT_MUST_NOT_EXCEED_CREDIT` flag; overdraft is allowed by default. (ADR-0012)
+  `DEBIT_MUST_NOT_EXCEED_CREDIT` flag; overdraft is allowed by default. (the single balance-constraint flag)
 - The SQL schema separates append-only value tables from disposable
-  active/reserved index tables. (the active and reserved index tables, ADR-0011)
+  active/reserved index tables. (the active and reserved index tables, ADR-0010)
 - Intent resolution is pure and preserves typed errors across the saga.
 - Internal structure. The `Ledger` was split into concern-named submodules. The
   commit-safety invariant is documented and its double-spend guard named
-  (ADR-0014). The write-ahead recovery record moved into one `pending` module,
+  (the commit-safety map). The write-ahead recovery record moved into one `pending` module,
   and the balance computation into one module of its own.
 
 ### Removed
@@ -763,8 +1171,8 @@ In this order, before the first commit against an upgraded database:
 
 - Document that the ledger supports journaling. A committed transfer is a
   journal entry, a transfer with several movements is a compound journal entry,
-  and the transfer log is the accounting journal. Adds `doc/journaling.md` and
-  ADR-0008, and notes it in the README overview.
+  and the transfer log is the accounting journal. Adds `doc/journaling.md`, and
+  notes it in the README overview.
 
 ## [0.2.0] - 2026-07-01
 

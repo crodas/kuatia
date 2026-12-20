@@ -48,20 +48,20 @@ lands on, so a caller never writes one. `build` refuses an amount that is zero
 or negative.
 
 An amount serializes with its asset's definition beside the value. So a stored
-movement reads back whole, and nothing has to consult the registry (ADR-0021).
+movement reads back whole, and nothing has to consult the registry (ADR-0018).
 The content address is the exception. It hashes the asset's id and the value
 alone. So a code or a symbol that someone writes differently cannot re-identify
 a transfer.
 
-Every operation is one or more movements. The resolve step aggregates the net
-debit per (account, asset) pair, and it then selects postings for a pair that
-owes value and forbids overdraft.
+Every operation is one or more movements. The resolve step nets both sides per
+(account, asset) pair, and it then covers each net from the legs the account
+already holds.
 
 ## The verb
 
 There is one verb. A payment, a deposit and a withdrawal are the same call. The
 balance constraint of the account on the debit side is what tells them apart
-(ADR-0025).
+(ADR-0022).
 
 It takes one `amount`, which is anything that converts into an
 [`Amount`](glossary.md#amount):
@@ -96,14 +96,15 @@ Produces one movement:
 |------|----|-------|--------|
 | A | B | USD | 50 |
 
-What resolve does with it depends on account A alone:
+What resolve does with it depends on the bound each account carries:
 
-| A forbids overdraft | What resolve does |
-|---|---|
-| yes | Selects postings from A to cover 50, and returns the change to A. Fails with `InsufficientFunds` when the postings do not cover it. |
-| no | Creates a -50 posting on A and consumes nothing. |
-
-Either way it creates a +50 posting on B.
+| Account | Side of the entry | What resolve does |
+|---|---|---|
+| A, forbids overdraft | debit | Selects credit legs from A to cover 50, and returns the change to A. Fails with `InsufficientFunds` when they do not cover it. |
+| A, no bound | debit | Selects what A holds, and mints a debit leg for whatever it does not cover. |
+| A, forbids a surplus | debit | Creates a debit leg of 50 and consumes nothing. |
+| B, no bound or forbids overdraft | credit | Creates a credit leg of 50. |
+| B, forbids a surplus | credit | Selects debit legs from B to absorb 50, and returns the change to B. Fails when B issued less than 50. |
 
 ### The one-line form
 
@@ -113,10 +114,9 @@ A transfer of one movement needs no builder:
 ledger.transfer(debit, credit, ("50.00", &usd), "order-91").await?;
 ```
 
-The reference is not optional here. A transfer id is the hash of its content,
-and a debit account that permits overdraft consumes nothing. So two calls of the
-same amount between the same pair of accounts are one transfer, and the second
-commit reports a replay. See [Identity](#identity-and-the-reference) below. Use
+The reference is not optional here. A transfer id is the hash of its content, so
+two calls of the same amount between the same pair of accounts can resolve to
+one envelope and the second commit then reports a replay. See [Identity](#identity-and-the-reference) below. Use
 `TransferBuilder` and `ledger.commit` for a book, a value date, or more than one
 movement in one atomic entry.
 
@@ -128,8 +128,8 @@ Both accounts forbid overdraft, so both must hold what they spend.
 ledger.transfer(alice, bob, ("50.00", &usd), "order-91").await?;
 ```
 
-Resolve selects postings from Alice to cover 50 and creates a +50 posting on
-Bob. It returns the change to Alice when the selected postings exceed 50.
+Resolve selects credit legs from Alice to cover 50 and creates a +50 posting on
+Bob. It returns the change to Alice when the selected legs exceed 50.
 
 ### A deposit
 
@@ -141,14 +141,15 @@ ordinary account that permits overdraft, which means an account without the
 ledger.transfer(external, alice, ("100.00", &usd), "deposit-1").await?;
 ```
 
-The external account proves nothing, so resolve creates a -100 posting on it
-and a +100 posting on Alice, and it consumes nothing.
+The external account holds no credit leg to spend, so resolve mints a debit leg
+of 100 on it and creates a credit leg of 100 on Alice.
 
-Conservation: created sum = -100 + 100 = 0. Consumed sum = 0. Both sides
-balance (ADR-0026).
+Conservation: those two offset each other, so step 1 cancels the pair and the
+created side is empty. The consumed side is empty too, and both come to nothing.
+That pair is the whole reason a funding entry conserves against nothing.
 
-This reads no postings at all. The boundary account holds the largest live set
-in the ledger, and nothing in the deposit path touches it.
+This reads the live set of the boundary account, which is the largest in the
+ledger. `compact` is what bounds that read (ADR-0034).
 
 ### A withdrawal
 
@@ -158,49 +159,62 @@ The same call with the boundary account on the credit side.
 ledger.transfer(alice, external, ("30.00", &usd), "withdrawal-1").await?;
 ```
 
-Resolve selects postings from Alice to cover 30, creates a +30 posting on the
-external account, and returns the change to Alice.
+Resolve selects credit legs from Alice to cover 30 and returns her change. The
+external account does not take a credit leg: it consumes one of the debit legs
+it issued and returns the remainder as a smaller debit leg, so its balance moves
+towards zero and never past it. Past what it issued there is nothing left to
+consume, and the entry is refused.
 
 ## Resolve Algorithm
 
 The resolve step converts a `Transfer`, which is the intent, into an `Envelope`,
 which holds concrete postings. It uses a two-pass algorithm:
 
-### Pass 1: Create output postings and aggregate debits
+### Pass 1: Draft the credit legs and net both sides
 
 For each movement:
-1. Create a `NewPosting { owner: to, asset, value: amount }`. Set
+1. Create a `NewPosting { owner: to, side: Credit, amount }`. Set
    `payer: Some(from)` when `from != to`.
-2. Add the movement's amount into a net debit map, keyed by `(from, asset)`.
+2. Add the amount into a net debit map, keyed by `(from, asset)`.
+3. Add the amount into a net credit map, keyed by `(to, asset)`.
 
-### Pass 2: Pay each debit
+### Pass 2: Cover each net from the legs the account holds
 
-Selection exists to prove that an account holds what it owes, so only an account
-with a floor runs it (ADR-0026).
+A bound names the leg an account may not create, and selection is how the
+account settles a net it cannot create the leg for (ADR-0034). So:
 
-For each `(account, asset)` pair where the net debit is above 0:
+| Account | Covers a net debit by | Covers a net credit by |
+|---|---|---|
+| forbids overdraft | consuming its credit legs, or failing | taking a credit leg |
+| forbids a surplus | taking a debit leg | consuming its debit legs, or failing |
+| neither | consuming its credit legs, then minting the rest | taking a credit leg |
 
-1. Read the flag of the account. An account absent from the loaded set counts as
-   one that forbids overdraft, so an under-fetch refuses the transfer and never
-   mints value.
-2. The account permits overdraft, which means it has no
-   `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. Then create one **debit leg** for the
-   whole net debit and consume nothing. This reads no postings.
-3. The account forbids overdraft. Then query its live postings for that asset.
-   - The credit postings cover the net debit: run a greedy largest-first
-     selection and compute `change = selected sum - net debit`. Create a change
-     posting for a change above 0, which returns the remainder to the account as
-     a credit leg.
-   - The credit postings do not cover it: fail with `InsufficientFunds`.
+The drafted credit leg of pass 1 is dropped for an account that forbids a
+surplus, because that account may not create one. Its net credit covers it
+instead.
 
-A pair with a net debit of 0 or below needs no work at all, so resolve skips it.
+For each net that selection covers:
 
-### Aggregation benefit
+1. Filter the live set to the legs of the side the account may consume: credit
+   legs for a net debit, debit legs for a net credit. An account absent from the
+   loaded set counts as one that forbids overdraft, so an under-fetch refuses the
+   transfer and never mints value.
+2. Take them greedily largest-first, and stop once the sum meets the net. The
+   store answers that prefix rather than the whole set (ADR-0037), and the
+   posting id breaks a tie between two legs of equal magnitude.
+3. The legs cover the net: create a change posting for the remainder, on that
+   same side. Change names its own owner as its payer.
+4. The legs fall short: an account with no bound mints one leg of the opposite
+   side for the shortfall, and a bounded account fails with `InsufficientFunds`.
 
-Resolve aggregates the debits before selection, so several movements that debit
-the same account share one selection pass. Take a transfer with two payments
-from account A, of 50 and 30. Resolve then selects postings once for 80 rather
-than twice.
+A net of 0 or below needs no work at all, so resolve skips it.
+
+### Netting benefit
+
+Resolve nets each side before selection, so several movements that debit the
+same account share one selection pass. Take a transfer with two payments from
+account A, of 50 and 30. Resolve then selects legs once for 80 rather than
+twice.
 
 ## Envelope
 
@@ -231,11 +245,11 @@ content, and the second payment consumes what the first one left behind. So two
 payments of the same amount to the same account are two transfers, and the
 caller does nothing to make that true.
 
-A transfer that consumes nothing cannot distinguish itself. A debit account
-that permits overdraft mints its posting and spends none. So two transfers of
-the same amount out of it into the same account are byte-identical.
-The ledger discards the second one as a replay. That covers every deposit and
-every issuance.
+A transfer that consumes nothing cannot distinguish itself. A debit account with
+nothing to spend mints its posting and consumes none. So two transfers of the
+same amount out of it into the same account are byte-identical, and the ledger
+discards the second one as a replay. That covers the first deposit through a
+fresh boundary account, and every issuance.
 
 Set `reference` on anything that can legitimately repeat:
 
@@ -264,7 +278,7 @@ Two dates, and they answer different questions:
 | `created_at` | the ledger at commit, or an import | the instant this entry was recorded | `from_ts` / `to_ts` |
 | `value_date` | the caller, optional | the day this entry takes effect | `from_value_date` / `to_value_date` |
 
-`created_at` is the clock the balance cache folds its tail against (ADR-0013).
+`created_at` is the clock the balance cache folds its tail against (ADR-0011).
 A backdated one would hide a transfer behind a cache point that exists, and the
 cached balance would then be silently wrong. So a caller sets it for one
 purpose only, which is an import of a ledger that already recorded the entry,
@@ -300,8 +314,8 @@ assigned at append, so an imported transfer reaches a subscriber as a new event
 whatever its commit instant. An import into a deployment with live subscribers
 must account for that (ADR-0005).
 
-See [ADR-0037](adr/0037-a-caller-supplied-commit-time.md), which amends
-[ADR-0019](adr/0019-value-date-separate-from-commit-time.md).
+See [ADR-0030](adr/0030-a-caller-supplied-commit-time.md), which amends
+[ADR-0016](adr/0016-value-date-separate-from-commit-time.md).
 
 Set a value date on an entry that belongs to a different day than the day the
 ledger booked it on. A correction, a late settlement and a future-dated order
@@ -331,7 +345,7 @@ reversal.
 An entry with no value date takes effect on the day of its commit. It falls
 outside an explicit value-date window rather than inside every one.
 
-See [ADR-0019](adr/0019-value-date-separate-from-commit-time.md).
+See [ADR-0016](adr/0016-value-date-separate-from-commit-time.md).
 
 ## Transfer Builder
 
@@ -386,10 +400,10 @@ largest, ties broken by position. So the parts sum to the total exactly, each
 part is within one minor unit of its exact share, no part is ever negative, and
 the same input always gives the same split.
 
-There is no split verb. `transfer` stays the only one (ADR-0025), so the caller
+There is no split verb. `transfer` stays the only one (ADR-0022), so the caller
 writes the loop above and the library owns the arithmetic. An empty weight list,
 a list of zeroes and an amount below zero are refused rather than answered. See
-[ADR-0043](adr/0043-an-exact-split-by-weight.md).
+[ADR-0033](adr/0033-an-exact-split-by-weight.md).
 
 ## Commit Path
 
@@ -402,9 +416,10 @@ core, then hands the result to `CommitStore::commit_envelope`. That is one
 transaction, and it spends the consumed postings, inserts the created ones,
 stores the transfer and appends the event.
 
-The transaction re-checks double-spend, freeze and close, and the balance floor
-and ceiling inside itself. So those guards are strict rather than best-effort
-(ADR-0015).
+The transaction re-checks double-spend, and freeze and close, inside itself. So
+those guards are strict rather than best-effort (ADR-0012). It reads no balance,
+because both balance bounds hold from the content of the envelope and the pure
+core settles them (ADR-0034).
 
 `ledger.commit_envelope(envelope)` takes the same path for an envelope that you
 already hold. A hand-built multi-asset envelope, an FX envelope and a reversal
@@ -469,7 +484,7 @@ stays for a longer sequence, and for the case where the progress of the earlier
 legs must survive a later failure. It commits one transfer at a time and
 reverses in LIFO order, which is compensation and not atomicity.
 
-See [ADR-0029](adr/0029-an-atomic-batch-of-transfers.md).
+See [ADR-0024](adr/0024-an-atomic-batch-of-transfers.md).
 
 ### A report of independent commits
 
@@ -518,7 +533,7 @@ legs. `commit_all` is one event with ordered legs. `commit_each` is many events
 that share nothing. `workflow::run_transfers` is the fourth case: many events
 where a later failure must undo the earlier ones.
 
-See [ADR-0034](adr/0034-a-report-of-independent-commits.md).
+See [ADR-0027](adr/0027-a-report-of-independent-commits.md).
 
 ### Compaction
 
@@ -553,31 +568,34 @@ These are the validation steps:
 5. Account snapshot pinning (if provided)
 6. Book policy (if a book is loaded): the book allows the referenced assets,
    accounts and flags
-7. Per-asset conservation: `sum(consumed) == sum(created)`
-8. Negative postings forbidden only on an account that forbids overdraft, which
-   is an account with the `DEBIT_MUST_NOT_EXCEED_CREDIT` flag. An account that
-   permits overdraft can hold one
-9. Balance-constraint enforcement. For an account that forbids overdraft, the
-   projected balance stays `>= 0`. For an account that forbids a surplus, which
-   is one with the `CREDIT_MUST_NOT_EXCEED_DEBIT` flag, it stays `<= 0`
+7. Per-asset conservation, in two steps. Step 1 cancels the created legs that
+   offset each other, so a funding entry's minted pair is gone before anything
+   is summed. Step 2 sums both sides and compares them as amounts, which carries
+   the asset and the direction into the comparison
+8. A created leg lands only on an account that may create that direction. A
+   magnitude needs no check, because an amount carries its direction and its
+   magnitude is never negative. An account that forbids overdraft creates
+   no debit leg, and one that forbids a surplus creates no credit leg. That pair
+   of rules is the whole of both balance bounds, and neither reads a balance
+   (ADR-0034)
 
-Steps 1-7 run in the pure core before the write. `store.commit_envelope(..)`
-then applies the effects in one transaction, and that transaction re-checks the
-stateful guards inside itself. The guards are:
+Every step runs in the pure core, before the write and against the content of
+the envelope alone. `store.commit_envelope(..)` then applies the effects in one
+transaction, and that transaction holds the guards for the state an envelope
+cannot carry:
 
 - Double-spend. The delete of a consumed live posting is the atomic
-  single-winner claim.
+  single-winner claim, and it is the whole proof that an account held what the
+  entry spends.
 - Freeze and close.
-- The floor and the ceiling of an account that carries one, which is steps 8
-  and 9. Each is one exact aggregate over the post-commit live rows. An account
-  with neither flag is not read at all.
 
-The checks and the writes share the transaction, so a balance bound is
-**strict** and not best-effort. Two transfers cannot both pass and together push
-an account past it (ADR-0015, which supersedes the best-effort floor of
-the dumb-storage saga recovery). A
-crash leaves no half-applied state, so there is no write-ahead record and no
-recovery. See `crates/kuatia/tests/concurrency.rs` for the asserted guarantees,
-and [architecture.md](architecture.md).
+It reads no balance. Step 8 settles both bounds from the legs the entry creates,
+and a stateless rule has no time-of-check window, so neither bound needs the
+account lock to be correct (ADR-0034). Two transfers cannot both pass and
+together push an account past a bound, because neither can create the leg that
+would do it and the claim on a row has one winner (ADR-0012). A crash leaves no
+half-applied state, so there is no write-ahead record and no recovery. See
+`crates/kuatia/tests/concurrency.rs` for the asserted guarantees, and
+[architecture.md](architecture.md).
 
 See [architecture.md](architecture.md) for details on each check.

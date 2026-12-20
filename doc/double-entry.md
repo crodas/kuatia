@@ -18,11 +18,33 @@ The next section says which. It is accepted only if this holds, per asset:
 sum(consumed) == sum(created)
 ```
 
-A [posting](glossary.md#posting) is a quantity of one asset on one
-[side](glossary.md#side) of the book, owned by exactly one account. It carries a
-`Side`, which is `Debit` or `Credit`, and a magnitude that is never negative. The
-side says which way the entry goes, and the stored sign comes from it. So a
-credit of 500 stores as `+500`, and a debit of 500 as `-500`.
+A [posting](glossary.md#posting) is a quantity of one asset on one side of the
+book, owned by exactly one account. Its amount carries a
+[`Direction`](glossary.md#direction), which is `Debit` or `Credit`, beside a
+magnitude that is never negative. Both are fields, so the direction is a fact
+about the quantity and never the sign of a number (ADR-0035). A credit of 500
+and a debit of 500 both hold 500, and `into_debit` is what points one the other
+way. The columns are the same shape: a magnitude, and a direction column that
+names the side.
+
+The rule holds two constraints, and a reader often meets them as two separate
+rules:
+
+- An entry destroys no value and creates none. What it consumes, it creates
+  again, in the same asset.
+- An entry that consumes nothing creates legs that cancel. So a created credit
+  needs a counterpart debit, and that pair is how value enters the ledger. The
+  sum above states it already, because a debit and a credit are opposite and
+  both sides come to zero.
+- A debit and a credit net to zero. Add the balances of the accounts one entry
+  touches and the total is zero in each asset. [Why that is double
+  entry](#why-that-is-double-entry) takes the same identity over the whole live
+  set, where it is the trial balance.
+- A posting never moves between accounts. An entry consumes the postings of the
+  payer and creates new postings for the payee, so value moves because one row
+  leaves the live set and other rows enter it. No entry updates the owner of a
+  posting, or its amount. A consumed posting leaves the live set and the
+  immutable record keeps it forever, which is what "spent" means here.
 
 A balance is the sum of the live postings of one account in one asset. No balance
 field exists, so none can drift, and the write path contains no `UPDATE` of a
@@ -30,22 +52,24 @@ value. An account's balance is a question you ask.
 
 ## Two ways value moves
 
-A transfer resolves one of two ways, and the balance constraint of the debit
-account decides which.
+A bound names the leg an account may not create, and selection is how the
+account settles a net it cannot create that leg for.
 
-| What resolve does | The debit account | The postings |
+| The account | Covers a net debit by | Covers a net credit by |
 |---|---|---|
-| Moves postings that exist | forbids overdraft | Selects its live credit postings largest-first, consumes them, and returns any change |
-| Creates a debit and credit pair | permits overdraft | Creates one debit leg for the whole debit, and consumes none |
+| forbids overdraft | consuming its credit legs largest-first, or failing | taking a credit leg |
+| forbids a surplus | taking a debit leg | consuming its debit legs largest-first, or failing |
+| neither | consuming its credit legs, then minting the rest | taking a credit leg |
 
 The first path is the UTXO mechanism. The account must prove it holds what it
 owes, so it pays from its own credit postings, and the remainder comes back as
 change.
 
-The second path is how value enters and leaves the building. An account that
-permits overdraft has nothing to prove, so resolve creates the debit leg and
-reads no postings at all. The code and the records call it a mint, or the
-offset ([ADR-0026](adr/0026-mint-the-offset-for-an-unfloored-account.md)).
+The third path is how value enters and leaves the building. An account with no
+bound may create the debit leg itself, so resolve spends what the account holds
+and mints only the remainder. The code and the records call that remainder a
+mint, or the offset
+([ADR-0034](adr/0034-a-bound-is-a-rule-about-a-leg.md)).
 
 Per-asset conservation holds either way. A created pair satisfies it as zero
 against zero, because it consumes nothing and the two new legs cancel. That is
@@ -66,8 +90,9 @@ asset, forever:
 Sum(live debits) == Sum(live credits)     per asset
 ```
 
-That is the trial-balance identity. The fact was always true. What
-[ADR-0030](adr/0030-the-side-of-a-posting-is-a-type.md) changed is that you can
+That is the trial-balance identity. The fact was always true. What a typed side
+changed, and what the directed amount of
+[ADR-0035](adr/0035-an-amount-carries-its-direction.md) keeps, is that you can
 read it without a translation table.
 
 ## What the per-entry check is not
@@ -140,7 +165,8 @@ page only describes it.
 | Fiat to the liquidity provider | `fiat_vault -> lp_fiat` | Custody | yes |
 | Sweep to cold storage | `hot_wallet -> cold_wallet` | Custody | yes |
 | Top up the hot wallet | `cold_wallet -> hot_wallet` | Custody | yes |
-| Trade | `alice -> bob` (USD), `bob -> alice` (BTC) | Claims | yes |
+| Trade, matched | `alice -> bob` (USD), `bob -> alice` (BTC) | Claims | yes |
+| Trade, quoted by the desk | `alice -> market` (USD), `market -> alice` (BTC) | Claims and the desk | yes, in `fx_desk` |
 | Trading fee | `alice -> fees` | Claims | yes |
 | Client fiat withdrawal | `alice -> claims`, `fiat_vault -> bank` | Both | yes |
 | Client coin withdrawal | `bob -> claims`, `hot_wallet -> chain` | Both | yes |
@@ -152,7 +178,8 @@ Three rules fall out of that table, and they are the whole model:
 
 1. **Value entering or leaving the building crosses both trees.**
 2. **A custody move touches no claim.** Nobody's balance changed.
-3. **A trade touches no coin.** The exchange holds it either way.
+3. **A trade touches no coin.** The exchange holds it either way, whether the
+   desk matched two clients or quoted the rate itself.
 
 ## A deposit needs two movements
 
@@ -265,14 +292,13 @@ postings:
 |---|---|---|
 | `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | A client wallet, a custody account |
 | `CREDIT_MUST_NOT_EXCEED_DEBIT` | `<= 0` | A boundary that must never owe outward |
-| `BALANCE_MUST_NET_TO_ZERO` | `== 0` | A clearing or settlement account |
 
 The fourth, `CREDIT_NORMAL`, enforces nothing. It declares the side the account
 is normally on, and only a report reads it. A client wallet is credit normal,
 because what the exchange owes is normally a credit balance. A boundary is debit
 normal, which is the default.
 
-A `Side` on a posting names one leg and is not a statement about the account: a
+A direction names one leg and is not a statement about the account: a
 credit-normal account takes debit legs all day. That is why the declaration is a
 separate flag.
 
@@ -293,7 +319,7 @@ short shows custody below claims.
 
 The library answers neither figure. A sum across accounts has no shard key, and
 its cost grows with the ledger. So every read it offers is bounded by one account
-([ADR-0023](adr/0023-every-read-is-account-scoped.md)). The application adds the
+([ADR-0020](adr/0020-every-read-is-account-scoped.md)). The application adds the
 per-account reads, or a read model does it off the event stream.
 
 ## What a balance cannot tell you
@@ -317,8 +343,9 @@ What the design buys:
   reconstructs. The log is the journal.
 - **Content-addressed entries.** A `TransferId` is the double-SHA-256 of the
   canonical bytes, so an entry is idempotent on its content and tamper evident.
-- **Guards inside the transaction.** Double spend, freeze and close, and all
-  three balance bounds are re-checked where the postings are written.
+- **Guards inside the transaction.** Double spend, and freeze and close, are
+  re-checked where the postings are written. The two balance bounds need no
+  re-check, because they hold from the content of the entry.
 
 What it costs:
 
@@ -326,8 +353,10 @@ What it costs:
   for every debit, and selection never consumes one, so its live set only grows.
   `compact` folds it, and a balance read folds it in the background past
   `compaction_threshold`.
-- **Selection, and change.** An account with a floor must prove it holds what it
-  owes, so it picks postings largest-first and takes the remainder back.
+- **Selection, and change.** An account that may not create the leg which would
+  settle its net must prove it holds what it owes, so it picks postings
+  largest-first and takes the remainder back. The store answers that prefix and
+  not the whole live set (ADR-0037).
 - **The duality is yours to model.** Nothing stops you writing the deposit with
   one leg and leaving the books half true.
 

@@ -4,7 +4,7 @@ An inflight hold lets you reserve funds now and settle later. Authorize a trade,
 then confirm it in full or in parts, or void it. This is the authorization and
 capture pattern, applied to a multi-leg trade.
 
-[adr/0009-inflight-holds-via-holding-accounts.md](adr/0009-inflight-holds-via-holding-accounts.md)
+[adr/0008-inflight-holds-via-holding-accounts.md](adr/0008-inflight-holds-via-holding-accounts.md)
 holds the design and its rationale. This page is the usage guide.
 
 A hold is one instance of a general pattern. This ledger has no pending state,
@@ -108,9 +108,10 @@ receipt of the authorize commit comes from the `receipt()` method.
 ## Guarantees
 
 - **Over-confirmation is impossible.** A hold forbids overdraft, because the
-  `DEBIT_MUST_NOT_EXCEED_CREDIT` flag is set. So a confirm of more than it holds
-  fails validation, and the sum of the confirms can never exceed the authorized
-  amount.
+  `DEBIT_MUST_NOT_EXCEED_CREDIT` flag is set. So it creates no debit leg and can
+  pay only from the credit legs it holds. A confirm of more than that fails in
+  resolve as `InsufficientFunds`, and the sum of the confirms can never exceed
+  the authorized amount.
 - **No double-spend under concurrency.** Concurrent confirms serialize on the
   shared holding posting. The delete inside the commit transaction is the atomic
   single-winner claim, so one confirm wins. The caller retries the other one
@@ -122,7 +123,7 @@ receipt of the authorize commit comes from the `receipt()` method.
   one transfer per leg and commit the set through `commit_all`. A refusal on any
   leg applies none of them, so a failed settlement leaves the ledger as it was.
   Each leg keeps its own content address and stays reversible on its own. See
-  [ADR-0040](adr/0040-a-settlement-is-one-transaction.md).
+  [ADR-0032](adr/0032-a-settlement-is-one-transaction.md).
 
 The cost of that last one is a bound. One transaction takes at most
 `MAX_BATCH_TRANSFERS` legs, so a settlement of more is refused with
@@ -169,14 +170,14 @@ is the same call with no deadline.
 - **The deadline is on the hold and not in a timer.** The ledger writes it into
   the metadata of the holding account, and that map cannot be replaced. So the
   deadline cannot drift afterwards. `Ledger::set_metadata` changes the metadata
-  of an ordinary account ([ADR-0035](adr/0035-the-metadata-of-an-account-can-change.md))
+  of an ordinary account ([ADR-0028](adr/0028-the-metadata-of-an-account-can-change.md))
   and refuses an account that carries `AccountFlags::INFLIGHT`, as
   `LedgerError::InflightMetadataIsFixed`, for exactly this reason.
   `list_open_inflights` already returns exactly those accounts. A sweep
   therefore reads no transfer body.
 - **Nothing expires on its own.** `expire_due(now)` is a method that a caller
   schedules. The balance projection refuses to own a timer for the same reason
-  ([adr/0013-cached-balance-projection.md](adr/0013-cached-balance-projection.md)).
+  ([adr/0011-cached-balance-projection.md](adr/0011-cached-balance-projection.md)).
   The caller passes the clock in, which also makes the behaviour testable with
   no wait.
 - **Expiry is a void.** It runs the same `void` path, so there is one settlement

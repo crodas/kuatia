@@ -24,8 +24,16 @@ So the accounts form two trees.
 | Custody | `fiat_vault`, `lp_fiat`, `hot_wallet`, `cold_wallet`, `pending_deposits` | `DEBIT_MUST_NOT_EXCEED_CREDIT` | Where the value is. None of them can move out more than it holds |
 | Claims | `alice`, `bob` | floored and `CREDIT_NORMAL` | What the exchange owes. A claim is stated as a positive figure on its own side |
 | Boundaries | `bank`, `chain`, `claims` | none | Where value enters and leaves. Each carries the mirror of what the ledger holds, so each must be allowed to go negative |
+| The desk | `market` | none | What the desk itself is long or short, per asset, when it quotes against its own book. It is not a boundary, and the `exchange` program does not use it. See [A dealer trade faces the desk](#a-dealer-trade-faces-the-desk) |
 
 `fees` sits on its own unbounded account, because it only ever receives.
+
+`market` carries no flag for the same reason a boundary carries none: a quote
+takes either side, so the account must be able to hold either. The role is the
+opposite one. A boundary holds the mirror of what the ledger holds, and nobody
+is answerable for it. The market account holds a real position, and the desk is
+answerable for it, so the solvency report below must never count it as outside
+the ledger.
 
 ## The desk, as a diagram
 
@@ -192,6 +200,71 @@ and only the name against it changed. Alice is debited twice in USD. Resolve
 aggregates that into one net debit of 2,412.00 before it selects a posting, so
 the fee costs one selection pass and not two.
 
+## A dealer trade faces the desk
+
+The trade above is a match. Alice buys from Bob, and the desk is not a party to
+it. An order book runs that way.
+
+A dealer desk runs the other way. The desk quotes a rate, the client takes it,
+and the desk is the counterparty on both sides. Nobody matches anybody, so the
+entry needs an account that stands for the desk's own book, and `market` is it.
+
+The `fx_desk` program runs this one, and the `exchange` program above runs the
+match. Alice buys 0.04 BTC at the quoted $60,000, with a 0.5 percent fee taken
+on each leg:
+
+```rust
+let quote = TransferBuilder::new()
+    .transfer(ALICE, MARKET, ("2400.00", &usd))
+    .transfer(MARKET, ALICE, ("0.04", &btc))
+    .transfer(ALICE, FEES, ("12.00", &usd))
+    .transfer(MARKET, FEES, ("0.0002", &btc))
+    .reference("alice-takes-the-quote")
+    .build()?;
+```
+
+Four movements, and each one names the account it debits and the account it
+credits:
+
+| Asset | Debited | Credited | Amount |
+|---|---|---|---|
+| USD | `alice` | `market` | 2,400.00 |
+| USD | `alice` | `fees` | 12.00 |
+| BTC | `market` | `alice` | 0.04 |
+| BTC | `market` | `fees` | 0.0002 |
+
+**One entry, and it balances twice.** Conservation is per asset, so the USD
+movements sum to nothing and the BTC movements sum to nothing, independently of
+each other. Nothing checks the 2,400.00 against the 0.04. The rate is the
+caller's arithmetic, and a transposed one commits cleanly.
+
+That per-asset rule is what makes the trade a single entry. An `Amount` holds
+one asset, so a movement cannot cross assets, and the restriction sits on the
+movement rather than on the entry. A ledger that put it on the entry instead
+would need two entries and something to hold them together. [The
+comparison](../comparison.md) sets the three designs side by side.
+
+Still no coin moves. The desk held it before the trade and holds it after, in
+the same hot wallet, so the custody tree stays out of the entry exactly as it
+does for a match.
+
+What changed is who carries the risk. After a match the desk is flat, because
+one client gained what the other lost. After a quote the desk is long and short
+at once, and the `market` balance per asset is that position:
+
+```text
+  alice   0.00 USD Cr  0.04000000 BTC Cr
+  market  2400.00 USD Cr  0.04020000 BTC Dr
+  fees    12.00 USD Cr  0.00020000 BTC Cr
+```
+
+The market account is short the whole 0.0402 and not the 0.04 Alice bought,
+because the desk funds the coin leg of the fee as well. The 0.0002 sits on
+`fees`, which is a different account and the same business.
+
+Run it with `cargo run -p kuatia --example fx_desk`. The
+[runnable programs](runnable.md) chapter carries the source.
+
 ## A withdrawal is the deposit in reverse
 
 The claim is extinguished and the value leaves, in one entry:
@@ -233,7 +306,7 @@ does not print it, so a modelling mistake fails the run.
 
 The ledger will not answer either figure. A sum across accounts has no shard
 key, and its cost grows with the ledger. So every read the library offers is
-bounded by one account ([ADR-0023](../adr/0023-every-read-is-account-scoped.md)).
+bounded by one account ([ADR-0020](../adr/0020-every-read-is-account-scoped.md)).
 The program adds the per-account reads itself. A figure like this belongs there:
 in the application, or in a read model built off the event stream.
 

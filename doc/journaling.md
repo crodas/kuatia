@@ -9,8 +9,9 @@ replay can audit the log.
 See [accounting-mapping.md](accounting-mapping.md) for the vocabulary mapping.
 That page separates a journal from a journal entry and from a `Book`, and it
 covers the terms that are easy to confuse. See [transfers.md](transfers.md) for
-the resolve algorithm and the builder API. See
-[ADR-0008](adr/0008-journaling-model.md) for the decision record.
+the resolve algorithm and the builder API. This document is where the
+journaling model is decided: the ledger adds no journal type, and the types it
+already has carry the model.
 
 ## What "journaling" means here
 
@@ -154,5 +155,5 @@ journal:
   from classical double-entry to Kuatia.
 - [transfers.md](transfers.md): `Movement`, the resolve algorithm, and the
   `TransferBuilder` API.
-- [ADR-0008](adr/0008-journaling-model.md): the decision to model a transfer as
-  a compound journal entry, and the transfer log as the journal.
+- [accounting-mapping.md](accounting-mapping.md): the term-by-term mapping from
+  classical double entry.

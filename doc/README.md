@@ -2,12 +2,13 @@
 
 > **kuatia** (kuatiʼa) is Guaraní for *paper*, *document*, *writing*.
 
-An append-only, auditable, multi-asset UTXO-style ledger library in Rust.
+An append-only, auditable, multi-asset [UTXO-style](glossary.md#utxo-model)
+ledger library in Rust.
 
 Kuatia models value as **postings**: quantities of one asset on one side of the book, where exactly
 one account owns each posting. Per-asset conservation holds over every transfer:
 `sum(consumed) == sum(created)`. Double-entry bookkeeping gives the same safety
-guarantee as `Σ debits = Σ credits`, and Kuatia states it over the signed form of each posting leg.
+guarantee as `Σ debits = Σ credits`, and Kuatia states it as a sum of amounts, where a debit and a credit are opposite.
 There is no mutable balance field, so an account's balance is always the sum of
 its live postings.
 
@@ -19,20 +20,21 @@ so the ledger is auditable by construction.
 
 ## Two ways value moves
 
-A transfer resolves one of two ways, and the balance constraint of the debit
-account decides which.
+A bound names the leg an account may not create, and selection is how the
+account settles a net it cannot create that leg for.
 
-| What resolve does | The debit account | The postings |
+| The account | Covers a net debit by | Covers a net credit by |
 |---|---|---|
-| Moves postings that exist | forbids overdraft | Selects its live credit postings largest-first, consumes them, and returns any change |
-| Creates a debit and credit pair | permits overdraft | Creates one debit leg for the whole debit, and consumes none |
+| forbids overdraft | consuming its credit legs largest-first, or failing | taking a credit leg |
+| forbids a surplus | taking a debit leg | consuming its debit legs largest-first, or failing |
+| neither | consuming its credit legs, then minting the rest | taking a credit leg |
 
-Per-asset conservation holds either way. A created pair satisfies it as zero
+Per-asset conservation holds every way. A minted pair satisfies it as zero
 against zero, because it consumes nothing and the two new legs cancel. The code
-and the records call the second path a mint, or the offset
-([ADR-0026](adr/0026-mint-the-offset-for-an-unfloored-account.md)).
+and the records call that a mint, or the offset
+([ADR-0034](adr/0034-a-bound-is-a-rule-about-a-leg.md)).
 [How double entry works](double-entry.md) takes it from there, and the
-[balance bounds example](examples/overdraft.md) runs both paths.
+[balance bounds example](examples/overdraft.md) runs every path.
 
 ## How this book is laid out
 
@@ -40,9 +42,15 @@ and the records call the second path a mint, or the offset
 reason for its shape, [accounts](accounts.md), [transfers](transfers.md) with
 the resolve algorithm, and [inflight holds](inflight.md).
 
+**[Beside TigerBeetle and Formance](comparison.md)** answers the question a
+reader asks first. It takes one currency trade and shows where each debit lands
+in each of the three, which turns on one difference: each system forbids a
+cross-currency leg in a different place.
+
 **Examples** are worked cases: the [two balance
 bounds](examples/overdraft.md), a [Bitcoin
-exchange](examples/exchange.md), and a [retail
+exchange](examples/exchange.md), a [dealer
+desk](examples/runnable.md#a-dealer-desk), and a [retail
 point of sale](examples/retail.md). The [runnable
 programs](examples/runnable.md) start with `cargo run`.
 

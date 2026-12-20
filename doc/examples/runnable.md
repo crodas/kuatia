@@ -1,15 +1,15 @@
 # Runnable programs
 
 The programs in `crates/kuatia/examples/` need no setup. `quickstart`,
-`exchange`, `turnover` and `clearing_account` run on the in-memory store, so they
+`fx_desk`, `exchange` and `turnover` run on the in-memory store, so they
 need no feature and no database. The other programs open a real SQLite database in
 memory through `Ledger::connect`, which the `sqlite` feature re-exports:
 
 ```sh
 cargo run -p kuatia --example quickstart
+cargo run -p kuatia --example fx_desk
 cargo run -p kuatia --example exchange
 cargo run -p kuatia --example turnover
-cargo run -p kuatia --example clearing_account
 cargo run -p kuatia --features sqlite --example create_accounts
 cargo run -p kuatia --features sqlite --example fund_and_trade
 cargo run -p kuatia --features sqlite --example withdraw
@@ -35,8 +35,8 @@ holds it in place there.
 ## Create accounts
 
 One account of every shape. Three flags bound the balance, and the ledger
-enforces them: a floor at zero, a ceiling at zero, and the clearing rule. The
-clearing rule pins the balance at exactly zero. One flag declares the side the account is normally on
+enforces them: a floor at zero and a ceiling at zero. Each is a rule about the
+leg an entry may create on the account. One flag declares the side the account is normally on
 and enforces nothing. The program also shows the two combinations
 `create_account` refuses, and why each refusal says a different thing.
 
@@ -69,11 +69,11 @@ the one figure a newcomer misreads.
 
 ## The balance bounds
 
-An account that permits overdraft mints a debit leg for its whole debit. An
-account that forbids overdraft must cover the debit from its own credit
-postings, and it fails with `InsufficientFunds` when it cannot. An account that
-forbids a surplus refuses the credit that would leave value in it. A clearing
-account refuses any entry that leaves value behind. The [balance
+An account that permits overdraft covers what it can from its own credit legs
+and mints a debit leg for the rest. An account that forbids overdraft must cover
+the whole debit from those legs, and it fails with `InsufficientFunds` when it
+cannot. An account that forbids a surplus absorbs a credit by consuming a debit
+leg it issued, and it fails the same way past what it issued. The [balance
 bounds](overdraft.md) chapter describes them.
 
 ```rust
@@ -120,16 +120,6 @@ negative.
 {{#include ../../crates/kuatia/examples/turnover.rs}}
 ```
 
-## A clearing account
-
-`AccountFlags::BALANCE_MUST_NET_TO_ZERO` bounds a balance at exactly zero. Value
-passes through such an account inside one transfer and settles in none of it, and
-an entry that would leave value behind is refused.
-
-```rust
-{{#include ../../crates/kuatia/examples/clearing_account.rs}}
-```
-
 ## A Bitcoin exchange
 
 A desk in two trees. Custody answers where the value sits, and claims answer who
@@ -141,4 +131,17 @@ report compares the two trees, which is a solvency check. The
 
 ```rust
 {{#include ../../crates/kuatia/examples/exchange.rs}}
+```
+
+## A dealer desk
+
+The other side of a trade. The `exchange` program matches two clients, and this
+one has the desk quote the rate and take the other side of it, against an
+account that stands for its own book. The entry is one transfer of four
+movements, and it balances once per asset, so nothing checks the dollars
+against the coin. The [exchange](exchange.md#a-dealer-trade-faces-the-desk)
+chapter sets the two designs beside each other.
+
+```rust
+{{#include ../../crates/kuatia/examples/fx_desk.rs}}
 ```

@@ -7,11 +7,12 @@ the goal of classical bookkeeping. The mechanical model is different:
 
 | Classical double-entry | Kuatia |
 |---|---|
-| `Σ debits = Σ credits` | `sum(consumed) == sum(created)` per asset, over the signed form of each leg |
+| `Σ debits = Σ credits` | `sum(consumed) == sum(created)` per asset, where a sum of amounts subtracts a debit from a credit |
 
 Debit and credit are native here. A `Posting` carries a
-[`Side`](glossary.md#side) and a magnitude, so a leg states its direction and
-the stored sign is derived from it. The conservation check still compares the
+[`Amount`](glossary.md#amount) that carries its own
+[`Direction`](glossary.md#direction), so a leg states its direction one time and
+nothing derives it. The conservation check still compares the
 two sides of the *envelope*. Those are not the two sides of the book: see
 [the two sides of an envelope](#the-two-sides-of-an-envelope-are-not-the-two-sides-of-the-book).
 
@@ -40,8 +41,8 @@ accounting journal.
 | **Journal** (book of original entry) | **Transfer log**, `TransferStore` of `TransferRecord`s | Append-only, ordered source of truth for committed transfers. |
 | **Journal entry** (one balanced event) | Committed **`Transfer`** (intent) → **`Envelope`** (resolved) | One atomic accounting event. |
 | **Compound journal entry** | `Transfer` with multiple `Movement`s | One event that touches many accounts or assets. |
-| **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment, on one `Side`. A `Movement` is two-sided intent, an amount that moves `from` one account `to` another. It resolves into consumed and created postings, so it is not a 1:1 debit or credit line. |
-| **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | `validate_and_plan` enforces it, and reports `ConservationViolation` otherwise. The violation carries the gross debit and credit beside the two sums. The two sides of an envelope do not read as a trial balance. |
+| **Entry line / leg** | **`Posting`** effect (often derived from a `Movement`) | A concrete account-level value fragment, pointing one way. A `Movement` is two-sided intent, an amount that moves `from` one account `to` another. It resolves into consumed and created postings, so it is not a 1:1 debit or credit line. |
+| **Σ debits = Σ credits** | **Per-asset conservation** `sum(consumed) == sum(created)` | `validate_and_plan` asks `conservation::check`, which settles each asset in two steps: it cancels the created legs that offset each other, then sums both sides and compares them as amounts. It reports `ConservationViolation` otherwise, with the gross debit and credit beside the two sums. The two sides of an envelope do not read as a trial balance. |
 | **Ledger** (accounts + running balances) | **Accounts + live postings** | A balance is a projection over the live (unspent) postings. The ledger never stores one. |
 | **Posting a transaction** (the verb) | **resolve + commit** (`Transfer` → `Envelope` → apply) | A collision that confuses: in Kuatia a *posting* is a noun, a value fragment, not the act of a record. |
 | **Accounting book** | *no direct equivalent unless modeled separately* | Kuatia `Book` is **not** this. |
@@ -136,7 +137,7 @@ which postings moved.
 
 A classical ledger posts an entry and changes each account's balance total.
 Kuatia is UTXO-style, so the mechanism differs while the event grain stays
-identical. Debit and credit are native: each `Posting` carries a `Side`.
+identical. Debit and credit are native: the amount of each `Posting` carries a `Direction`.
 
 What differs is the conservation check. It compares the two sides of the
 *envelope*, which are the postings consumed and the postings created. Those are
@@ -161,8 +162,8 @@ the same deposit as 500 against 500.
 |---|---|
 | `sum(consumed) == sum(created)` per asset | The conservation check. It proves the entry created no value, and it is not a trial balance. |
 | The gross debit and credit of one entry | `kuatia_core::totals`, from the per-account delta. |
-| The gross debit and credit of one account, over its history | `Ledger::turnover` ([ADR-0032](adr/0032-the-turnover-of-an-account.md)). |
-| A balance stated on the account's own side | `Ledger::balance_in_normal_side` ([ADR-0031](adr/0031-an-account-declares-its-normal-side.md)). |
+| The gross debit and credit of one account, over its history | `Ledger::turnover` ([ADR-0026](adr/0026-the-turnover-of-an-account.md)). |
+| A balance stated on the account's own side | `Ledger::balance_in_normal_side` ([ADR-0025](adr/0025-an-account-declares-its-normal-side.md)). |
 
 An entry line still maps to a `Posting` effect, and a `Movement` usually derives
 it. An account's balance is the sum of its `Live` postings, computed on demand
