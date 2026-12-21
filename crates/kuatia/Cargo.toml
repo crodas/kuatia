@@ -60,6 +60,9 @@ name = "exchange"
 name = "credit_line"
 
 [[example]]
+name = "loan"
+
+[[example]]
 name = "turnover"
 
 [[example]]

@@ -17,6 +17,7 @@
   - [The balance bounds](examples/overdraft.md)
   - [A Bitcoin exchange](examples/exchange.md)
   - [An exchange on a credit line](examples/credit-line.md)
+  - [A term loan](examples/loan.md)
   - [Retail point of sale](examples/retail.md)
   - [Runnable programs](examples/runnable.md)
 
