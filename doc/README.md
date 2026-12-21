@@ -52,8 +52,8 @@ bounds](examples/overdraft.md), a [Bitcoin
 exchange](examples/exchange.md), an [exchange on a credit
 line](examples/credit-line.md), a [dealer
 desk](examples/runnable.md#a-dealer-desk), a [term
-loan](examples/loan.md), and a [retail
-point of sale](examples/retail.md). The [runnable
+loan](examples/loan.md), a [credit card](examples/credit-card.md), and a
+[retail point of sale](examples/retail.md). The [runnable
 programs](examples/runnable.md) start with `cargo run`.
 
 **Accounting** maps the model onto practice. [How double entry

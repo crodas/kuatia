@@ -63,6 +63,9 @@ name = "credit_line"
 name = "loan"
 
 [[example]]
+name = "credit_card"
+
+[[example]]
 name = "turnover"
 
 [[example]]
