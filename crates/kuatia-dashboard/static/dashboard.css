@@ -236,8 +236,30 @@ table.grid tbody tr:hover {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
-.money.pos { color: var(--pos); }
-.money.neg { color: var(--neg); }
+
+/* The side of a balance, set apart so it does not read as part of the number. */
+.side-tag {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+/* An account spans one row per asset. Drop the rule above a continuation row,
+   so the group reads as one block and the rule falls under the last asset. */
+table.grid tr:has(+ tr.cont) > td {
+  border-bottom-color: transparent;
+}
+
+.issued-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.issued-flow {
+  font-size: 0.72rem;
+  font-weight: 500;
+}
 
 /* Feeds */
 .feed {

@@ -12,12 +12,14 @@
     <div class="card-value">{{ assets_count }}</div>
   </div>
   <div class="card">
-    <div class="card-label">Total issued</div>
+    <div class="card-label">In circulation</div>
     <div class="issued-list">
-      {% if issued %}
-        {% for i in issued %}
+      {% if issuance %}
+        {% for i in issuance %}
           <div class="issued-row">
-            <span class="money {% if i.money.negative %}neg{% else %}pos{% endif %}">{{ i.money.text }}</span>
+            <span class="asset-code">{{ i.code }}</span>
+            <span class="money">{{ i.circulating }}</span>
+            <span class="issued-flow muted">issued {{ i.issued }} &middot; redeemed {{ i.redeemed }}</span>
           </div>
         {% endfor %}
       {% else %}

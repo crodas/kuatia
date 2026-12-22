@@ -59,7 +59,17 @@ pub struct AccountDto {
     pub credit_must_not_exceed_debit: bool,
     pub frozen: bool,
     pub closed: bool,
-    pub balances: Vec<Amount>,
+    pub positions: Vec<PositionDto>,
+}
+
+/// One asset on one account: the gross pair that passed through it beside the
+/// net it stands at. The net alone cannot tell an idle account from one that
+/// took in and paid out the same value.
+#[derive(Serialize)]
+pub struct PositionDto {
+    pub balance: Amount,
+    pub debit: Amount,
+    pub credit: Amount,
 }
 
 #[derive(Serialize)]
@@ -197,7 +207,18 @@ pub struct OverviewDto {
     pub accounts: usize,
     pub transfers: u64,
     pub assets: usize,
-    pub issued: Vec<Amount>,
+    pub issuance: Vec<IssuanceDto>,
+}
+
+/// What the boundary account put into the ledger and took back out, per asset.
+///
+/// Stated from the point of view of the ledger rather than of that account, so
+/// a reader does not have to flip a boundary debit to read circulation.
+#[derive(Serialize)]
+pub struct IssuanceDto {
+    pub issued: Amount,
+    pub redeemed: Amount,
+    pub circulating: Amount,
 }
 
 #[derive(Serialize)]
@@ -223,13 +244,24 @@ fn posting_id(id: &PostingId) -> String {
     format!("{}:{}", hex32(&id.transfer.0), id.index)
 }
 
+/// A row survives on a non-zero pair even when the balance is zero, because an
+/// account that took in and paid out the same value is not idle.
+///
+/// The pair counts the legs that face a counterparty, which is what ADR-0026
+/// chose. A journal entry below the same account draws its two columns per leg
+/// instead, so a payer that spent a posting of 100 to pay 30 shows 100 in the
+/// feed and 30 here.
 async fn account_dto(state: &AppState, account: &Account) -> Result<AccountDto, ApiError> {
-    let mut balances = Vec::new();
+    let mut positions = Vec::new();
     for asset in state.assets.iter() {
         let balance = state.ledger.balance(&account.id, asset.id).await?;
-        // Emit only the assets this account actually holds.
-        if !balance.is_zero() {
-            balances.push(balance);
+        let flow = state.ledger.turnover(&account.id, asset.id).await?;
+        if !balance.is_zero() || !flow.debit.is_zero() || !flow.credit.is_zero() {
+            positions.push(PositionDto {
+                balance,
+                debit: flow.debit,
+                credit: flow.credit,
+            });
         }
     }
     Ok(AccountDto {
@@ -242,7 +274,7 @@ async fn account_dto(state: &AppState, account: &Account) -> Result<AccountDto, 
         credit_must_not_exceed_debit: account.forbids_surplus(),
         frozen: account.is_frozen(),
         closed: account.is_closed(),
-        balances,
+        positions,
     })
 }
 
@@ -515,7 +547,8 @@ fn event_dto(event: &LedgerEvent) -> EventDto {
 // Builders: read the ledger and assemble DTOs.
 // ---------------------------------------------------------------------------
 
-/// Ledger-wide summary: counts and total issued per asset.
+/// Ledger-wide summary: counts, and what the boundary account issued, redeemed
+/// and still has in circulation per asset.
 pub async fn overview(state: &AppState) -> Result<OverviewDto, ApiError> {
     let accounts = state.ledger.list_accounts().await?;
     let page = state
@@ -523,15 +556,16 @@ pub async fn overview(state: &AppState) -> Result<OverviewDto, ApiError> {
         .query_transfers(&TransferQuery::default())
         .await?;
 
-    // Total issued per asset = the flip of the external account's balance;
-    // deposits push the offset onto External as a debit, so its balance mirrors
-    // everything in circulation and the flip states that as a credit.
-    let mut issued = Vec::new();
+    let mut issuance = Vec::new();
     for asset in state.assets.iter() {
-        let external = state.ledger.balance(&EXTERNAL, asset).await?;
-        let issued_value = external.reversed();
-        if !issued_value.is_zero() {
-            issued.push(issued_value);
+        let flow = state.ledger.turnover(&EXTERNAL, asset).await?;
+        let circulating = state.ledger.balance(&EXTERNAL, asset).await?;
+        if !flow.debit.is_zero() || !flow.credit.is_zero() {
+            issuance.push(IssuanceDto {
+                issued: flow.debit,
+                redeemed: flow.credit,
+                circulating,
+            });
         }
     }
 
@@ -539,7 +573,7 @@ pub async fn overview(state: &AppState) -> Result<OverviewDto, ApiError> {
         accounts: accounts.len(),
         transfers: page.total,
         assets: state.assets.len(),
-        issued,
+        issuance,
     })
 }
 
@@ -692,6 +726,68 @@ mod tests {
     use kuatia_core::{
         BookId, COMPACTION_KEY, EnvelopeBuilder, Metadata, Receipt, TransferId, ValueDate,
     };
+
+    /// A seeded demo ledger, so the turnover semantics this module relies on
+    /// are pinned against a real commit path and not against a fixture.
+    async fn seeded() -> AppState {
+        let ledger = crate::seed::connect("sqlite::memory:")
+            .await
+            .expect("an in-memory ledger");
+        crate::seed::populate(&ledger).await.expect("demo data");
+        let assets = Arc::new(ledger.list_assets().await.expect("the registry"));
+        AppState {
+            ledger,
+            assets,
+            tera: Arc::new(crate::ui::build_tera().expect("templates compile")),
+        }
+    }
+
+    fn position_in<'a>(dto: &'a AccountDto, code: &str) -> &'a PositionDto {
+        dto.positions
+            .iter()
+            .find(|p| p.balance.asset().code == code)
+            .expect("the account holds that asset")
+    }
+
+    /// Carol is funded 200.00 and pays 250.00, so she stands at a debit of
+    /// 50.00. The pair must report what she took in and what she paid, and not
+    /// the 200.00 posting she consumed to do it.
+    #[tokio::test]
+    async fn an_overdrawn_account_reports_a_debit_balance_and_its_gross_pair() {
+        let state = seeded().await;
+        let carol = state
+            .ledger
+            .get_account(&crate::seed::CAROL)
+            .await
+            .expect("Carol exists");
+
+        let dto = account_dto(&state, &carol).await.expect("a position");
+        let usd = position_in(&dto, "USD");
+
+        assert_eq!(usd.balance.minor_units(), 5_000);
+        assert_eq!(usd.balance.direction(), Direction::Debit);
+        assert_eq!(usd.debit.minor_units(), 25_000);
+        assert_eq!(usd.credit.minor_units(), 20_000);
+    }
+
+    /// The boundary account funds 1000.00 and 200.00 USD and takes nothing
+    /// back, so every dollar it issued is still in circulation.
+    #[tokio::test]
+    async fn the_boundary_account_reports_what_it_issued_and_redeemed() {
+        let state = seeded().await;
+
+        let dto = overview(&state).await.expect("the summary");
+        let usd = dto
+            .issuance
+            .iter()
+            .find(|i| i.circulating.asset().code == "USD")
+            .expect("USD was issued");
+
+        assert_eq!(usd.issued.minor_units(), 120_000);
+        assert_eq!(usd.redeemed.minor_units(), 0);
+        assert_eq!(usd.circulating.minor_units(), 120_000);
+        assert_eq!(usd.circulating.direction(), Direction::Debit);
+    }
 
     fn pyg() -> Arc<Asset> {
         Arc::new(Asset::new(AssetId::new(1), "PYG", "\u{20b2}", 0))

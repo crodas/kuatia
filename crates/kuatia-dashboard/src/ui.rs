@@ -13,13 +13,13 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use kuatia_core::{AccountId, Amount};
+use kuatia_core::{AccountId, Amount, Direction};
 use serde::{Deserialize, Serialize};
 use tera::{Context, Tera};
 
 use crate::data::{
     self, AccountDto, ApiError, AppState, EntryAssetDto, EntryDto, EntryLineDto, EntryLineKind,
-    EntrySide, EventDto, MetadataPairDto, MetadataValueDto, OverviewDto, PostingDto,
+    EntrySide, EventDto, MetadataPairDto, MetadataValueDto, OverviewDto, PositionDto, PostingDto,
 };
 use crate::seed::account_label;
 
@@ -69,6 +69,10 @@ pub fn build_tera() -> Result<Tera, tera::Error> {
             include_str!("../templates/partials/entry.html"),
         ),
         (
+            "partials/positions.html",
+            include_str!("../templates/partials/positions.html"),
+        ),
+        (
             "partials/transfers.html",
             include_str!("../templates/partials/transfers.html"),
         ),
@@ -101,12 +105,6 @@ pub fn router(state: AppState) -> Router {
 // ---------------------------------------------------------------------------
 // View models: DTOs with money and timestamps pre-formatted for display.
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-struct MoneyView {
-    text: String,
-    negative: bool,
-}
 
 /// How much of an entry to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,10 +182,17 @@ impl DetailView {
     }
 }
 
+/// One asset on one account, drawn the way TigerBeetle and Formance draw it: a
+/// gross pair that each stand on their own side, and a net that names its side
+/// rather than signing it.
 #[derive(Serialize)]
-struct BalanceView {
+struct PositionView {
     code: String,
-    money: MoneyView,
+    /// `None` when nothing passed on this side.
+    debit: Option<String>,
+    credit: Option<String>,
+    balance: String,
+    tag: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -206,14 +211,16 @@ struct AccountView {
     policy_kind: &'static str,
     frozen: bool,
     closed: bool,
-    balances: Vec<BalanceView>,
+    positions: Vec<PositionView>,
 }
 
 #[derive(Serialize)]
 struct PostingView {
     short_id: String,
     status: String,
-    money: MoneyView,
+    /// A posting is one leg, so exactly one of the two carries the magnitude.
+    debit: Option<String>,
+    credit: Option<String>,
 }
 
 /// An account as it appears in a row. It holds a name to read, the full code to
@@ -236,7 +243,7 @@ struct EntryLineView {
     /// The account that funded a payer-funded credit, so both accounts on a
     /// line are navigable.
     payer: Option<AcctRefView>,
-    money: MoneyView,
+    money: String,
     /// Marks a line the viewed account owns. False on the ledger-wide feed.
     mine: bool,
 }
@@ -248,7 +255,7 @@ struct EntryLineView {
 struct MovementRowView {
     from: AcctRefView,
     to: AcctRefView,
-    money: MoneyView,
+    money: String,
     /// True when the viewed account is on either side of the movement.
     mine: bool,
     posting_short: String,
@@ -262,9 +269,9 @@ struct EntryAssetView {
     movements: Vec<MovementRowView>,
     debits: Vec<EntryLineView>,
     credits: Vec<EntryLineView>,
-    debit_total: MoneyView,
-    credit_total: MoneyView,
-    moved: MoneyView,
+    debit_total: String,
+    credit_total: String,
+    moved: String,
     /// Shown in either mode. A false is a conservation bug in the record, and
     /// not a property of what the screen shows.
     balanced: bool,
@@ -310,44 +317,31 @@ struct EventView {
     time: String,
 }
 
+/// The boundary account's traffic, stated for the ledger: what came in, what
+/// went back out, and what is still live. No `Dr`/`Cr` tag, because these are
+/// not legs of an account the reader is looking at.
 #[derive(Serialize)]
-struct IssuedView {
+struct IssuanceView {
     code: String,
-    money: MoneyView,
+    issued: String,
+    redeemed: String,
+    circulating: String,
 }
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
-/// Render an amount at the scale and symbol of its own asset, with thousands
+/// The magnitude at the scale and symbol of its own asset, with thousands
 /// separators in the integer part.
 ///
-/// A debit prints with a minus, because a reader of a balance sheet expects one
-/// there. The amount carries no sign, so the direction is what decides it.
-fn fmt_amount(amount: &Amount) -> MoneyView {
-    let negative = amount.direction().is_debit();
-    MoneyView {
-        text: format!(
-            "{}{}",
-            if negative { "-" } else { "" },
-            fmt_magnitude(amount).text
-        ),
-        negative,
-    }
-}
-
-/// The magnitude alone. The column of an entry cell already carries its
-/// direction, so a minus sign there would read as a second one against it.
-fn fmt_magnitude(amount: &Amount) -> MoneyView {
+/// No sign is ever printed. A column head or a `Dr`/`Cr` tag names the side
+/// instead, so a minus beside either would read as a second one against it.
+fn fmt_magnitude(amount: &Amount) -> String {
     let decimals = usize::from(amount.asset().decimals);
 
     // Left-pad so a value smaller than one unit still has an integer digit.
-    let digits = format!(
-        "{:0>width$}",
-        amount.minor_units().unsigned_abs(),
-        width = decimals + 1
-    );
+    let digits = format!("{:0>width$}", amount.minor_units(), width = decimals + 1);
     let split = digits.len() - decimals;
     let grouped = group_thousands(&digits[..split]);
     let body = if decimals == 0 {
@@ -356,10 +350,30 @@ fn fmt_magnitude(amount: &Amount) -> MoneyView {
         format!("{grouped}.{}", &digits[split..])
     };
 
-    MoneyView {
-        text: format!("{}{body}", amount.asset().symbol),
-        negative: false,
+    format!("{}{body}", amount.asset().symbol)
+}
+
+/// The magnitude, but only when the amount stands on `side`. The other column
+/// of the pair then prints a dash, which says nothing passed rather than
+/// asserting a measured zero.
+fn fmt_side(amount: &Amount, side: Direction) -> Option<String> {
+    if amount.is_zero() || amount.direction() != side {
+        return None;
     }
+    Some(fmt_magnitude(amount))
+}
+
+/// `Dr` or `Cr`, and nothing for a zero. `Amount` normalizes a zero magnitude
+/// to a credit, so a tag read straight off the field would claim a side that
+/// the value does not stand on.
+fn direction_tag(amount: &Amount) -> Option<&'static str> {
+    if amount.is_zero() {
+        return None;
+    }
+    Some(match amount.direction() {
+        Direction::Debit => "Dr",
+        Direction::Credit => "Cr",
+    })
 }
 
 /// Insert commas every three digits from the right.
@@ -506,14 +520,17 @@ fn account_view(dto: &AccountDto) -> AccountView {
         },
         frozen: dto.frozen,
         closed: dto.closed,
-        balances: dto
-            .balances
-            .iter()
-            .map(|b| BalanceView {
-                code: b.asset().code.clone(),
-                money: fmt_amount(b),
-            })
-            .collect(),
+        positions: dto.positions.iter().map(position_view).collect(),
+    }
+}
+
+fn position_view(dto: &PositionDto) -> PositionView {
+    PositionView {
+        code: dto.balance.asset().code.clone(),
+        debit: fmt_side(&dto.debit, Direction::Debit),
+        credit: fmt_side(&dto.credit, Direction::Credit),
+        balance: fmt_magnitude(&dto.balance),
+        tag: direction_tag(&dto.balance),
     }
 }
 
@@ -607,7 +624,8 @@ fn posting_view(dto: &PostingDto) -> PostingView {
     PostingView {
         short_id: short_hex(&dto.id),
         status: dto.status.clone(),
-        money: fmt_amount(&dto.amount),
+        debit: fmt_side(&dto.amount, Direction::Debit),
+        credit: fmt_side(&dto.amount, Direction::Credit),
     }
 }
 
@@ -621,12 +639,14 @@ fn event_view(dto: &EventDto) -> EventView {
     }
 }
 
-fn issued_view(dto: &OverviewDto) -> Vec<IssuedView> {
-    dto.issued
+fn issuance_view(dto: &OverviewDto) -> Vec<IssuanceView> {
+    dto.issuance
         .iter()
-        .map(|i| IssuedView {
-            code: i.asset().code.clone(),
-            money: fmt_amount(i),
+        .map(|i| IssuanceView {
+            code: i.circulating.asset().code.clone(),
+            issued: fmt_magnitude(&i.issued),
+            redeemed: fmt_magnitude(&i.redeemed),
+            circulating: fmt_magnitude(&i.circulating),
         })
         .collect()
 }
@@ -642,7 +662,7 @@ async fn overview_ctx(state: &AppState) -> Result<Context, ApiError> {
     ctx.insert("accounts_count", &dto.accounts);
     ctx.insert("transfers_count", &dto.transfers);
     ctx.insert("assets_count", &dto.assets);
-    ctx.insert("issued", &issued_view(&dto));
+    ctx.insert("issuance", &issuance_view(&dto));
     Ok(ctx)
 }
 
@@ -819,6 +839,178 @@ async fn htmx_js() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kuatia_core::{Asset, AssetId, internals};
+    use std::sync::Arc;
+
+    fn usd() -> Arc<Asset> {
+        Arc::new(Asset::new(AssetId::new(2), "USD", "$", 2))
+    }
+
+    /// A leg stated with the sign as the direction, which reads better here
+    /// than a magnitude beside a direction. It goes through the integer seam,
+    /// because a public conversion refuses a negative.
+    fn amount(value: i64) -> Amount {
+        internals::from_signed(usd(), internals::Cent::from(value))
+    }
+
+    fn position(balance: i64, debit: i64, credit: i64) -> PositionView {
+        position_view(&PositionDto {
+            balance: amount(balance),
+            debit: amount(debit),
+            credit: amount(credit),
+        })
+    }
+
+    fn issuance() -> Vec<IssuanceView> {
+        vec![IssuanceView {
+            code: "USD".to_string(),
+            issued: "$1,200.00".to_string(),
+            redeemed: "$0.00".to_string(),
+            circulating: "$1,200.00".to_string(),
+        }]
+    }
+
+    fn posting() -> PostingView {
+        PostingView {
+            short_id: "9f0a\u{2026}0001".to_string(),
+            status: "Live".to_string(),
+            debit: Some("$50.00".to_string()),
+            credit: None,
+        }
+    }
+
+    fn render_accounts(accounts: Vec<AccountView>) -> String {
+        let tera = build_tera().expect("templates compile");
+        let mut ctx = Context::new();
+        ctx.insert("accounts", &accounts);
+        tera.render("partials/accounts.html", &ctx)
+            .expect("the table renders")
+    }
+
+    fn account_with(positions: Vec<PositionView>) -> AccountView {
+        AccountView {
+            id: 102,
+            sub: 0,
+            display_id: "KU00 0000 0000 0000 0102".to_string(),
+            link: "/accounts/KU0000000000000102".to_string(),
+            name: "Carol".to_string(),
+            version: 1,
+            policy_kind: "Unbounded",
+            frozen: false,
+            closed: false,
+            positions,
+        }
+    }
+
+    /// Every full page, with the context its handler builds. A page
+    /// `{% include %}`s a partial into its own template, so a macro namespace
+    /// the partial imports must be imported by the page too. Rendering the
+    /// partial alone does not catch a missing one.
+    #[test]
+    fn every_full_page_renders() {
+        let tera = build_tera().expect("templates compile");
+        let account = account_with(vec![position(-5_000, -25_000, 20_000)]);
+        let detail = DetailView::new(Detail::Movements, "/transfers", "/ui/transfers");
+
+        let mut overview = Context::new();
+        overview.insert("nav", "overview");
+        overview.insert("accounts_count", &1);
+        overview.insert("transfers_count", &1);
+        overview.insert("assets_count", &1);
+        overview.insert("issuance", &issuance());
+
+        let mut accounts = Context::new();
+        accounts.insert("nav", "accounts");
+        accounts.insert(
+            "accounts",
+            &vec![account_with(vec![position(-5_000, -25_000, 20_000)])],
+        );
+
+        let mut one = Context::new();
+        one.insert("nav", "accounts");
+        one.insert("detail", &detail);
+        one.insert("account", &account);
+        one.insert("subaccounts", &vec![account_with(Vec::new()), account]);
+        one.insert("postings", &vec![posting()]);
+        one.insert("entries", &vec![entry(None)]);
+
+        let mut transfers = Context::new();
+        transfers.insert("nav", "transfers");
+        transfers.insert("detail", &detail);
+        transfers.insert("entries", &vec![entry(None)]);
+
+        let mut events = Context::new();
+        events.insert("nav", "events");
+        events.insert("events", &Vec::<EventView>::new());
+
+        for (page, ctx) in [
+            ("pages/overview.html", overview),
+            ("pages/accounts.html", accounts),
+            ("pages/account.html", one),
+            ("pages/transfers.html", transfers),
+            ("pages/events.html", events),
+        ] {
+            let html = tera
+                .render(page, &ctx)
+                .unwrap_or_else(|e| panic!("{page}: {e}: {:?}", std::error::Error::source(&e)));
+            assert!(!html.contains("-$"), "a sign survived in {page}");
+        }
+    }
+
+    #[test]
+    fn a_debit_balance_is_tagged_and_never_signed() {
+        let view = position(-5_000, -25_000, 20_000);
+
+        assert_eq!(view.balance, "$50.00");
+        assert_eq!(view.tag, Some("Dr"));
+        assert_eq!(view.debit.as_deref(), Some("$250.00"));
+        assert_eq!(view.credit.as_deref(), Some("$200.00"));
+    }
+
+    #[test]
+    fn a_credit_balance_is_tagged_the_other_way() {
+        let view = position(25_000, 0, 25_000);
+
+        assert_eq!(view.balance, "$250.00");
+        assert_eq!(view.tag, Some("Cr"));
+    }
+
+    /// A zero stands on no side, so a tag would claim one that the value does
+    /// not hold.
+    #[test]
+    fn a_zero_balance_carries_no_tag() {
+        let view = position(0, -100_000, 100_000);
+
+        assert_eq!(view.balance, "$0.00");
+        assert_eq!(view.tag, None);
+    }
+
+    /// The cell prints a dash from a `None`, which says nothing passed rather
+    /// than asserting a measured zero.
+    #[test]
+    fn a_side_with_nothing_on_it_is_absent_rather_than_zero() {
+        let view = position(25_000, 0, 25_000);
+
+        assert_eq!(view.debit, None);
+        assert_eq!(view.credit.as_deref(), Some("$250.00"));
+    }
+
+    #[test]
+    fn an_overdrawn_account_renders_as_a_debit_and_not_as_a_minus() {
+        let html = render_accounts(vec![account_with(vec![position(-5_000, -25_000, 20_000)])]);
+
+        assert!(!html.contains("-$"), "a sign survived: {html}");
+        assert!(html.contains("$50.00"));
+        assert!(html.contains("Dr"));
+    }
+
+    #[test]
+    fn an_account_with_no_traffic_says_so_in_one_cell() {
+        let html = render_accounts(vec![account_with(Vec::new())]);
+
+        assert!(html.contains("nothing passed"));
+        assert!(!html.contains("-$"));
+    }
 
     fn entry(reference: Option<&str>) -> EntryView {
         EntryView {
@@ -853,18 +1045,11 @@ mod tests {
         acct_ref(AccountId::new(id), label)
     }
 
-    fn money(text: &str) -> MoneyView {
-        MoneyView {
-            text: text.to_string(),
-            negative: false,
-        }
-    }
-
     fn movement(from: &'static str, to: &'static str, amount: &str) -> MovementRowView {
         MovementRowView {
             from: acct(1, Some(from)),
             to: acct(2, Some(to)),
-            money: money(amount),
+            money: amount.to_string(),
             mine: false,
             posting_short: "9f0a\u{2026}0001".to_string(),
         }
@@ -877,7 +1062,7 @@ mod tests {
             posting_short: "9f0a\u{2026}0001".to_string(),
             account: acct(3, Some("L59E")),
             payer: None,
-            money: money(amount),
+            money: amount.to_string(),
             mine: false,
         }
     }
@@ -900,9 +1085,9 @@ mod tests {
             movements,
             debits: lines(),
             credits: lines(),
-            debit_total: money("\u{20b2}28,075,117"),
-            credit_total: money("\u{20b2}28,075,117"),
-            moved: money("\u{20b2}429,153"),
+            debit_total: "\u{20b2}28,075,117".to_string(),
+            credit_total: "\u{20b2}28,075,117".to_string(),
+            moved: "\u{20b2}429,153".to_string(),
             balanced: true,
         }
     }

@@ -6,7 +6,7 @@
     {% else %}
     <code class="hash" title="{{ e.full_id }}">{{ e.short_id }}</code>
     {% endif %}
-    <span class="moved">{% for a in e.assets %}{{ a.moved.text }} {% endfor %}moved</span>
+    <span class="moved">{% for a in e.assets %}{{ a.moved }} {% endfor %}moved</span>
   </div>
   <div class="entry-sub muted">
     {% if e.reference %}<code class="hash" title="{{ e.full_id }}">{{ e.short_id }}</code>{% endif %}
@@ -28,7 +28,7 @@
       {% if not a.debits %}<div class="line empty muted">nothing consumed</div>{% endif %}
       <div class="side-total">
         <span class="muted">&Sigma;</span>
-        <span class="money">{{ a.debit_total.text }}</span>
+        <span class="money">{{ a.debit_total }}</span>
       </div>
     </div>
     <div class="side">
@@ -37,7 +37,7 @@
       {% if not a.credits %}<div class="line empty muted">nothing created</div>{% endif %}
       <div class="side-total">
         <span class="muted">&Sigma;</span>
-        <span class="money">{{ a.credit_total.text }}</span>
+        <span class="money">{{ a.credit_total }}</span>
       </div>
     </div>
   </div>
@@ -49,7 +49,7 @@
       {% for m in a.movements %}{{ self::movement(m=m, side=m.from) }}{% endfor %}
       <div class="side-total">
         <span class="muted">&Sigma;</span>
-        <span class="money">{{ a.moved.text }}</span>
+        <span class="money">{{ a.moved }}</span>
       </div>
     </div>
     <div class="side">
@@ -57,7 +57,7 @@
       {% for m in a.movements %}{{ self::movement(m=m, side=m.to) }}{% endfor %}
       <div class="side-total">
         <span class="muted">&Sigma;</span>
-        <span class="money">{{ a.moved.text }}</span>
+        <span class="money">{{ a.moved }}</span>
       </div>
     </div>
   </div>
@@ -69,14 +69,14 @@
 {% macro movement(m, side) %}
 <div class="line{% if m.mine %} mine{% endif %}" title="posting {{ m.posting_short }}">
   <a class="acct-link" href="{{ side.link }}" title="{{ side.title }}">{{ side.name }}</a>
-  <span class="money">{{ m.money.text }}</span>
+  <span class="money">{{ m.money }}</span>
 </div>
 {% endmacro movement %}
 
 {% macro line(l) %}
 <div class="line{% if l.mine %} mine{% endif %}" title="posting {{ l.posting_short }}">
   <a class="acct-link" href="{{ l.account.link }}" title="{{ l.account.title }}">{{ l.account.name }}</a>
-  <span class="money">{{ l.money.text }}</span>
+  <span class="money">{{ l.money }}</span>
   <span class="note {{ l.kind }}">{{ l.note }}{% if l.payer %} <a class="acct-link" href="{{ l.payer.link }}" title="{{ l.payer.title }}">{{ l.payer.name }}</a>{% endif %}</span>
 </div>
 {% endmacro line %}

@@ -1,4 +1,5 @@
 {% import "partials/entry.html" as entry %}
+{% import "partials/positions.html" as pos %}
 <div class="detail-meta">
   <span class="policy {{ account.policy_kind }}">{{ account.policy_kind }}</span>
   <span class="muted">version {{ account.version }}</span>
@@ -6,18 +7,20 @@
   {% if account.closed %}<span class="flag closed">closed</span>{% endif %}
 </div>
 
-<h3>Balances</h3>
-{% if account.balances %}
-<ul class="balance-list">
-  {% for b in account.balances %}
-  <li>
-    <span class="asset-code">{{ b.code }}</span>
-    <span class="money {% if b.money.negative %}neg{% else %}pos{% endif %}">{{ b.money.text }}</span>
-  </li>
-  {% endfor %}
-</ul>
+<h3>Positions</h3>
+{% if account.positions %}
+<table class="grid small">
+  <thead>
+    <tr>{{ pos::head() }}</tr>
+  </thead>
+  <tbody>
+    {% for p in account.positions %}
+    <tr>{{ pos::cells(p=p) }}</tr>
+    {% endfor %}
+  </tbody>
+</table>
 {% else %}
-<p class="muted">No balances.</p>
+<p class="muted">Nothing passed through this account.</p>
 {% endif %}
 
 {% if subaccounts | length > 1 %}
@@ -27,26 +30,25 @@
     <tr>
       <th>Subaccount</th>
       <th>Policy</th>
-      <th class="right">Balances</th>
+      {{ pos::head() }}
     </tr>
   </thead>
   <tbody>
     {% for s in subaccounts %}
-    <tr>
-      <td>
-        <div class="acct-id"><a class="acct-link" href="{{ s.link }}">{{ s.display_id }}</a>{% if s.sub == 0 %} <span class="muted">(main)</span>{% endif %}</div>
-      </td>
-      <td><span class="policy {{ s.policy_kind }}">{{ s.policy_kind }}</span></td>
-      <td class="right">
-        {% if s.balances %}
-          {% for b in s.balances %}
-          <div><span class="money {% if b.money.negative %}neg{% else %}pos{% endif %}">{{ b.money.text }}</span></div>
-          {% endfor %}
-        {% else %}
-          <span class="muted">&mdash;</span>
-        {% endif %}
-      </td>
-    </tr>
+      {% set span = s.positions | length %}
+      {% if span == 0 %}
+      <tr>
+        {{ pos::sub_cell(s=s, span=1) }}
+        {{ pos::quiet() }}
+      </tr>
+      {% else %}
+        {% for p in s.positions %}
+        <tr{% if not loop.first %} class="cont"{% endif %}>
+          {% if loop.first %}{{ pos::sub_cell(s=s, span=span) }}{% endif %}
+          {{ pos::cells(p=p) }}
+        </tr>
+        {% endfor %}
+      {% endif %}
     {% endfor %}
   </tbody>
 </table>
@@ -58,7 +60,8 @@
     <tr>
       <th>Posting</th>
       <th>Status</th>
-      <th class="right">Value</th>
+      <th class="right">Debit</th>
+      <th class="right">Credit</th>
     </tr>
   </thead>
   <tbody>
@@ -66,9 +69,8 @@
     <tr>
       <td><code class="hash" title="{{ p.short_id }}">{{ p.short_id }}</code></td>
       <td><span class="status {{ p.status }}">{{ p.status }}</span></td>
-      <td class="right">
-        <span class="money {% if p.money.negative %}neg{% else %}pos{% endif %}">{{ p.money.text }}</span>
-      </td>
+      <td class="right">{% if p.debit %}<span class="money">{{ p.debit }}</span>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+      <td class="right">{% if p.credit %}<span class="money">{{ p.credit }}</span>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
     </tr>
     {% endfor %}
   </tbody>

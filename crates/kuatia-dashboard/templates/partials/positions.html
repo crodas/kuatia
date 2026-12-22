@@ -1,0 +1,37 @@
+{% macro head() %}
+<th>Asset</th>
+<th class="right">Debit</th>
+<th class="right">Credit</th>
+<th class="right">Balance</th>
+{% endmacro head %}
+
+{% macro cells(p) %}
+<td><span class="asset-code">{{ p.code }}</span></td>
+<td class="right">{% if p.debit %}<span class="money">{{ p.debit }}</span>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+<td class="right">{% if p.credit %}<span class="money">{{ p.credit }}</span>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+<td class="right"><span class="money">{{ p.balance }}</span>{% if p.tag %} <span class="side-tag">{{ p.tag }}</span>{% endif %}</td>
+{% endmacro cells %}
+
+{% macro quiet() %}
+<td colspan="4" class="muted">nothing passed</td>
+{% endmacro quiet %}
+
+{% macro acct_cell(a, span) %}
+<td rowspan="{{ span }}">
+  <div class="acct-name"><a class="acct-link" href="{{ a.link }}">{{ a.name }}</a></div>
+  <div class="acct-id">
+    {{ a.display_id }}
+    {% if a.sub %}<span class="flag sub">subaccount</span>{% endif %}
+    {% if a.frozen %}<span class="flag frozen">frozen</span>{% endif %}
+    {% if a.closed %}<span class="flag closed">closed</span>{% endif %}
+  </div>
+</td>
+<td rowspan="{{ span }}"><span class="policy {{ a.policy_kind }}">{{ a.policy_kind }}</span></td>
+{% endmacro acct_cell %}
+
+{% macro sub_cell(s, span) %}
+<td rowspan="{{ span }}">
+  <div class="acct-id"><a class="acct-link" href="{{ s.link }}">{{ s.display_id }}</a>{% if s.sub == 0 %} <span class="muted">(main)</span>{% endif %}</div>
+</td>
+<td rowspan="{{ span }}"><span class="policy {{ s.policy_kind }}">{{ s.policy_kind }}</span></td>
+{% endmacro sub_cell %}

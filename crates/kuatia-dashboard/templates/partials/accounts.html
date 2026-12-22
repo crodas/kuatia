@@ -1,36 +1,28 @@
+{% import "partials/positions.html" as pos %}
 <table class="grid">
   <thead>
     <tr>
       <th>Account</th>
       <th>Policy</th>
-      <th class="right">Balances</th>
+      {{ pos::head() }}
     </tr>
   </thead>
   <tbody>
     {% for a in accounts %}
-    <tr>
-      <td>
-        <div class="acct-name"><a class="acct-link" href="{{ a.link }}">{{ a.name }}</a></div>
-        <div class="acct-id">
-          {{ a.display_id }}
-          {% if a.sub %}<span class="flag sub">subaccount</span>{% endif %}
-          {% if a.frozen %}<span class="flag frozen">frozen</span>{% endif %}
-          {% if a.closed %}<span class="flag closed">closed</span>{% endif %}
-        </div>
-      </td>
-      <td><span class="policy {{ a.policy_kind }}">{{ a.policy_kind }}</span></td>
-      <td class="right">
-        {% if a.balances %}
-          {% for b in a.balances %}
-          <div>
-            <span class="money {% if b.money.negative %}neg{% else %}pos{% endif %}">{{ b.money.text }}</span>
-          </div>
-          {% endfor %}
-        {% else %}
-          <span class="muted">&mdash;</span>
-        {% endif %}
-      </td>
-    </tr>
+      {% set span = a.positions | length %}
+      {% if span == 0 %}
+      <tr>
+        {{ pos::acct_cell(a=a, span=1) }}
+        {{ pos::quiet() }}
+      </tr>
+      {% else %}
+        {% for p in a.positions %}
+        <tr{% if not loop.first %} class="cont"{% endif %}>
+          {% if loop.first %}{{ pos::acct_cell(a=a, span=span) }}{% endif %}
+          {{ pos::cells(p=p) }}
+        </tr>
+        {% endfor %}
+      {% endif %}
     {% endfor %}
   </tbody>
 </table>

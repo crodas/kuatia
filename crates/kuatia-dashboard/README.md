@@ -32,14 +32,29 @@ leave on; against an already-populated database it is a no-op.
 
 | Path             | Shows                                                      |
 | ---------------- | --------------------------------------------------------- |
-| `/`              | Overview: account count, transfer count, issued per asset |
-| `/accounts`      | All accounts with policy, flags, and balances             |
-| `/accounts/:id`  | One account: balances, postings, and its journal entries   |
+| `/`              | Overview: account count, transfer count, and what each asset has in circulation |
+| `/accounts`      | All accounts with policy, flags, and a position per asset |
+| `/accounts/:id`  | One account: positions, postings, and its journal entries |
 | `/transfers`     | Recent transfers as journal entries                        |
 | `/events`        | The append-only ledger event log                           |
 
 Each page wraps its dynamic section in an htmx `hx-get`/`hx-trigger="every 3s"`
 element that polls a matching `/ui/*` route and swaps in the fresh fragment.
+
+## Positions, not signed balances
+
+An account shows one row per asset: a `Debit` column, a `Credit` column and a
+net `Balance` tagged `Dr` or `Cr`. No figure on the dashboard carries a sign.
+An `Amount` holds a non-negative magnitude beside a `Direction`, so the side is
+a fact the record already states, and a minus would re-encode it as arithmetic
+the reader has to undo. TigerBeetle and Formance both report the gross pair the
+same way.
+
+The pair is `Ledger::turnover`, which counts the legs that face a counterparty.
+A journal entry below the same account draws its two columns per leg instead, so
+a payer that spent a posting of 100 to pay 30 shows 100 in the feed and 30 in
+its position. The two answer different questions. See
+[ADR-0026](../../doc/adr/0026-the-turnover-of-an-account.md).
 
 `/transfers` and `/accounts/:id` draw each entry as its movements: one row per
 movement, which debits the payer and credits the owner. `?details=all` draws every

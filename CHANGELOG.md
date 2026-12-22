@@ -30,6 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every citation in the code and the documents moves with the numbers, and the
   comments of a migration that shipped keep the numbering of the day, because
   such a file is never edited.
+- The dashboard shows a position per asset instead of a signed balance: a
+  `Debit` column, a `Credit` column and a net `Balance` tagged `Dr` or `Cr`. It
+  printed a minus on any debit before, which re-encoded a `Direction` the record
+  already carries as arithmetic the reader had to undo. An overdrawn account now
+  reads `$50.00 Dr` and never `-$50.00`. TigerBeetle reports the same gross pair
+  as unsigned fields, and Formance reports it as input and output beside the
+  net. The pair comes from `Ledger::turnover`, so it counts the legs that face a
+  counterparty and not the postings that carried them. A row survives a zero
+  balance when the pair is non-zero, because an account that took in and paid
+  out the same value is not idle. The overview card reports what the boundary
+  account issued, redeemed and still has in circulation. `AccountDto.balances`
+  is `positions` on the JSON API, and `OverviewDto.issued` is `issuance`.
 
 ### Added
 
