@@ -32,6 +32,7 @@ pub use posting_resolution::{
 pub use reversal::{is_reversal, reversal_metadata};
 pub use totals::{Totals, account_deltas, gross_totals};
 pub use validate::{
-    Plan, PlanInput, RequiredState, ValidationError, required_state, validate_and_plan,
+    ConservationViolation, Plan, PlanInput, RequiredState, ValidationError, required_state,
+    validate_and_plan,
 };
 pub use verify::{RecordFault, check_conservation, check_id};

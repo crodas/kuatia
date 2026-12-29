@@ -121,6 +121,24 @@ pub fn required_state(envelope: &Envelope, consumed_postings: &[Posting]) -> Req
 // Errors
 // ---------------------------------------------------------------------------
 
+/// One asset whose two sides do not agree, with the gross pair beside them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConservationViolation {
+    /// The asset whose sums differ.
+    pub asset: AssetId,
+    /// What the consumed postings of this asset come to.
+    pub consumed_sum: Amount,
+    /// What the created postings come to, after the pairs that offset each
+    /// other are cancelled.
+    pub created_sum: Amount,
+    /// Gross debit of this asset, from the per-account deltas. The two sides
+    /// of an envelope are not the two sides of the book. So this pair is what
+    /// a reader needs to see the entry as a journal entry.
+    pub debit_total: Amount,
+    /// Gross credit of this asset, from the same deltas.
+    pub credit_total: Amount,
+}
+
 /// An invariant violation detected during transfer validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -147,21 +165,10 @@ pub enum ValidationError {
     /// A referenced account is closed.
     AccountClosed(AccountId),
     /// Per-asset conservation law violated: consumed sum != created sum.
-    ConservationViolation {
-        /// The asset whose sums differ.
-        asset: AssetId,
-        /// What the consumed postings of this asset come to.
-        consumed_sum: Amount,
-        /// What the created postings come to, after the pairs that offset each
-        /// other are cancelled.
-        created_sum: Amount,
-        /// Gross debit of this asset, from the per-account deltas. The two
-        /// sides of an envelope are not the two sides of the book. So this
-        /// pair is what a reader needs to see the entry as a journal entry.
-        debit_total: Amount,
-        /// Gross credit of this asset, from the same deltas.
-        credit_total: Amount,
-    },
+    ///
+    /// Boxed, because four directed amounts outweigh every other variant and
+    /// an `Err` this wide would travel on each validated transfer.
+    ConservationViolation(Box<ConservationViolation>),
     /// Account snapshot hash does not match current state (stale read).
     AccountVersionMismatch {
         /// The account whose version was stale.
@@ -235,13 +242,14 @@ impl fmt::Display for ValidationError {
             Self::AccountNotFound(id) => write!(f, "account not found: {id:?}"),
             Self::AccountFrozen(id) => write!(f, "account frozen: {id:?}"),
             Self::AccountClosed(id) => write!(f, "account closed: {id:?}"),
-            Self::ConservationViolation {
-                asset,
-                consumed_sum,
-                created_sum,
-                debit_total,
-                credit_total,
-            } => {
+            Self::ConservationViolation(v) => {
+                let ConservationViolation {
+                    asset,
+                    consumed_sum,
+                    created_sum,
+                    debit_total,
+                    credit_total,
+                } = v.as_ref();
                 write!(
                     f,
                     "conservation violated for {asset:?}: consumed {consumed_sum}, created {created_sum} (gross {debit_total}, {credit_total})"
@@ -463,13 +471,15 @@ pub fn validate_and_plan(input: PlanInput<'_>) -> Result<Plan, ValidationError> 
                 Amount::zero(Arc::clone(brk.consumed.asset())),
             ),
         };
-        return Err(ValidationError::ConservationViolation {
-            asset: brk.asset,
-            consumed_sum: brk.consumed,
-            created_sum: brk.created,
-            debit_total,
-            credit_total,
-        });
+        return Err(ValidationError::ConservationViolation(Box::new(
+            ConservationViolation {
+                asset: brk.asset,
+                consumed_sum: brk.consumed,
+                created_sum: brk.created,
+                debit_total,
+                credit_total,
+            },
+        )));
     }
 
     // 8. A created leg lands only on an account that may create that
@@ -650,7 +660,7 @@ mod tests {
         };
 
         match validate_and_plan(input) {
-            Err(ValidationError::ConservationViolation { .. }) => {}
+            Err(ValidationError::ConservationViolation(_)) => {}
             other => panic!("expected ConservationViolation, got {other:?}"),
         }
     }

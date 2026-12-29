@@ -103,8 +103,8 @@ balance against EUR, inside the same envelope.
 
 A hand-built multi-asset envelope commits through the same path, with
 `ledger.commit_envelope(envelope)`. Validation returns
-`ConservationViolation { asset, consumed_sum, created_sum }` when any single
-asset fails to balance.
+`ConservationViolation` when any single asset fails to balance, and the report
+it carries names the asset and the two sums.
 
 ## The transfer log is the journal
 
