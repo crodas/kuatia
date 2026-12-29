@@ -1,6 +1,11 @@
 # One commit sequence over a store transaction
 
-* Status: accepted
+> Revised by [ADR-0034](0034-a-bound-is-a-rule-about-a-leg.md). The projected
+> balance left the commit sequence. So the step below that sums a live balance,
+> and the section on reading the balance after the writes, both describe a read
+> that no longer runs. The sequence and its order still hold.
+
+* Status: accepted (amended by ADR-0034)
 * Authors: Cesar Rodas
 * Date: 2026-12-13
 * Targeted modules: `kuatia-storage` (`tx`, `store`, `mem_store`),

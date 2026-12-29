@@ -1,6 +1,11 @@
 # Every read is account scoped: no aggregate crosses accounts
 
-* Status: accepted
+> Revised by [ADR-0036](0036-a-store-read-answers-a-set.md). `live_balance` is
+> `live_balances` now, a batched read over many `(account, asset)` keys, so the
+> removal this record states is no longer true of that name. The rule itself
+> holds: every read is bounded by one account.
+
+* Status: accepted (amended by ADR-0036)
 * Authors: Cesar Rodas
 * Date: 2026-12-02
 * Targeted modules: `kuatia-storage` (`PostingStore`), `kuatia-storage-sql`

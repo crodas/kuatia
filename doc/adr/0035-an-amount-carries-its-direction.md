@@ -1,6 +1,12 @@
 # An amount carries its direction, as a field and not a sign
 
-* Status: accepted
+> Revised by [ADR-0040](0040-the-ledger-records-no-normal-side.md). The
+> normal-side flag and `balance_in_normal_side` are both gone, so this record
+> keeps neither. A report flips a balance with `Amount::reversed`.
+> [ADR-0038](0038-a-money-column-is-a-magnitude.md) also replaced the amount
+> column this record describes. The directed amount itself holds.
+
+* Status: accepted (amended by ADR-0038 and ADR-0040)
 * Authors: Cesar Rodas
 * Date: 2026-12-19
 * Targeted modules: `kuatia-types` (`amount`, `posting`, `internals`,

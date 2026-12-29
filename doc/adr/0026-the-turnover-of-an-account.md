@@ -1,6 +1,13 @@
 # The turnover of an account, beside its balance
 
-* Status: accepted
+> Revised by [ADR-0034](0034-a-bound-is-a-rule-about-a-leg.md). The clearing
+> rule is gone, and this record gives the clearing account as the reason the
+> per-entry net was ruled out. The decision holds on its other ground: a net
+> reports nothing for value that one entry routes through an account.
+> [ADR-0035](0035-an-amount-carries-its-direction.md) restates the pair in
+> directed terms.
+
+* Status: accepted (amended by ADR-0034 and ADR-0035)
 * Authors: C
 * Date: 2026-12-15
 * Targeted modules: `kuatia-storage`, `kuatia-storage-sql`, `kuatia`

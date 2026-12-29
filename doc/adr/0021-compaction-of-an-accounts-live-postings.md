@@ -1,6 +1,13 @@
 # Compaction: fold an account's live postings into one
 
-* Status: accepted
+> Revised by [ADR-0034](0034-a-bound-is-a-rule-about-a-leg.md) and
+> [ADR-0035](0035-an-amount-carries-its-direction.md). The context below
+> describes the signed-posting model, with a negative posting, a minted offset
+> and a `movement` verb. An amount carries a direction now and never a sign,
+> every account selects before it mints, and `transfer` is the one verb. The
+> compaction this record decides is unchanged.
+
+* Status: accepted (amended by ADR-0034 and ADR-0035)
 * Authors: C
 * Date: 2026-12-08
 * Targeted modules: `kuatia-core::compaction`, `kuatia::ledger::compaction`, `kuatia::ledger::balance`, `kuatia-storage::store::PostingStore`
@@ -14,7 +21,7 @@ A deposit is two movements, `movement(external, external, -X)` and `movement(ext
 
 Every read that sums or lists that set pays for the growth. `live_balance` is one aggregate over all of it, `resolve` loads all of it for an account it debits, and the dashboard draws all of it. The set is also unreadable: an account that received and paid a thousand times states its position in a thousand rows.
 
-The posting model accepted posting selection and change making as the cost of a leg that is never modified. Item 6 of the future-ADR list in `README.md` records that nobody had decided what to do about the growth or the dust.
+The posting model accepted posting selection and change making as the cost of a leg that is never modified. The future-ADR list in `README.md` recorded that nobody had decided what to do about the growth or the dust.
 
 ## Decision Drivers
 
@@ -50,7 +57,7 @@ Consume the live set of one `(account, asset)` and create one posting of its net
 * Good, because the commit path stays append-only. A deposit is exactly as fast and exactly as likely to succeed as before.
 * Good, because the fold is balance neutral by construction: it consumes a set and creates its sum.
 * Good, because it needs no new trigger. ADR-0011 already appends a cache point off a read, in a background task, on a lazy volume-based gate.
-* Good, because it folds positive dust with the same code, which closes future-ADR item 6.
+* Good, because it folds dust with the same code, which closes the future-ADR item on the growth of a live set.
 * Good, because a race is harmless. The double-spend guard rejects the fold, nothing is applied, and the next run folds what is left.
 
 **Cons:**
@@ -103,4 +110,4 @@ Concretely:
 * Amends [ADR-0011](0011-cached-balance-projection.md): the background task a read spawns also compacts.
 * Follows [ADR-0014](0014-one-live-set-no-reservations.md). The fold writes through the atomic commit, so a partial void is a spend and a reissue. `Live | Spent` still holds nothing between the two.
 * Follows [ADR-0020](0020-every-read-is-account-scoped.md): compaction names one account and one asset.
-* Closes item 6 of the future-ADR list in [README.md](README.md).
+* Closes the future-ADR item on the growth of a live set, listed in [README.md](README.md). Renumbering has moved it since.

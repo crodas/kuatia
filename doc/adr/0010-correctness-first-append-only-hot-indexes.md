@@ -76,9 +76,8 @@ Split every entity into two kinds of table:
   (every posting ever created), `accounts` (every account version).
 * Zero or more **disposable hot tables** that index the current / live subset
   for fast access. `INSERT` and `DELETE` alone maintain them, never `UPDATE`,
-  and the value tables rebuild them in full. They are `active_postings` and
-  `reserved_postings` (the spendable / in-flight set), and `account_head` (the
-  current version of each account).
+  and the value tables rebuild them in full. They are `live_postings` (the
+  spendable set) and `account_head` (the current version of each account).
 
 Derived state (the lifecycle of a posting, the current version of an account) is
 read from hot-table membership, and not from a mutable column. The hot tables

@@ -1,6 +1,6 @@
 # Cached balance projection maintained by a projection service
 
-* Status: accepted
+* Status: accepted (amended by ADR-0021, ADR-0026 and ADR-0036)
 * Authors: Cesar Rodas
 * Date: 2026-07-17
 * Targeted modules: `kuatia` (`ledger/balance.rs`, `ledger/projection.rs`),
@@ -11,7 +11,7 @@
 
 ## Context and Problem Statement
 
-Balance is never stored; `compute_balance`
+Balance is never stored; `balance_exact`
 (`crates/kuatia/src/ledger/balance.rs`) fetches every live posting for a
 `(account, subaccount, asset)` and sums it in Rust on every read. Under the
 signed-posting UTXO model (the signed-posting model) each `pay` mints a change posting, and
@@ -56,7 +56,7 @@ balance(account, asset) = projection.snapshot
                               of creates(+) / consumes(−) for (account, asset)
 ```
 
-Both `creates` and `consumes` live on each committed `EnvelopeRecord`.
+Both `creates` and `consumes` live on each committed `TransferRecord`.
 `transfer_accounts` indexes every transfer under its involved set (created ∪
 consumed owners). So a single per-account stream holds both the create and the
 spend. This read is correct whatever state the projector is in, and the
@@ -107,14 +107,15 @@ rows and a read-triggered append. Concretely:
    the append-only value-table pattern (ADR-0010).
 
 2. **Reads select the closest cache point at or before the target time.**
-   `get_closest_balance_projection(account, asset, as_of)` returns the row with
+   `get_closest_balance_projections(keys, as_of)` returns the row with
    the largest `watermark ≤ as_of` (tie-broken by highest `id`), so a read never
    uses a snapshot that covers transfers committed after `as_of`. The ledger
    passes the current time by default; a past `as_of` yields an as-of balance.
 
 3. **Commit-time watermark with grace.** A cache point's watermark is `now − Δ`,
-   measured in commit/visibility time (`EnvelopeRecord.created_at`, stamped at
-   `store_transfer`), never intent time, so nothing new appears below it. `Δ` is
+   measured in commit/visibility time (`TransferRecord.created_at`, stamped
+   when the transaction records the transfer), never intent time, so nothing
+   new appears below it. `Δ` is
    not business latency. An inflight hold that settles hours later commits at
    settlement time, is stamped then, and lands in the tail. Default: 60 seconds,
    configurable.
@@ -129,7 +130,7 @@ rows and a read-triggered append. Concretely:
    read takes the closest-at-or-before, so there is no lock, CAS, or lease. A
    redundant or slightly-stale append is harmless history that a later read
    ignores. Reads return `closest snapshot + Rust-folded tail`, and they are
-   correct whether a cache point exists or not. `compute_balance` (the
+   correct whether a cache point exists or not. `balance_exact` (the
    authoritative full live-posting sum) is retained, and it remains what the
    validate path reads.
 
@@ -152,7 +153,7 @@ rows and a read-triggered append. Concretely:
 7. **Reconciliation.** An append of a cache point folds from the append-only
    postings, and so does a read with a very small interval. Neither detects
    drift, by construction, because a read always equals the live sum.
-   `compute_balance` is the from-scratch recompute available for an explicit
+   `balance_exact` is the from-scratch recompute available for an explicit
    audit.
 
 ### Positive Consequences

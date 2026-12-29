@@ -1,6 +1,10 @@
 # The error enums are closed to exhaustive matching
 
-* Status: accepted
+> Revised by [ADR-0035](0035-an-amount-carries-its-direction.md). `PostingError`
+> is gone from the table below, and `Side` is `Direction`. The rule holds: an
+> error enum is closed and a domain enum is open.
+
+* Status: accepted (amended by ADR-0035)
 * Authors: Cesar Rodas
 * Date: 2026-12-16
 * Targeted modules: `kuatia-money`, `kuatia-types`, `kuatia-core`,

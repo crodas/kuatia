@@ -1,6 +1,11 @@
 # An atomic batch of transfers, applied in order
 
-* Status: accepted
+> Revised by [ADR-0034](0034-a-bound-is-a-rule-about-a-leg.md). The overlay
+> carries the consumed magnitude per side and no balance delta, because no bound
+> reads a balance. Its spent map is hashed and the other two are ordered. The
+> batch and its order still hold.
+
+* Status: accepted (refined by ADR-0027, amended by ADR-0034)
 * Authors: Cesar Rodas
 * Date: 2026-12-13
 * Targeted modules: `kuatia-core` (`batch`, `validate`), `kuatia-storage`

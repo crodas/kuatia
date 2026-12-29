@@ -1,6 +1,6 @@
 # Swappable integer backing for monetary amounts, default i64
 
-* Status: accepted
+* Status: accepted (storage clause superseded by ADR-0013)
 * Authors: Cesar Rodas
 * Date: 2026-06-30
 * Targeted modules: new `kuatia-money` crate (`Cent`, `Amount`,
@@ -31,7 +31,7 @@ detail, and give no posting, movement or store method a type parameter?
 * **Minimal churn**: postings, movements, validation, the store traits and the
   saga must not gain a generic parameter; "clarity over cleverness."
 * **Stable content addresses**: amounts feed the double-SHA256
-  `EnvelopeId`/`PostingId`. A change of the width must not silently rehash the
+  `TransferId`/`PostingId`. A change of the width must not silently rehash the
   ledger.
 * **Backend reality**: Postgres and SQLite have no native 128-bit integer, and
   sqlx cannot bind or get `i128` for them. So the persisted form must not be a
@@ -126,7 +126,7 @@ Concretely:
 * **Canonical bytes for the hash are fixed at 16 bytes** (sign-extended
   big-endian), independent of the backing. So an i64 amount and the same i128
   amount hash identically, and a change of the backing changes no
-  `EnvelopeId`/`PostingId`. `CANONICAL_VERSION` is bumped 1→2 to mark the new
+  `TransferId`/`PostingId`. `CANONICAL_VERSION` is bumped 1→2 to mark the new
   encoding.
 * **Storage serializes to string:** the `value` column becomes `TEXT`; the codec
   binds `cent.to_string()` and reads it back with `FromStr`. This both hides the
@@ -163,7 +163,6 @@ Concretely:
   the signed-posting model /
   [ADR-0001](0001-intent-api-movements-vs-envelopes.md); fixed-width canonical
   bytes keep ids stable.
-* Floor checks on exact integers:
-  the `AccountPolicy` enum.
+* Bound checks on exact integers: the two balance flags of `AccountFlags`.
 * Background: `crates/kuatia-money/src/lib.rs` (new),
   `crates/kuatia-types/src/lib.rs`, `crates/kuatia-storage-sql/src/lib.rs`.

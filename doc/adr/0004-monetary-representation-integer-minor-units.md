@@ -1,6 +1,6 @@
 # Monetary amounts as integer minor units, scale outside the value
 
-* Status: accepted (refined by [ADR-0006](0006-swappable-money-backing.md))
+* Status: accepted (refined by [ADR-0006](0006-swappable-money-backing.md), amended by ADR-0013 and ADR-0017)
 * Authors: Cesar Rodas
 * Date: 2026-06-29
 * Targeted modules: `kuatia-types` (`Cent`, `Amount`, `AssetId`), `kuatia-core`
@@ -26,7 +26,7 @@ scale of an asset live?
   conservation check and the floor check tolerate no error from rounding.
 * **No silent overflow**: an amount that overflows must come back as an error
   and must not wrap. A wrap would forge value or destroy it.
-* **Deterministic bytes**: the content-addressed `EnvelopeId` hashes the
+* **Deterministic bytes**: the content-addressed `TransferId` hashes the
   amounts. So the representation must serialize identically everywhere, with no
   locale and no ambiguity in a float bit pattern.
 * **Multi-asset precision**: two assets have two different decimal places, and
@@ -142,7 +142,7 @@ ever needs one.
 * Every piece of monetary arithmetic is checked and exact. The conservation
   check and the floor check in `validate_and_plan` both work on integers, and
   those integers can neither round quietly nor wrap.
-* The big-endian `ToBytes` of a `Cent` feeds the content-addressed `EnvelopeId`
+* The big-endian `ToBytes` of a `Cent` feeds the content-addressed `TransferId`
   deterministically. One transfer then hashes identically on every backend.
 * The persisted amount is a plain `BIGINT`, an `i64`, with no metadata for its
   precision. That agrees with the rule against arithmetic in the database, and
@@ -169,7 +169,7 @@ ever needs one.
   the signed-posting model exact. It also feeds the
   content-addressed id that gives idempotency, which ADR-0001 covers, and which
   a later record on content-addressed transfer ids will cover.
-* The floor checks that depend on an exact integer:
-  the `AccountPolicy` enum.
+* The bound checks that depend on an exact integer: the two balance flags of
+  `AccountFlags`.
 * Background: `crates/kuatia-types/src/lib.rs` (`Cent`, `Amount`, `AssetId`),
   [glossary.md](../glossary.md).

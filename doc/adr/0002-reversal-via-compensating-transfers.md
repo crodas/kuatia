@@ -72,7 +72,7 @@ content-addressed transfer.
 **Pros:**
 
 * Good, because the history survives in full. Both the original and its reversal
-  appear in the log, and a balance stays the sum of the `Active` postings.
+  appear in the log, and a balance stays the sum of the `Live` postings.
 * Good, because it reuses the exact commit path, which is
   `reserve → validate → finalize` with its recovery and its idempotency. It
   needs no special undo machinery.
@@ -101,7 +101,7 @@ hardened. The content address makes it idempotent.
 * `reverse()` is a thin wrapper over `commit_envelope`. The compensation in a
   saga finalize uses it to undo a committed step.
 * The audit trail shows the original and the correction. A balance stays a pure
-  projection over the `Active` postings.
+  projection over the `Live` postings.
 
 ### Negative Consequences
 

@@ -1,6 +1,13 @@
 # One verb for a transfer
 
-* Status: accepted
+> Revised by [ADR-0034](0034-a-bound-is-a-rule-about-a-leg.md). The minted
+> offset this record depends on is gone, and every account selects before it
+> mints. The one verb holds, because that verb answered a cost and not a
+> correctness gap. An amount also carries its direction now
+> ([ADR-0035](0035-an-amount-carries-its-direction.md)), so no posting takes a
+> sign.
+
+* Status: accepted (amended by ADR-0034)
 * Authors: Cesar Rodas
 * Date: 2026-12-11
 * Targeted modules: `kuatia-types` (`transfer`), `kuatia` (`ledger::commit`)

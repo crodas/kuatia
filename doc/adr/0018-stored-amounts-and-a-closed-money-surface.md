@@ -1,6 +1,6 @@
 # Stored amounts, and a public surface that never names `Cent`
 
-* Status: accepted
+* Status: accepted (amended by ADR-0035)
 * Authors: Cesar Rodas
 * Date: 2026-12-02
 * Targeted modules: `kuatia-money` (`Cent::minor_units`, the decimal parser),
@@ -117,15 +117,15 @@ public surface behind it.
 4. **`Cent` is not public.** No public signature in `kuatia-types`,
    `kuatia-core`, `kuatia-storage` or `kuatia` names it. An `Amount` offers
    `Display` at its asset's scale,
-   `checked_add`/`checked_sub`/`checked_neg`/`checked_sum` that refuse two
+   `checked_add`/`checked_sub`/`checked_net`/`checked_net_sum` that refuse two
    assets, the predicates, and `minor_units() -> i128` for a caller that formats
    the value itself. `AssetId` stays public, because an asset must be nameable
    to be registered, looked up or allowed by a book.
 
 5. **One seam, not an accessor.** The other crates still need the integer, for
    checked arithmetic and for a column bind, and they are separate crates. So
-   `kuatia_types::internals` (doc(hidden)) holds `cent`, `amount`, `scale` and
-   the money re-exports. One named place, greppable, rather than a public method
+   `kuatia_types::internals` (doc(hidden)) holds the magnitude and the signed
+   view of an amount, plus the money re-exports. One named place, greppable, rather than a public method
    that a caller would reasonably use.
 
 6. **Conservation sums amounts.** The per-asset buckets in `validate_and_plan`

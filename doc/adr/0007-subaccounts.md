@@ -1,6 +1,6 @@
 # Extend account identity with a subaccount dimension
 
-* Status: accepted (`TransferBuilder` clause superseded by ADR-0015)
+* Status: accepted (`TransferBuilder` clause superseded by ADR-0015, account code section superseded by ADR-0009)
 * Authors: Cesar Rodas
 * Date: 2026-07-05
 * Targeted modules: `kuatia-types`, `kuatia-core`, `kuatia-storage`,
@@ -166,12 +166,12 @@ logs.
 
 ### The entity model
 
-Each `(id, sub)` is its own **full account record** with its own `policy`,
-`flags`, `book`, `version`, `user_data`, and `metadata`. The main account is
-`(id, 0)`. The ledger creates, versions, freezes and closes a subaccount exactly
-like any other account, and a close still needs zero live postings. The policy
-of a subaccount is enforced on its own. So a subaccount can be `NoOverdraft`
-while its base account is not, or the other way round.
+Each `(id, sub)` is its own **full account record** with its own `flags`,
+`book`, `version` and `metadata`. The main account is `(id, 0)`. The ledger
+creates, versions, freezes and closes a subaccount exactly like any other
+account, and a close still needs zero live postings. The flags of a subaccount
+are enforced on its own. So a subaccount can forbid an overdraft while its base
+account does not, or the other way round.
 
 `AccountId` is the owner of a posting (`Posting.owner`, `NewPosting.owner`,
 `NewPosting.payer`) and the endpoint of a movement (`Movement.from`/`to`). It is
@@ -185,7 +185,7 @@ Entity operations take the full `&AccountId` (exact): `get_account`,
 `get_accounts`, `append_account_version`, `get_account_history`. Aggregate reads
 take a base `id: i64` plus an optional subaccount:
 
-* `get_postings_by_account(id: i64, sub: Option<i64>, asset, status)` and
+* `get_postings_by_account(id: i64, sub: Option<i64>, scope)` and
   `get_transfers_for_account(id: i64, sub: Option<i64>)` span every subaccount
   when `sub` is `None` and one when `Some(s)`.
 * `PostingQuery`/`TransferQuery` carry a base `account: i64` and
@@ -195,7 +195,8 @@ take a base `id: i64` plus an optional subaccount:
 
 Balances are reported per subaccount and never summed across them:
 
-* `Ledger::balance(&AccountId, &AssetId) -> Cent` reads exactly one subaccount.
+* `Ledger::balance(&AccountId, &AssetId) -> Amount` reads exactly one
+  subaccount.
 * `Ledger::balances(&AccountId, &AssetId, sub: Option<i64>) -> Vec<SubAccountBalance>`
   returns one entry per non-closed subaccount (`sub = None` spans all, `Some(s)`
   filters to one). There is deliberately no API that sums across subaccounts.

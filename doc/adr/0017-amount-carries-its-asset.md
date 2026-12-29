@@ -1,6 +1,6 @@
 # An amount carries its asset, and the ledger owns the asset registry
 
-* Status: accepted
+* Status: accepted (point 3 superseded by ADR-0018, the caller-supplied id superseded by ADR-0019)
 * Authors: Cesar Rodas
 * Date: 2026-12-02
 * Targeted modules: `kuatia-money` (`Scale`, `Cent`), `kuatia-types` (`amount`,
@@ -102,12 +102,12 @@ ledger**, bounded to the public API.
    and never updated. Immutability is what makes the precision safe to rely on.
    An edit would reinterpret every amount already recorded against the asset.
    Immutability is also what makes the cache of the ledger sound. `AssetStore`
-   adds `create_asset`, `get_asset` and `list_assets`; migration `014_assets`
+   adds `create_asset`, `get_assets` and `list_assets`; migration `014_assets`
    stores the row as JSON beside its id, like books.
 
-2. **`Amount { asset: Arc<Asset>, value: Cent }`** lives in `kuatia-types`, not
-   beside `Cent`, because `kuatia-money` has no dependency on the crate that
-   defines `AssetId`. Conversion is the only way to build one, so no amount
+2. **`Amount { asset: Arc<Asset>, magnitude: Cent, direction: Direction }`**
+   lives in `kuatia-types` and not beside `Cent`, because `kuatia-money` has no
+   dependency on the crate that defines `AssetId`. Conversion is the only way to build one, so no amount
    exists without an asset behind it. The tuple conversions follow one rule: an
    integer is minor units, a string is the written form at the asset's own
    scale. `(usd, 500)` and `(usd, "5.00")` are the same amount, and
@@ -140,8 +140,8 @@ ledger**, bounded to the public API.
 7. **The scale keeps its own name.** ADR-0004's `Amount` was a decimal-place
    count that parsed and formatted and was never stored. It is now `Scale`, and
    `ParseAmountError` is `ParseDecimalError`. ADR-0004 and ADR-0006 still say
-   `Amount`, since an accepted record is not rewritten; this is where the rename
-   lives.
+   `Amount` and `ParseAmountError`, since an accepted record is not rewritten.
+   This is where both renames live.
 
 ### Positive Consequences
 

@@ -1,6 +1,11 @@
 # Atomic storage commit, and the end of the write-ahead saga and `legend`
 
-* Status: accepted
+> Revised by [ADR-0034](0034-a-bound-is-a-rule-about-a-leg.md). The commit
+> transaction reads no balance. It re-checks the claim on each consumed row and
+> the freeze and close guards, and a bound now follows from the leg an account
+> may create. The rest of this record still holds.
+
+* Status: accepted (amended by ADR-0013, ADR-0023 and ADR-0034)
 * Authors: Cesar Rodas
 * Date: 2026-08-12
 * Targeted modules: `kuatia-storage`, `kuatia-storage-sql`,

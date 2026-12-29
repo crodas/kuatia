@@ -140,10 +140,10 @@ means something else.
 
 * Follows [ADR-0012](0012-atomic-storage-commit.md), which made the commit
   atomic and deferred this removal.
-* Supersedes the reservation protocol, the
-  reservation protocol itself.
-* Supersedes the `reservation` column of
-  the merged live-posting table.
+* Supersedes the reservation protocol, which gave a posting a middle state
+  between live and spent.
+* Supersedes the merged live-posting table, whose `reservation` column that
+  middle state needed. One live set replaces both.
 * Amends [ADR-0003](0003-conformance-tested-storage.md). The suite seeds through
   the commit path and not through a write primitive.
 * A hold is unaffected. [ADR-0008](0008-inflight-holds-via-holding-accounts.md)

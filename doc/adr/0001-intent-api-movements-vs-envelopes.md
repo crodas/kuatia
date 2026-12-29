@@ -1,6 +1,6 @@
 # Intent API: movements and transfers over raw envelopes
 
-* Status: accepted
+* Status: accepted (the builder verbs superseded by ADR-0022)
 * Authors: Cesar Rodas
 * Date: 2026-06-29
 * Targeted modules: `kuatia-types` (`Movement`, `Transfer`, `TransferBuilder`), `kuatia` (`ledger::resolve`)

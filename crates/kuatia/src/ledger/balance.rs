@@ -246,7 +246,7 @@ pub(super) async fn fold_tail(
 /// that by making the case impossible instead of tolerable.
 ///
 /// `i64::MAX` asks for the newest cache point, because the store has no clock
-/// and `get_closest_balance_projection` answers at or before what it is given.
+/// and `get_closest_balance_projections` answers at or before what it is given.
 pub(super) async fn guard_commit_time(
     store: &dyn Store,
     supplied: i64,

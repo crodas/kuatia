@@ -1,6 +1,6 @@
 # Let the public API speak the caller's vocabulary
 
-* Status: accepted
+* Status: accepted (`TransferBuilder` clause superseded by ADR-0022)
 * Authors: Cesar Rodas
 * Date: 2026-11-22
 * Targeted modules: `kuatia` (`ledger`, `inflight`, `workflow`),

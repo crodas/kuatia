@@ -1,6 +1,6 @@
 # A selection read answers a covering prefix of one side
 
-* Status: accepted
+* Status: accepted (amended by ADR-0038)
 * Authors: Cesar Rodas
 * Date: 2026-12-19
 * Targeted modules: `kuatia-storage` (`store`, `query`, `mem_store`,

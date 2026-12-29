@@ -360,8 +360,8 @@ The other writes return a count, and those are `create_account` and
 Both trees above are abridged, and both enums are `#[non_exhaustive]`
 (ADR-0029). So a `match` on one needs a wildcard arm, and a new rejection in a
 later release reaches that arm rather than breaking the build.
-`PostingError`, `AmountError`, `InvalidDate` and `ParseDecimalError` carry the
-attribute for the same reason. `BatchOverlayError`, `ResolveError` and
+`AmountError`, `InvalidDate` and `ParseDecimalError` carry the attribute for the
+same reason. `BatchOverlayError`, `ResolveError` and
 `TransferError` do not, because a caller matches the `LedgerError` they convert
 into. The store outcome enums (`CommitOutcome`, `BatchOutcome`,
 `CommitRejection`, `TransitionOutcome`, `TransitionRejection`) do not either:

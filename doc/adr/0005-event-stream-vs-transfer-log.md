@@ -3,13 +3,13 @@
 * Status: accepted
 * Authors: Cesar Rodas
 * Date: 2026-06-29
-* Targeted modules: `kuatia-storage` (`EventStore`, `LedgerEvent`), `kuatia` (`saga`, `ledger`)
+* Targeted modules: `kuatia-storage` (`EventStore`, `LedgerEvent`), `kuatia` (`ledger`)
 * Associated tickets/PRs: N/A
 
 ## Context and Problem Statement
 
 The transfer log is the append-only source of truth for value (the signed-posting model). A
-balance is the sum of the `Active` postings, and nothing else is authoritative.
+balance is the sum of the `Live` postings, and nothing else is authoritative.
 An application must also *react* to the ledger. It updates a read model,
 notifies a downstream service, or drives an outbox.
 
@@ -132,7 +132,7 @@ decisions, which is the justification.
 * `TransferCommitted` is effectively-once because of the transfer-id dedup. That
   matches the idempotent re-drive of the saga (the dumb-storage saga recovery) and the
   content-addressed transfers.
-* Balances remain a pure projection of `Active` postings. The event stream adds
+* Balances remain a pure projection of `Live` postings. The event stream adds
   no second authority.
 
 ### Negative Consequences

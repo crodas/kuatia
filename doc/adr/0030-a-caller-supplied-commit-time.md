@@ -1,6 +1,6 @@
 # A caller-supplied commit time, for an import
 
-* Status: accepted
+* Status: accepted (amended by ADR-0036)
 * Authors: Cesar Rodas
 * Date: 2026-12-16
 * Targeted modules: `kuatia-types` (`transfer`), `kuatia` (`ledger::commit`,
@@ -106,7 +106,7 @@ or below its watermark, as
 `LedgerError::CommitTimeBehindWatermark { account, asset, supplied, watermark }`.
 Both sides count: a consumed posting moves the balance of its owner as surely
 as a created one. The store has no clock and
-`get_closest_balance_projection` answers at or before what it is given, so
+`get_closest_balance_projections` answers at or before what it is given, so
 `i64::MAX` asks for the newest point. That idiom existed only in tests before
 this change.
 

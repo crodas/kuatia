@@ -5,10 +5,10 @@
 > account" rule is dropped, because a destination hosts many concurrent
 > inflights, one per distinct trade. The rest of this record still holds.
 
-* Status: accepted
+* Status: accepted (hold subaccount constrained by ADR-0009, settlement refined by ADR-0032)
 * Authors: Cesar Rodas
 * Date: 2026-07-03
-* Targeted modules: `kuatia` (`ledger`, `saga`), `kuatia-types`
+* Targeted modules: `kuatia` (`ledger`, `inflight`), `kuatia-types`
 * Associated tickets/PRs: N/A
 
 ## Context and Problem Statement
@@ -51,8 +51,8 @@ new store, and no domain logic in the storage layer.
 * **Append-only**: a hold must be a durable fact recorded in the ledger, not a
   lock held in memory or a transient status.
 * **Reuse the commit path**: authorize, confirm and void must ride the
-  content-addressed, idempotent, crash-safe `commit_envelope` saga that exists,
-  and its `recover()` roll-forward. Not a second bespoke mechanism.
+  content-addressed, idempotent, crash-safe `commit_envelope` path that exists.
+  Not a second bespoke mechanism.
 * **No mutable balance / derive, don't store**: the amount still held must be a
   derived balance, not a counter decremented on each confirmation.
 * **The storage that exists, and nothing more**: state lives in the accounts and
@@ -130,7 +130,7 @@ B -> fee.inflight -> 1 EUR
 A commit of that rewritten transfer is the authorize step. One atomic commit
 moves the funds out of A and B into the holding accounts, and it conserves
 value. That commit is stored in the transactions table like any other, and its
-content-addressed `EnvelopeId` is the inflight handle.
+content-addressed `TransferId` is the inflight handle.
 
 The metadata carries the record across every artifact. The metadata of the
 authorize transfer declares its role and the full leg table
@@ -175,7 +175,7 @@ destination run side by side.
 * Good, because partial confirmation is just another transfer, with change
   handled by the normal resolve step.
 * Good, because over-confirmation is impossible by construction. The holding
-  account is `NoOverdraft`, so a confirmation of more than its balance fails
+  account forbids an overdraft, so a confirmation of more than its balance fails
   validation. The sum of the confirmations can never exceed the authorized
   amount.
 * Good, because concurrent confirmations serialize on the shared holding
@@ -209,9 +209,9 @@ invariants the ledger already enforces. Concretely:
 
 * **Authorize rewrites destinations.** For an inflight transaction, each
   movement `from -> to` becomes `from -> hold(to)`, where `hold(to)` is a fresh
-  `NoOverdraft` account flagged `INFLIGHT` whose metadata records its
+  overdraft-forbidding account flagged `INFLIGHT` whose metadata records its
   destination. The rewritten transfer is committed normally with the leg table
-  in its metadata, and its content-addressed `EnvelopeId` becomes the inflight
+  in its metadata, and its content-addressed `TransferId` becomes the inflight
   handle.
 * **Metadata is the record.** Confirm and void load the authorize transfer with
   `get_transfer` / `get_transfers_for_account`. They read the leg table and the
@@ -252,14 +252,14 @@ typed value instead of hand-packed fields.
 ```rust
 enum InflightMeta {
     Authorize { legs: Vec<InflightLeg> }, // on the authorize transfer
-    Hold { destination: AccountId },      // on each holding account
-    Confirm { tx: EnvelopeId, destination: AccountId }, // on a confirm transfer
-    Void { tx: EnvelopeId, destination: AccountId },    // on a void transfer
+    Hold { destination: AccountId, expires_at: Option<i64> }, // each holding account
+    Confirm { tx: TransferId, destination: AccountId }, // on a confirm transfer
+    Void { tx: TransferId, destination: AccountId },    // on a void transfer
 }
 ```
 
 Each `InflightLeg` is `{ destination, hold, funder, asset, amount }`. The
-inflight handle is the authorize transfer's content-addressed `EnvelopeId`; the
+inflight handle is the authorize transfer's content-addressed `TransferId`; the
 `tx` field on a settling transfer back-references it.
 
 A scan of the `INFLIGHT`-flagged, not-closed accounts finds the open holds, and
@@ -275,7 +275,7 @@ deterministic for a fixed value.
   `balance`, and `close`. Crash recovery, idempotency, and conservation come for
   free, and no storage schema changes.
 * The over-confirm bound and double-spend safety are structural: they follow
-  from `NoOverdraft` and the reservation protocol, with no request-specific
+  from the overdraft bound on the holding account, with no request-specific
   checks.
 * The audit trail is self-describing: a request's holds and the transactions
   that touch them fully reconstruct what was authorized, confirmed, and
@@ -295,8 +295,8 @@ deterministic for a fixed value.
 
 * Builds on the signed-posting model (signed postings)
   and the dumb-storage saga recovery (dumb storage, saga
-  recovery). Reuses the `commit_envelope` path and `recover()` unchanged, and
-  adds no new store.
+  recovery). Reuses the `commit_envelope` path unchanged, and adds no new
+  store.
 * Background: [architecture.md](../architecture.md) (commit pipeline, posting
   lifecycle, resolve and change outputs), [accounts.md](../accounts.md)
   (policies, account lifecycle).

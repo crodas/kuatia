@@ -165,14 +165,14 @@ Concretely:
   private, so there is nothing to downcast). A caller uses
   `kuatia_storage_sql::install_drivers()` in place of
   `sqlx::any::install_default_drivers()`, before it connects a pool.
-* **`PostingStore::live_balance` is a `Store` method**, so the authoritative
+* **`PostingStore::live_balances` is a `Store` method**, so the authoritative
   balance read of the ledger goes through it too. The in-memory backend sums in
   Rust, as the conformance oracle.
 
 ### Positive Consequences
 
 * The in-transaction overdraft floor is one aggregate row instead of one row per
-  live posting, and so is `Ledger::compute_balance`.
+  live posting, and so is `Ledger::balance_exact`.
 * Amount columns can be ordered, compared and indexed on both backends. That
   retires the negative consequence ADR-0006 accepted, and it unblocks a move of
   posting selection into SQL.
