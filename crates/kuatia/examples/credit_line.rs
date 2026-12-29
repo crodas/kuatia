@@ -91,15 +91,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         COLD_WALLET,
         CREDIT_AVAILABLE,
         CREDIT_UTILIZED,
+        LP_EUR_PAYABLE,
+        ALICE,
+        BOB,
     ] {
         ledger
             .create_account(Account::debit_must_not_exceed_credit(id))
             .await?;
-    }
-    for id in [LP_EUR_PAYABLE, ALICE, BOB] {
-        let mut owed = Account::credit_normal(id);
-        owed.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
-        ledger.create_account(owed).await?;
     }
 
     // -- The facility ---------------------------------------------------------
@@ -524,16 +522,20 @@ async fn race_for_the_last_slice() -> Result<(), Box<dyn std::error::Error>> {
     for id in [BANK, CLAIMS, LP, FACILITY] {
         ledger.create_account(Account::new(id)).await?;
     }
-    for id in [BANK_P, LP_BTC_RECEIVABLE, CREDIT_AVAILABLE, CREDIT_UTILIZED] {
+    let desks = [20, 21, 22];
+    for id in [
+        BANK_P,
+        LP_BTC_RECEIVABLE,
+        CREDIT_AVAILABLE,
+        CREDIT_UTILIZED,
+        LP_EUR_PAYABLE,
+        desks[0],
+        desks[1],
+        desks[2],
+    ] {
         ledger
             .create_account(Account::debit_must_not_exceed_credit(id))
             .await?;
-    }
-    let desks = [20, 21, 22];
-    for id in [LP_EUR_PAYABLE, desks[0], desks[1], desks[2]] {
-        let mut owed = Account::credit_normal(id);
-        owed.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
-        ledger.create_account(owed).await?;
     }
     ledger
         .transfer(

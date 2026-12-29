@@ -14,4 +14,4 @@
 The retail chapter is a worked case. The code is real, and the chapter declares
 its accounts inline, not inside a program you can run. Every other chapter here
 includes a program from source, so `cargo test` compiles the code it shows. The
-runnable chapter covers the rest of them: the turnover and the normal side.
+runnable chapter covers the rest of them, the turnover included.

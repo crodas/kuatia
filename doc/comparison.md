@@ -115,6 +115,7 @@ divide.
 | Is an account created first | Yes, explicitly, with an id the caller mints | No. The ledger creates one on first use | Yes, explicitly, and with the bound that decides what it may do |
 | What the caller supplies | The id, the `ledger` partition, the `code` and the flags | The asset string, with the scale inside it | The reference. The id is minted and the asset is registered once |
 | Where the scale lives | Nowhere. The application maps the smallest unit to 1 | In the asset string, as `USD/2` | On the `Asset` registry row, immutable once written ([ADR-0017](adr/0017-amount-carries-its-asset.md)) |
+| What classifies an account | The `code` field, a user-defined enum of the account category | The address namespace, by convention | Nothing. No class, and no normal side either ([ADR-0040](adr/0040-the-ledger-records-no-normal-side.md)) |
 | What a mistake costs at compile time | Nothing. Every field is an integer | Nothing. The script is text | A type error. An account, an asset and an amount are each their own type |
 
 The TigerBeetle reference states plainly what it leaves to the application: an

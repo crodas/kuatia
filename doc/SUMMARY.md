@@ -116,4 +116,6 @@
     side](adr/0038-a-money-column-is-a-magnitude.md)
   - [0039: A reversal records its flow, and the gross of a reversal is its
     net](adr/0039-a-reversal-records-its-flow.md)
+  - [0040: The ledger records no normal
+    side](adr/0040-the-ledger-records-no-normal-side.md)
   - [ADR template](adr/template.md)

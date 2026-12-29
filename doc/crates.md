@@ -36,15 +36,15 @@ dependencies (`sha2`, `serde`, `bitflags`).
 | `AmountError` | `AssetMismatch`, `Overflow`, `Parse` or `NegativeMagnitude`: why an amount could not be built or combined |
 | `TransferError` | `Amount` or `AccountCode`: which argument of a builder verb could not be converted |
 | `Posting` | Immutable quantity of one asset owned by one account. The `amount` carries the direction, so `direction()` reads it from there and nothing applies or splits a sign. Carries no state field; its state is derived from live-index membership (see `PostingState`) |
-| `Direction` | `Debit` or `Credit`. Which way an amount points. Equal sides add their magnitudes and opposite sides subtract them, so a balance is itself directed. `flip` gives the opposite. It names a leg or a balance, and never an account's normal side |
+| `Direction` | `Debit` or `Credit`. Which way an amount points. Equal sides add their magnitudes and opposite sides subtract them, so a balance is itself directed. `flip` gives the opposite. It names a leg or a balance, and never the side an account normally stands on |
 | `NewPosting` | Posting to be created (no id yet, assigned during validation) |
 | `Transfer` | Atomic unit: consumes postings + creates postings + metadata |
 | `EnvelopeBuilder` | Fluent builder for `Envelope` construction (the resolved form; `TransferBuilder` builds the intent) |
 | `REFERENCE_KEY` | Reserved metadata key for a caller's transfer reference, set via `TransferBuilder::reference` |
 | `Envelope::reference()` | The caller's reference bytes from the reserved key, or `None`. Bytes, not a string: a caller writing the metadata map directly is not held to UTF-8 |
 | `ValueDate` | The day an entry takes effect, as days since 1970-01-01. A calendar day rather than an instant, so no timezone shifts it. `ValueDate::new(y, m, d)` rejects a date that does not exist |
-| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions. `debit_must_not_exceed_credit(id)` forbids a created debit leg, so the balance cannot fall below zero, and `credit_must_not_exceed_debit(id)` forbids a created credit leg, so it cannot rise above zero. `credit_normal(id)` declares the normal side and bounds nothing. `forbids_overdraft()`, `forbids_surplus()` and `is_credit_normal()` query them |
-| `AccountFlags` | Bitflags. `FROZEN`, `CLOSED` and `INFLIGHT` are the lifecycle flags. `DEBIT_MUST_NOT_EXCEED_CREDIT` forbids a created debit leg, so the balance stays `>= 0`. `CREDIT_MUST_NOT_EXCEED_DEBIT` forbids a created credit leg, so it stays `<= 0`. `CREDIT_NORMAL` declares the normal side and enforces nothing. The floor with the ceiling is refused at `create_account`, because the pair forbids both legs |
+| `Account` | Versioned entity with flags, book, metadata. `Account::new(id)` is unbounded in both directions. `debit_must_not_exceed_credit(id)` forbids a created debit leg, so the balance cannot fall below zero, and `credit_must_not_exceed_debit(id)` forbids a created credit leg, so it cannot rise above zero. `forbids_overdraft()` and `forbids_surplus()` query them |
+| `AccountFlags` | Bitflags. `FROZEN`, `CLOSED` and `INFLIGHT` are the lifecycle flags. `DEBIT_MUST_NOT_EXCEED_CREDIT` forbids a created debit leg, so the balance stays `>= 0`. `CREDIT_MUST_NOT_EXCEED_DEBIT` forbids a created credit leg, so it stays `<= 0`. The two together are refused at `create_account`, because the pair forbids both legs |
 | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form key-value data |
 | `Receipt` | Confirmation of a committed transfer (contains `transfer_id`) |
 | `AutoId` | Snowflake-inspired i64 ID generator: `[0][40-bit ms][23-bit CRC32 or counter]`. The ms field counts from `KUATIA_EPOCH_MS` (2026-01-01T00:00:00Z), which is about 34.8 years forward. Lives in `kuatia-types::autoid` |
@@ -204,7 +204,6 @@ transfer with no builder. The reference is mandatory there (ADR-0022).
 | `balance(account, asset)` | The everyday read: closest cache point plus the folded tail since its watermark. Returns an `Amount`, hydrated from the registry. `asset` is anything that names one: the handle, the row, or the id |
 | `balance_as_of(account, asset, as_of)` | The balance at a past commit instant (unix ms), bounded above by `as_of`; commit time, never the value date |
 | `balance_exact(account, asset)` | The authoritative sum of the live (unspent) postings, uncached. What the commit path reads |
-| `balance_in_normal_side(account, asset)` | The balance stated on the side the account is normally on. A credit-normal account as it stands, a debit-normal one negated. A negative figure here is a contra balance |
 | `turnover(account, asset)` | The gross debit and credit of one account over its whole history, as `Totals`. Both magnitudes, both monotonic. Counts the legs that face a counterparty, so change and compaction count as nothing |
 | `holdings(account)` | One entry per asset the account holds, through the cached read |
 | `balances(account, asset, sub?)` | One entry per non-closed subaccount; never summed across them (ADR-0007) |

@@ -111,12 +111,12 @@ place. A ceiling account creates no credit leg, so it pays by minting the debit
 it is allowed to create, and it absorbs a credit only by consuming a debit leg
 it issued. A suspense account and an allowance are exactly that shape.
 
-No boundary takes a normal-side flag. A boundary mints debit legs, so its
-balance is a debit, and `balance_in_normal_side` reports an unflagged account as
-the credit a report wants ([ADR-0025](../adr/0025-an-account-declares-its-normal-side.md)).
-The rule, once: set `CREDIT_NORMAL` where the account holds credit legs and the
-oriented read must agree with `balance`, and leave it off wherever the account
-mints debits.
+A boundary mints debit legs, so its balance stands on the debit side. The ledger
+records no normal side, so the program flips each boundary figure with
+`Amount::reversed`
+([ADR-0040](../adr/0040-the-ledger-records-no-normal-side.md)). The rule, once:
+flip where the account mints debits, and leave the figure alone where the
+account holds credit legs.
 
 ## The entry shapes
 

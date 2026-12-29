@@ -18,10 +18,9 @@ use kuatia_money::{Cent, OverflowError, ParseDecimalError};
 /// amount, and nothing applies a direction to a value, because the value never
 /// lacks one.
 ///
-/// A direction names one leg or one balance. It is not the normal side of an
-/// account, which is
-/// [`AccountFlags::CREDIT_NORMAL`](crate::AccountFlags::CREDIT_NORMAL) and
-/// enforces nothing: a credit-normal account still takes debit legs.
+/// A direction names one leg or one balance. It is not the side an account
+/// normally stands on, which the ledger records nowhere: an account that
+/// normally holds credit legs still takes debit legs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Direction {
     /// Value leaving the account.

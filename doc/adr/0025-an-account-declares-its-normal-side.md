@@ -1,6 +1,6 @@
 # An account declares the side it normally stands on
 
-* Status: accepted
+* Status: superseded by [ADR-0040](0040-the-ledger-records-no-normal-side.md)
 * Authors: C
 * Date: 2026-12-15
 * Targeted modules: `kuatia-types`, `kuatia`

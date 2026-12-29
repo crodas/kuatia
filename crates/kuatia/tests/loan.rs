@@ -626,12 +626,13 @@ async fn the_lender_stays_backed_and_the_walk_stays_clean() {
     let funded = Amount::checked_net_sum(
         Arc::clone(&eur),
         [
-            ledger.balance_in_normal_side(FUNDING, &eur).await.unwrap(),
+            ledger.balance(FUNDING, &eur).await.unwrap().reversed(),
             ledger
-                .balance_in_normal_side(INTEREST_INCOME, &eur)
+                .balance(INTEREST_INCOME, &eur)
                 .await
-                .unwrap(),
-            ledger.balance_in_normal_side(FACILITY, &eur).await.unwrap(),
+                .unwrap()
+                .reversed(),
+            ledger.balance(FACILITY, &eur).await.unwrap().reversed(),
         ],
     )
     .unwrap();

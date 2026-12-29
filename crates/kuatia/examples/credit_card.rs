@@ -219,8 +219,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -- What the bank earned --------------------------------------------------
 
     // A boundary mints its debits, so its balance is the mirror of what the
-    // book holds. `balance_in_normal_side` states each figure on the side a
-    // report reads it on, and no boundary carries a flag for it to read.
+    // book holds. `reversed` states each figure on the side a report reads it
+    // on.
     println!("\nThe period, from the boundaries:");
     for (label, id) in [
         ("capital in      ", FUNDING),
@@ -228,7 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         println!(
             "  {label} {:>12}",
-            ledger.balance_in_normal_side(id, &usd).await?.to_string()
+            ledger.balance(id, &usd).await?.reversed().to_string()
         );
     }
 
@@ -267,8 +267,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let funded = Amount::checked_net_sum(
         Arc::clone(&usd),
         [
-            ledger.balance_in_normal_side(FUNDING, &usd).await?,
-            ledger.balance_in_normal_side(INTEREST_INCOME, &usd).await?,
+            ledger.balance(FUNDING, &usd).await?.reversed(),
+            ledger.balance(INTEREST_INCOME, &usd).await?.reversed(),
         ],
     )?;
     println!("  funded by       {:>12}", funded.to_string());

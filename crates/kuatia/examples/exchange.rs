@@ -81,13 +81,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ledger.create_account(Account::new(FEES)).await?;
 
-    // A client wallet is what the exchange owes that client, so it is credit
-    // normal: a report states its balance as a positive figure with no flip. It
-    // is floored too, so a client cannot spend what they have not deposited.
+    // A client wallet is what the exchange owes that client. It is floored, so
+    // a client cannot spend what they have not deposited, and its balance
+    // stands on the credit side with no flip.
     for id in [ALICE, BOB] {
-        let mut wallet = Account::credit_normal(id);
-        wallet.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
-        ledger.create_account(wallet).await?;
+        ledger
+            .create_account(Account::debit_must_not_exceed_credit(id))
+            .await?;
     }
 
     // -- The exchange's own working capital ----------------------------------
@@ -261,23 +261,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ledger.balance(FEES, &usd).await?.to_string()
     );
 
-    // A boundary account is debit normal, which is the default, so its balance
-    // reads negative and a report states the same figure on its own side. A
-    // client wallet is credit normal, so the two reads agree there, and that
-    // agreement is the whole reason to set the flag.
-    println!("\nThe boundaries, stated on the side each one is normally on:");
+    // A boundary account holds the mirror of what the book holds, so its
+    // balance stands on the debit side. `reversed` states it the way a report
+    // reads it. The ledger records no normal side, so the caller owns which
+    // accounts take that flip.
+    println!("\nThe boundaries, each flipped the way a report reads it:");
     for (label, id, asset) in [
         ("bank  ", BANK, &usd),
         ("chain ", CHAIN, &btc),
         ("claims", CLAIMS, &usd),
     ] {
         println!(
-            "  {label}  balance {:>14}   on its own side {:>14}",
+            "  {label}  balance {:>14}   flipped {:>14}",
             ledger.balance(id, asset.id).await?.to_string(),
-            ledger
-                .balance_in_normal_side(id, asset.id)
-                .await?
-                .to_string(),
+            ledger.balance(id, asset.id).await?.reversed().to_string(),
         );
     }
 

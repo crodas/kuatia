@@ -23,10 +23,6 @@ use crate::error::LedgerError;
 impl Ledger {
     /// Create a new account and emit an AccountCreated event.
     ///
-    /// [`AccountFlags::CREDIT_NORMAL`] takes no part in the check below. It
-    /// declares which side the account normally stands on and bounds nothing,
-    /// so it conflicts with either balance constraint and with both at once.
-    ///
     /// # Errors
     ///
     /// An account states one rule about its balance, so a second one is

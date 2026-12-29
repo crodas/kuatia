@@ -77,21 +77,10 @@ nothing derives it. A debit and a credit are opposite, so a sum of amounts nets
 one against the other and a balance is itself a directed amount
 (ADR-0035).
 
-A direction names one leg or one balance. It is not the normal side of an account, which is
-[`AccountFlags::CREDIT_NORMAL`](#normal-side) and enforces nothing: a
-credit-normal account still takes debit legs.
-
-### Normal side
-
-The side an account normally stands on, declared by
-`AccountFlags::CREDIT_NORMAL` and enforcing nothing (ADR-0025). Debit normal is
-the default, which is the flag unset.
-
-A balance in this ledger is a directed amount: it names the side it stands on. That is the arithmetic
-a bound and a conservation sum need, and not how a report reads.
-`Ledger::balance_in_normal_side` orients it, so an account states a positive
-figure on its own side, and a figure that comes back negative is a contra
-balance.
+A direction names one leg or one balance. It is not the side an account normally
+stands on, which the ledger records nowhere: an account that normally holds
+credit legs still takes debit legs. A report that states a balance the other way
+flips it with `Amount::reversed` (ADR-0040).
 
 ### Turnover
 
@@ -110,10 +99,10 @@ an account counts on both.
 A versioned entity that owns postings. The ledger never stores a balance. A
 balance is always the sum of the live postings for one (account, asset) pair.
 
-An account has **flags** for the lifecycle, for the two balance bounds, for
-its declared [normal side](#normal-side), and for user-defined bits. It also has
-a **book** assignment. An account carries no accounting class, so a
-class lives in metadata or in a user flag bit: see [accounts carry no accounting
+An account has **flags** for the lifecycle, for the two balance bounds, and for
+user-defined bits. It also has a **book** assignment. An account carries no
+accounting class, so a class lives in metadata or in a user flag bit: see
+[accounts carry no accounting
 class](accounts.md#accounts-carry-no-accounting-class).
 
 An `AccountId { id: i64, sub: i64 }` identifies an account. It is a base `id`

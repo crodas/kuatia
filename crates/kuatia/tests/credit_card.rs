@@ -509,13 +509,15 @@ async fn the_book_conserves_and_the_audit_walk_is_clean() {
         Arc::clone(&bank.usd),
         [
             bank.ledger
-                .balance_in_normal_side(FUNDING, &bank.usd)
+                .balance(FUNDING, &bank.usd)
                 .await
-                .unwrap(),
+                .unwrap()
+                .reversed(),
             bank.ledger
-                .balance_in_normal_side(INTEREST_INCOME, &bank.usd)
+                .balance(INTEREST_INCOME, &bank.usd)
                 .await
-                .unwrap(),
+                .unwrap()
+                .reversed(),
         ],
     )
     .unwrap();

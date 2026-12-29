@@ -56,6 +56,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `RecordFault::Amount` carries an asset mismatch the walk could not report
   before.
 
+### Removed
+
+- `AccountFlags::CREDIT_NORMAL`, `Account::credit_normal`,
+  `Account::is_credit_normal` and `Ledger::balance_in_normal_side`. The flag
+  declared the side an account is normally on, which is part of an accounting
+  class the record states it does not carry. It decided nothing the ledger does:
+  one method read it, and no other crate did. A balance names its own side since
+  the directed amount landed, so the signed integer the oriented read existed to
+  interpret is gone. A report that states a figure the other way calls
+  `Amount::reversed` on the balance, and holds the debit-normal or
+  credit-normal class itself, in `metadata` or in its own table. Neither
+  TigerBeetle nor Formance records a normal side. Bit 5 becomes `RESERVED_5` and
+  keeps its value, so no column changes and no migration is needed. An account
+  row stored with bit 5 set loses its declaration silently, the way bit 6 lost
+  the clearing rule.
+
 ## [0.5.0] - 2026-12-19
 
 ### Upgrading from 0.4.0

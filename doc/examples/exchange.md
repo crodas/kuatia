@@ -22,7 +22,7 @@ So the accounts form two trees.
 | Tree | Accounts | Flags | What it answers |
 |---|---|---|---|
 | Custody | `fiat_vault`, `lp_fiat`, `hot_wallet`, `cold_wallet`, `pending_deposits` | `DEBIT_MUST_NOT_EXCEED_CREDIT` | Where the value is. None of them can move out more than it holds |
-| Claims | `alice`, `bob` | floored and `CREDIT_NORMAL` | What the exchange owes. A claim is stated as a positive figure on its own side |
+| Claims | `alice`, `bob` | floored | What the exchange owes. A claim stands on the credit side, which is where a report reads it |
 | Boundaries | `bank`, `chain`, `claims` | none | Where value enters and leaves. Each carries the mirror of what the ledger holds, so each must be allowed to go negative |
 | The desk | `market` | none | What the desk itself is long or short, per asset, when it quotes against its own book. It is not a boundary, and the `exchange` program does not use it. See [A dealer trade faces the desk](#a-dealer-trade-faces-the-desk) |
 

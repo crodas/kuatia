@@ -1,14 +1,13 @@
-//! What a balance cannot say, and the side a report states a figure on.
+//! What a balance cannot say, and how a report flips a figure.
 //!
 //! A balance says where an account stands. It cannot say how much passed
 //! through it: an account that took in 1000 and paid out 1000 stands at zero
 //! and is not idle. `turnover` answers that, and both of its totals are
 //! magnitudes that never fall.
 //!
-//! A signed balance is a net credit position, which is the arithmetic the
-//! ledger needs and not how a report reads. `balance_in_normal_side` states the
-//! figure on the side the account is normally on, so a boundary account reads
-//! positive where `balance` reads negative.
+//! A balance names the side it stands on, so a boundary account reads as a
+//! debit. The ledger records no normal side, so a report that states that
+//! figure the other way flips it with `Amount::reversed`.
 //!
 //! Run with:
 //! ```sh
@@ -26,17 +25,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let merchant = 2;
     let external = 99;
 
-    // The wallet is credit normal: it holds value, so it is normally net
-    // credited and its balance already reads positive. The boundary account
-    // takes the default, debit normal, because it funds the ledger.
-    // A flag is a bit, so two of them combine on the record the constructor
-    // returns. The normal side bounds nothing, so it sits beside the floor.
-    let mut wallet_account = Account::credit_normal(wallet);
-    wallet_account.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
-    ledger.create_account(wallet_account).await?;
-    ledger
-        .create_account(Account::credit_normal(merchant))
-        .await?;
+    // The wallet and the merchant hold value, so neither may create a debit
+    // leg. The boundary funds the ledger, so it takes no bound at all.
+    for id in [wallet, merchant] {
+        ledger
+            .create_account(Account::debit_must_not_exceed_credit(id))
+            .await?;
+    }
     ledger.create_account(Account::new(external)).await?;
 
     ledger
@@ -56,27 +51,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  debited   {}", flow.debit);
 
     // The boundary account funded the whole ledger, so its balance is the
-    // mirror of what the ledger holds. A report states that on its own side.
-    println!("\nexternal (debit normal, which is the default)");
+    // mirror of what the ledger holds. `reversed` states it the other way, and
+    // which accounts take that flip is the caller's to decide.
+    println!("\nexternal");
+    println!("  balance   {}", ledger.balance(external, &usd).await?);
     println!(
-        "  balance            {}",
-        ledger.balance(external, &usd).await?
-    );
-    println!(
-        "  on its normal side {}",
-        ledger.balance_in_normal_side(external, &usd).await?
+        "  reversed  {}",
+        ledger.balance(external, &usd).await?.reversed()
     );
 
-    // A credit-normal account is already net credited, so the two agree.
-    println!("\nmerchant (credit normal)");
-    println!(
-        "  balance            {}",
-        ledger.balance(merchant, &usd).await?
-    );
-    println!(
-        "  on its normal side {}",
-        ledger.balance_in_normal_side(merchant, &usd).await?
-    );
+    // The merchant holds credit legs, so its balance already stands where a
+    // report reads it.
+    println!("\nmerchant");
+    println!("  balance   {}", ledger.balance(merchant, &usd).await?);
 
     Ok(())
 }

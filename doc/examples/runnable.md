@@ -34,11 +34,10 @@ holds it in place there.
 
 ## Create accounts
 
-One account of every shape. Three flags bound the balance, and the ledger
-enforces them: a floor at zero and a ceiling at zero. Each is a rule about the
-leg an entry may create on the account. One flag declares the side the account is normally on
-and enforces nothing. The program also shows the two combinations
-`create_account` refuses, and why each refusal says a different thing.
+One account of every shape. Two flags bound the balance, and each is a rule
+about the leg an entry may create on the account. With neither flag the account
+is unbounded in both directions. The program also shows the one combination
+`create_account` refuses, and why it refuses it.
 
 ```rust
 {{#include ../../crates/kuatia/examples/create_accounts.rs}}
@@ -56,11 +55,11 @@ transfer. Each asset conserves on its own, so a swap needs no special verb.
 ## Withdraw
 
 Value leaves the ledger through the same verb that brings it in. The program
-also reads the boundary account three ways, because its balance of -70.00 is
-the one figure a newcomer misreads.
+also reads the boundary account three ways, because its balance of
+`70.00 USD Dr` is the one figure a newcomer misreads.
 
-- `balance` gives the signed net.
-- `balance_in_normal_side` states the same figure on the account's own side.
+- `balance` gives the net, on the side it stands on.
+- `Amount::reversed` flips that figure the way a report states it.
 - `turnover` gives the 100.00 out and the 30.00 back that the net hides.
 
 ```rust
@@ -108,13 +107,12 @@ balance read changes its answer and `turnover` records nothing for it.
 {{#include ../../crates/kuatia/examples/compaction.rs}}
 ```
 
-## The turnover, and the normal side
+## The turnover
 
 A balance says where an account stands and cannot say how much passed through
 it. `turnover` returns the gross pair, and both totals are magnitudes that never
-fall. `balance_in_normal_side` states a balance on the side the account is
-normally on, so a boundary account reads positive where `balance` reads
-negative.
+fall. The program also flips a boundary balance with `Amount::reversed`, because
+the ledger records no normal side of its own.
 
 ```rust
 {{#include ../../crates/kuatia/examples/turnover.rs}}

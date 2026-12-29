@@ -522,42 +522,6 @@ impl Ledger {
         })
     }
 
-    /// The balance of `account`, oriented to the side the account is normally
-    /// on.
-    ///
-    /// A balance names its own direction, so a reader already knows which side
-    /// it stands on. What a chart of accounts wants is different: every balance
-    /// as a figure on the account's own normal side, and a figure on the other
-    /// side marked as a contra balance. This read gives that.
-    ///
-    /// - An account with
-    ///   [`CREDIT_NORMAL`](kuatia_core::AccountFlags::CREDIT_NORMAL) is
-    ///   normally net credited, so its balance is returned as it stands.
-    /// - An account without the flag is debit normal, which is the default, so
-    ///   its balance comes back reversed.
-    ///
-    /// **The direction of what comes back is not the direction of a leg.** It
-    /// says whether the account stands on its normal side: a credit means it
-    /// does, and a debit means a contra balance. The flag enforces nothing, so
-    /// nothing stops one.
-    ///
-    /// This reads [`balance`](Ledger::balance), so it carries the same cache
-    /// behaviour, and it stays bounded by one account (ADR-0020).
-    pub async fn balance_in_normal_side(
-        &self,
-        account: impl TryInto<AccountId, Error: Into<LedgerError>>,
-        asset: impl Into<AssetId>,
-    ) -> Result<Amount, LedgerError> {
-        let account = account.try_into().map_err(Into::into)?;
-        let asset = asset.into();
-        let balance = self.balance_of(&account, &asset).await?;
-        let row = self.get_account(account).await?;
-        if row.is_credit_normal() {
-            return Ok(balance);
-        }
-        Ok(balance.reversed())
-    }
-
     /// The balance as it stood at `as_of`, a commit instant in unix
     /// milliseconds. It is the closest cache point at or before `as_of`, plus
     /// the tail of the transfers committed after the watermark of that point.

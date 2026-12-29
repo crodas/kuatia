@@ -1,9 +1,8 @@
 //! Connect to a SQLite-backed ledger and create one account of every shape.
 //!
-//! An account carries flags, and they answer two different questions. Three of
-//! them bound the balance and the ledger enforces them. One declares the side
-//! the account is normally on, and it enforces nothing: a report reads it, no
-//! guard does.
+//! Two flags bound the balance, and each names the leg the account may not
+//! create. With neither flag the account is unbounded in both directions, so
+//! those three shapes are the whole account model.
 //!
 //! Run with:
 //! ```sh
@@ -20,7 +19,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The common case is one line: a version-1 account whose balance may not go
     // negative. It cannot take a debit leg either, so it must cover every debit
-    // from the credit postings it holds.
+    // from the credit postings it holds. A wallet and a liability are this same
+    // shape, because both hold what the ledger owes and pay from it.
     ledger
         .create_account(Account::debit_must_not_exceed_credit(1))
         .await?;
@@ -32,15 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // it mints a debit leg for whatever it owes and proves nothing.
     ledger.create_account(Account::new(50)).await?;
 
-    // A liability: it holds what the ledger owes someone, so it is normally net
-    // credited. The flag bounds nothing. It is what makes
-    // `balance_in_normal_side` state a positive figure for the account, and a
-    // bound goes beside it when the account needs one.
-    let mut deposits = Account::credit_normal(70);
-    deposits.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
-    ledger.create_account(deposits).await?;
-
-    // The same thing spelled out, so you can see every field of an `Account`.
+    // Every field of an `Account`, spelled out.
     // This boundary account is where value enters and leaves the ledger. The
     // ceiling says the ledger must never owe value to the outside world: no
     // transfer can take out more than went in.

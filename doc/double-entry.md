@@ -136,15 +136,15 @@ boundary.
 | Tree | Accounts | Flags | Answers |
 |---|---|---|---|
 | Custody | `fiat_vault`, `lp_fiat`, `hot_wallet`, `cold_wallet`, `pending_deposits` | `DEBIT_MUST_NOT_EXCEED_CREDIT` | Where the value is |
-| Claims | `alice`, `bob` | floored and `CREDIT_NORMAL` | What the exchange owes |
+| Claims | `alice`, `bob` | `DEBIT_MUST_NOT_EXCEED_CREDIT` | What the exchange owes |
 | Boundaries | `bank`, `chain`, `claims` | none | Where value crosses in and out |
 | Income | `fees` | none | What the desk earned |
 
-A [boundary account](glossary.md#account) is one allowed to go negative. Its
-balance is the mirror of what the ledger holds on that side. A bank boundary at
-`-104,500.00` is not a debt. It is the only record that 104,500.00 came in from
-outside. Read it on its own side with `balance_in_normal_side` and it states
-`104,500.00`.
+A [boundary account](glossary.md#account) is one that mints its own debit legs.
+Its balance is the mirror of what the ledger holds on that side. A bank boundary
+at `104,500.00 USD Dr` is not a debt. It is the only record that 104,500.00 came
+in from outside. Flip it with `Amount::reversed` and a report states
+`104,500.00 USD Cr`.
 
 ## Every flow
 
@@ -282,25 +282,26 @@ client to a write-off account, and take the loss where it belongs. Nothing is
 ever deleted or edited either way (see
 [ADR-0002](adr/0002-reversal-via-compensating-transfers.md)).
 
-## What an account declares, and what it enforces
+## What an account enforces
 
-Four flags answer two kinds of question. Three bound the balance, and the
-commit transaction enforces each one inside the transaction that writes the
-postings:
+Two flags bound the balance, and each names the leg the account may not create.
+Validation refuses a forbidden leg from the content of the entry, so no balance
+read enforces either bound
+([ADR-0034](adr/0034-a-bound-is-a-rule-about-a-leg.md)):
 
 | Flag | Balance | For |
 |---|---|---|
 | `DEBIT_MUST_NOT_EXCEED_CREDIT` | `>= 0` | A client wallet, a custody account |
 | `CREDIT_MUST_NOT_EXCEED_DEBIT` | `<= 0` | A boundary that must never owe outward |
 
-The fourth, `CREDIT_NORMAL`, enforces nothing. It declares the side the account
-is normally on, and only a report reads it. A client wallet is credit normal,
-because what the exchange owes is normally a credit balance. A boundary is debit
-normal, which is the default.
+With neither flag the account is unbounded in both directions, so those three
+shapes are the whole account model. The ledger records no accounting class and
+no normal side, so a report that wants a boundary balance as a positive figure
+flips it itself
+([ADR-0040](adr/0040-the-ledger-records-no-normal-side.md)).
 
-A direction names one leg and is not a statement about the account: a
-credit-normal account takes debit legs all day. That is why the declaration is a
-separate flag.
+A direction names one leg and is not a statement about the account: an account
+that normally holds credit legs takes debit legs all day.
 
 ## Solvency falls out of the structure
 

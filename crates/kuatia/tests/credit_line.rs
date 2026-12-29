@@ -50,16 +50,15 @@ async fn setup() -> Desk {
         COLD_WALLET,
         CREDIT_AVAILABLE,
         CREDIT_UTILIZED,
+        LP_EUR_PAYABLE,
+        ALICE,
+        BOB,
+        WHALE,
     ] {
         ledger
             .create_account(Account::debit_must_not_exceed_credit(id))
             .await
             .unwrap();
-    }
-    for id in [LP_EUR_PAYABLE, ALICE, BOB, WHALE] {
-        let mut owed = Account::credit_normal(id);
-        owed.flags |= AccountFlags::DEBIT_MUST_NOT_EXCEED_CREDIT;
-        ledger.create_account(owed).await.unwrap();
     }
 
     ledger

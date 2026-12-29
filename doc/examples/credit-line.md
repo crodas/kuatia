@@ -26,7 +26,7 @@ answer one question each.
 | Group | Accounts | Flags | What it answers |
 |---|---|---|---|
 | Custody | `bank_p`, `lp_btc_receivable`, `hot_wallet`, `cold_wallet` | `DEBIT_MUST_NOT_EXCEED_CREDIT` | Where the value is. A receivable is value the provider owes, so it sits here and not in a wallet |
-| Claims | `alice`, `bob`, `lp_eur_payable` | floored and `CREDIT_NORMAL` | What the desk owes. The provider is a creditor like a customer is |
+| Claims | `alice`, `bob`, `lp_eur_payable` | floored | What the desk owes. The provider is a creditor like a customer is |
 | Capacity | `credit_available`, `credit_utilized` | floored | How much of the facility is free. Euros that are not money |
 | Boundaries | `bank`, `chain`, `claims`, `lp`, `facility` | none | Where value enters and leaves. Each carries the mirror, so each must go negative |
 

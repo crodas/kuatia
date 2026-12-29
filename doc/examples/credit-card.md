@@ -87,9 +87,9 @@ The rest of the book is three boundaries and the cash the bank holds.
 | Custody | `cash` | `DEBIT_MUST_NOT_EXCEED_CREDIT` |
 
 A boundary mints debit legs, so its balance is the mirror of what the book
-holds. None takes a normal-side flag, because `balance_in_normal_side` already
-reports an unflagged account as the credit a report wants
-([ADR-0025](../adr/0025-an-account-declares-its-normal-side.md)).
+holds. The ledger records no normal side, so the program flips each of those
+figures with `Amount::reversed`
+([ADR-0040](../adr/0040-the-ledger-records-no-normal-side.md)).
 
 ## Why the two due buckets stay apart
 

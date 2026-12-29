@@ -14,7 +14,7 @@ immutable table.
 |-------|------|-------------|
 | `id` | `AccountId { id: i64, sub: i64 }` | Stable identity: a base id plus a subaccount (`sub = 0` is the main account) |
 | `version` | `u64` | Starts at 1, increments on every mutation |
-| `flags` | `AccountFlags` | Lifecycle (`FROZEN`, `CLOSED`, `INFLIGHT`), the two balance bounds, the declared normal side (`CREDIT_NORMAL`), and user-defined bits |
+| `flags` | `AccountFlags` | Lifecycle (`FROZEN`, `CLOSED`, `INFLIGHT`), the two balance bounds, and user-defined bits |
 | `book` | `BookId` | Book this account belongs to |
 | `metadata` | `Metadata` | `BTreeMap<String, Vec<u8>>` for free-form data |
 
@@ -126,28 +126,6 @@ The convenience constructors `Account::debit_must_not_exceed_credit(id)` and
 enforces a limit if it needs one. An earlier record held that a ceiling cannot
 bound a leg, and
 [ADR-0034](adr/0034-a-bound-is-a-rule-about-a-leg.md) reverses that.
-
-## The declared normal side
-
-`AccountFlags::CREDIT_NORMAL` states that an account is normally net credited.
-It enforces nothing, it conflicts with no bound, and it is the one flag a report
-reads rather than a guard. Debit normal is the default, which is the flag unset.
-
-A balance names the side it stands on, because an amount carries its direction
-and `checked_net` subtracts a debit from a credit. That is the arithmetic a bound
-and a conservation sum need, and not how a report reads. A chart of accounts states every balance
-as a positive figure on the account's own normal side. It states a figure on the
-other side as a contra balance.
-
-`Ledger::balance_in_normal_side(account, asset)` orients it. A credit-normal
-account is returned as it stands, and a debit-normal account is negated. So a
-boundary account that mints its debits states 500 where `balance` says -500. A
-figure that comes back negative from that read is a contra balance.
-
-The flag is not the [`Direction`](glossary.md#direction) of an amount. A
-direction names one leg or one balance, and a credit-normal account still takes
-debit legs. See
-[ADR-0025](adr/0025-an-account-declares-its-normal-side.md).
 
 ## The turnover
 
@@ -366,6 +344,12 @@ stores and never interprets. A class that the ledger has to enforce fits better
 in one of the user-defined `AccountFlags` bits. A book policy can gate
 participation on a flag, and it cannot gate on metadata. The [retail
 example](examples/retail.md) marks its revenue and warehouse accounts that way.
+
+The side an account normally stands on is part of that class, so the ledger
+records it nowhere. A balance already names the side it stands on, and a report
+that states it the other way flips it with `Amount::reversed`. A flag declared
+the normal side in an earlier release, and
+[ADR-0040](adr/0040-the-ledger-records-no-normal-side.md) removed it.
 
 > Classical accounting's "asset" names a class of account. Kuatia's
 > [`Asset`](glossary.md#asset) names a currency or a commodity. The two senses

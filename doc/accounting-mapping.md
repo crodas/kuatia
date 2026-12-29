@@ -47,7 +47,7 @@ accounting journal.
 | **Posting a transaction** (the verb) | **resolve + commit** (`Transfer` → `Envelope` → apply) | A collision that confuses: in Kuatia a *posting* is a noun, a value fragment, not the act of a record. |
 | **Accounting book** | *no direct equivalent unless modeled separately* | Kuatia `Book` is **not** this. |
 | **Transfer policy scope** | **`Book`** | Gates which accounts and assets can participate. See [below](#where-book-fits-and-doesnt). |
-| **Chart of accounts** (accounts grouped by class) | *no equivalent* | An account carries no asset, liability, equity, income or expense dimension. It does declare a normal side, through `AccountFlags::CREDIT_NORMAL`, which `balance_in_normal_side` reads. See [accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class). |
+| **Chart of accounts** (accounts grouped by class) | *no equivalent* | An account carries no asset, liability, equity, income or expense dimension, and no normal side either. See [accounts carry no accounting class](accounts.md#accounts-carry-no-accounting-class). |
 
 > A journal entry is one committed accounting event. Many accounting texts also
 > call this event a transaction. That word is overloaded in a ledger library: a
@@ -163,7 +163,7 @@ the same deposit as 500 against 500.
 | `sum(consumed) == sum(created)` per asset | The conservation check. It proves the entry created no value, and it is not a trial balance. |
 | The gross debit and credit of one entry | `kuatia_core::totals`, from the per-account delta. |
 | The gross debit and credit of one account, over its history | `Ledger::turnover` ([ADR-0026](adr/0026-the-turnover-of-an-account.md)). |
-| A balance stated on the account's own side | `Ledger::balance_in_normal_side` ([ADR-0025](adr/0025-an-account-declares-its-normal-side.md)). |
+| A balance stated on the account's own side | The caller, with `Amount::reversed` over `Ledger::balance`. The ledger records no normal side to read ([ADR-0040](adr/0040-the-ledger-records-no-normal-side.md)). |
 
 An entry line still maps to a `Posting` effect, and a `Movement` usually derives
 it. An account's balance is the sum of its `Live` postings, computed on demand

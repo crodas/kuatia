@@ -43,20 +43,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // The boundary account is the mirror of what the ledger holds, so its
-    // balance reads negative. That is the arithmetic and not the report: the
-    // account is debit normal, which is the default, so a report states the same
-    // figure on its own side.
+    // balance stands on the debit side. A report that states it the other way
+    // flips it with `reversed`, because the ledger records no normal side.
     println!(
         "\nexternal boundary: {}",
         ledger.balance(external, &usd).await?
     );
     println!(
-        "  on its normal side: {}",
-        ledger.balance_in_normal_side(external, &usd).await?
+        "  reversed: {}",
+        ledger.balance(external, &usd).await?.reversed()
     );
 
-    // A balance of -70.00 does not say that 130.00 crossed the boundary. Only
-    // the turnover does.
+    // That balance does not say how much crossed the boundary. Only the
+    // turnover does.
     let flow = ledger.turnover(external, &usd).await?;
     println!("  funded out:  {}", flow.debit);
     println!("  taken back:  {}", flow.credit);

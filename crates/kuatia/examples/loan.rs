@@ -28,9 +28,9 @@
 //!   receipt cannot pay out more than arrived, and a provision cannot be
 //!   released past what was raised.
 //!
-//! No boundary takes a normal-side flag. A boundary mints debit legs, so its
-//! balance is a debit, and `balance_in_normal_side` reports an unflagged
-//! account as the credit a report wants (ADR-0025).
+//! A boundary mints debit legs, so its balance stands on the debit side. The
+//! ledger records no normal side, so every figure a report states the other way
+//! is flipped here with `Amount::reversed`.
 //!
 //! The rate is 7.3 percent on a 365-day year, so the daily accrual on 100,000
 //! is exactly 20.00 and every figure below is checkable by eye. The ledger
@@ -217,9 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "\nReceipt 99 arrived: cash {}, unapplied {}",
         ledger.balance(CASH, &eur).await?,
-        ledger
-            .balance_in_normal_side((SUSPENSE, RECEIPT), &eur)
-            .await?
+        ledger.balance((SUSPENSE, RECEIPT), &eur).await?.reversed()
     );
 
     // A second month, posted as one entry. The shape does not care whether a
@@ -248,9 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "Receipt 99 applied: cash {}, still unapplied {}",
         ledger.balance(CASH, &eur).await?,
-        ledger
-            .balance_in_normal_side((SUSPENSE, RECEIPT), &eur)
-            .await?
+        ledger.balance((SUSPENSE, RECEIPT), &eur).await?.reversed()
     );
     report_loan(&ledger, &eur, LOAN_7, "Loan 7, after the receipt").await?;
     check_book(&ledger, &eur, "after the receipt").await?;
@@ -403,8 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -- What the book earned and lost -----------------------------------------
 
     // A boundary mints its debits, so its balance is the mirror of what the book
-    // holds. `balance_in_normal_side` states each figure on the side a report
-    // reads it on, and no boundary carries a flag for it to read.
+    // holds. `reversed` states each figure on the side a report reads it on.
     println!("\nThe period, from the boundaries:");
     for (label, id) in [
         ("capital in            ", FUNDING),
@@ -413,7 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         println!(
             "  {label} {:>14}",
-            ledger.balance_in_normal_side(id, &eur).await?.to_string()
+            ledger.balance(id, &eur).await?.reversed().to_string()
         );
     }
 
@@ -467,9 +462,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let funded = Amount::checked_net_sum(
         Arc::clone(&eur),
         [
-            ledger.balance_in_normal_side(FUNDING, &eur).await?,
-            ledger.balance_in_normal_side(INTEREST_INCOME, &eur).await?,
-            ledger.balance_in_normal_side(LOSS, &eur).await?,
+            ledger.balance(FUNDING, &eur).await?.reversed(),
+            ledger.balance(INTEREST_INCOME, &eur).await?.reversed(),
+            ledger.balance(LOSS, &eur).await?.reversed(),
         ],
     )?;
     println!("  funded by         {:>14}", funded.to_string());
